@@ -244,25 +244,25 @@ async function browserUiCases() {
       const label = name => modal.contentEl.querySelector('[aria-label="'+name+'"]');
       const visible = () => modal.previewPages?.querySelector('.mwb-handout-question');
       const metadata = node => node.querySelector('.mwb-question-meta')?.textContent || '';
-      ok(visible()?.querySelector('h5')?.textContent.trim()==='独立题名' && metadata(visible())==='（题目 ID：Q-17）',
+      ok(visible()?.querySelector('h5')?.textContent.trim()==='独立题名' && metadata(visible())==='（Q-17）',
         modal.lastRenderError || 'original preview missed saved reading choices');
       modal.modeButtons.student.click();await modal.renderQueue;
       ok(!metadata(visible()) && label('显示嵌入题卡标题').checked,'student inherited original metadata or lost default title');
       label('学生版嵌入题卡显示来源').click();await modal.renderQueue;
-      ok(metadata(visible())==='（来源：校本）','student source not rendered');
+      ok(metadata(visible())==='（校本）','student source not rendered');
       modal.modeButtons.teacher.click();await modal.renderQueue;
       ok(!metadata(visible()) && !label('教师版嵌入题卡显示来源').checked,'student fields copied to teacher');
       label('教师版嵌入题卡显示难度').click();await modal.renderQueue;
       label('教师版嵌入题卡显示来源').click();await modal.renderQueue;
       const prefix = visible().querySelector('.mwb-question-index');
-      ok(prefix?.parentElement.tagName==='P' && prefix.nextElementSibling?.textContent==='（难度：★★★，来源：校本）' &&
+      ok(prefix?.parentElement.tagName==='P' && prefix.nextElementSibling?.textContent==='（★★★，校本）' &&
         prefix.parentElement.textContent.trim().endsWith('写出推导。'),'number and metadata must introduce the actual stem');
       ok(!Object.hasOwn(modal.dualExportSettings().embeddedCardDisplay,'showFilename'),'native filename preference entered PDF export settings');
       const input={file:modal.file,markdown:modal.markdown,documentMode:true,sourceScope:scope,sourceSnapshot:snapshot,
         settingsKey:JSON.stringify(modal.dualExportSettings())};
       label('显示嵌入题卡标题').click();await modal.renderQueue;
       ok(!visible().querySelector('h5') && visible().querySelectorAll('.mwb-question-index').length===1 &&
-        visible().textContent.includes('写出推导。') && metadata(visible())==='（难度：★★★，来源：校本）','hidden title damaged numbering, stem or metadata');
+        visible().textContent.includes('写出推导。') && metadata(visible())==='（★★★，校本）','hidden title damaged numbering, stem or metadata');
       for (const mode of ['student','teacher']) {
         const hidden=modal.createDualExportWorker(input);
         try {
@@ -270,7 +270,7 @@ async function browserUiCases() {
           await hidden.worker.renderMode(mode);
           const question=hidden.worker.previewPages.querySelector('.mwb-handout-question');
           ok(question.querySelector('h5')?.textContent.includes('独立题名') &&
-            metadata(question)===(mode==='student'?'（来源：校本）':'（难度：★★★，来源：校本）'),'dual worker did not honor frozen '+mode+' settings');
+            metadata(question)===(mode==='student'?'（校本）':'（★★★，校本）'),'dual worker did not honor frozen '+mode+' settings');
         } finally {hidden.dispose();}
       }
       ok(JSON.stringify(plugin.embeddedCardDisplay)===originalPreferences && lesson.markdown==='![[题卡]]','preview mutated persistent inputs');
@@ -293,7 +293,7 @@ async function browserUiCases() {
         ok(numbers.length===(exam?2:1),'one automatic number per question');
         numbers.forEach((number,index)=>{
           const meta=number.nextElementSibling;
-          ok(meta?.matches('.mwb-question-meta') && meta.textContent==='（难度：'+(index?'★★★★★':'★★')+'，来源：校本）','wrong inline fields');
+          ok(meta?.matches('.mwb-question-meta') && meta.textContent==='（'+(index?'★★★★★':'★★')+'，校本）','wrong inline fields');
           ok(number.parentElement.tagName==='P' && number.parentElement.textContent.endsWith('求值。'),'prefix separated from question');
         });
         await modal.renderMode('teacher');

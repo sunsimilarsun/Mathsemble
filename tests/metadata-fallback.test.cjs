@@ -62,6 +62,48 @@ test('difficulty prints one star per difficulty level without inferring a missin
     assert.deepEqual(stars(value), []);
 });
 
+test('a source alias is used only for a selected, public source', () => {
+  const display = (meta, fields = ['source']) => Array.from(formatMeta(meta, fields), row => row.value);
+  const source = '2022年普通高等学校招生全国统一考试数学（新高考Ⅰ卷） 第2题';
+  const alias = '课堂卷·' + '参考'.repeat(12) + '·第2题';
+  const card = fromFields('source: "' + source + '"\nsource_short: "' + alias + '"');
+  assert.deepEqual(display(card), [alias]);
+  assert.deepEqual(display(card, []), []);
+  assert.deepEqual(display(card, ['source_short']), []);
+  assert.equal(card.source, source);
+  for (const short of [null, '', 18, ['简称'], {title:'简称'}, '../内部/别名', 'file:///private/卷', '材料.pdf']) {
+    assert.deepEqual(display({source, source_short:short}), ['2022 新高考Ⅰ卷 第2题']);
+  }
+  const privateSource = '上'.repeat(185) + ' file:///private/原卷.pdf';
+  for (const origin of [null, '', '../教案/原卷', privateSource, {title:privateSource}]) {
+    assert.deepEqual(display({source:origin, source_short:alias}), []);
+  }
+});
+
+test('compact exam names retain volume, question number and source qualifications', () => {
+  const display = source => Array.from(formatMeta({source}, ['source']), row => row.value);
+  const base = '2022年普通高等学校招生全国统一考试数学（新高考Ⅰ卷）';
+  assert.deepEqual(display(base + ' 第2题'), ['2022 新高考Ⅰ卷 第2题']);
+  assert.deepEqual(display({title:base + ' 第12题'}), ['2022 新高考Ⅰ卷 第12题']);
+  for (const qualifier of ['（节选）','（改编）']) {
+    assert.deepEqual(display(base + ' 第12题' + qualifier), ['2022 新高考Ⅰ卷 第12题' + qualifier]);
+  }
+  assert.deepEqual(display('新高考适应性训练 第2题'), ['新高考适应性训练 第2题']);
+});
+
+test('generic sources use 14 leading and 9 trailing graphemes only when longer than 24', () => {
+  const display = source => Array.from(formatMeta({source}, ['source']), row => row.value);
+  const first14 = '𠮷'.repeat(12) + 'e\u0301' + '🇨🇳';
+  const last9 = '甲'.repeat(7) + 'e\u0301' + '🌟';
+  const limit = first14 + '中' + last9;
+  assert.deepEqual(display(limit), [limit]);
+  for (const middle of ['中间', '长'.repeat(200)]) {
+    const expected = first14 + '…' + last9;
+    assert.deepEqual(display(first14 + middle + last9), [expected]);
+    assert.deepEqual(display({title:first14 + middle + last9}), [expected]);
+  }
+});
+
 test('fallback distinguishes absent keys, empty values and explicit YAML nulls', () => {
   const absent = fromFields('object_type: question');
   assert.equal(Object.hasOwn(absent, 'parent_id'), false);

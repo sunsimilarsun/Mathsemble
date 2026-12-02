@@ -3207,28 +3207,44 @@ const FIELD_KEYS = META_FIELDS.map(x=>x.key);
 const MODE_DEFAULTS = Object.freeze({student:[],teacher:[]});
 const QUESTION_TYPE_LABEL = Object.freeze({choice:'单选',multiple_choice:'多选',fill_blank:'填空',true_false:'判断',short_answer:'解答',calculation:'计算',proof:'证明',comprehensive:'综合',thought:'思考',concept_discrimination:'概念辨析',condition_conversion:'条件转化'});
 const ROLE_LABEL = Object.freeze({example:'例题',variant:'变式',practice:'练习',assessment:'检测',test:'检测',homework:'作业'});
-function textValue(x) {
+function textValue(x, limit = 180) {
   if (x == null || x === '') return '';
-  if (Array.isArray(x)) return x.map(textValue).filter(Boolean).join('、');
-  if (typeof x === 'string' || typeof x === 'number') return String(x).trim().slice(0, 180);
+  if (Array.isArray(x)) return x.map(item => textValue(item, limit)).filter(Boolean).join('、');
+  if (typeof x === 'string' || typeof x === 'number') return String(x).trim().slice(0, limit);
   return '';
 }
 function sourceLabel(raw) {
   let text='';
   if (typeof raw === 'string') text=raw.trim();
-  else if (raw && typeof raw === 'object' && !Array.isArray(raw)) text=textValue(raw.title || raw.name || raw.label || raw.book || raw.publication);
+  else if (raw && typeof raw === 'object' && !Array.isArray(raw)) text=textValue(raw.title || raw.name || raw.label || raw.book || raw.publication, Infinity);
   // This authoring label is used verbatim in the card bank. Only the exact
   // standalone or parenthesized phrase is exempt from the slash check.
   const pathText = text.replace(/^自编\/改编$|（自编\/改编）|\(自编\/改编\)/g, ' ').trim();
   if (!text || /[\/\\]|https?:|file:|^[A-Za-z]:|\.(?:pdf|tex|md)(?![a-z0-9_])/i.test(pathText)) return '';
-  return text.slice(0,120);
+  return text;
+}
+const sourceGraphemes = new Intl.Segmenter('zh', {granularity:'grapheme'});
+function compactSource(raw, shortName) {
+  const full = sourceLabel(raw);
+  if (!full) return '';
+  const alias = typeof shortName === 'string' && sourceLabel(shortName);
+  if (alias) return alias;
+
+  // Drop only the boilerplate in a recognized exam citation. Keep the
+  // author's paper name, original question number and any qualification.
+  const exam = full.match(/^(\d{4})年普通高等学校招生全国统一考试数学\s*[（(]([^（）()\r\n]{1,20}卷)[）)]\s*(第\s*\d+\s*题.*)$/u);
+  if (exam) return exam[1]+' '+exam[2]+' '+exam[3];
+
+  const characters = Array.from(sourceGraphemes.segment(full), part => part.segment);
+  if (characters.length <= 24) return full;
+  return characters.slice(0,14).join('')+'…'+characters.slice(-9).join('');
 }
 function formatMeta(meta, chosen = []) {
   const selected = new Set(chosen.filter(k=>FIELD_KEYS.includes(k)));
   return META_FIELDS.filter(f=>selected.has(f.key)).map(f=>{
     const raw = f.key==='role' ? (meta?.role ?? meta?.teaching_role)
       : f.key==='question_type' ? (meta?.question_type ?? (classifyQuestionType(meta?.type) !== 'other' ? meta.type : '')) : meta?.[f.key];
-    let value=f.key==='source'?sourceLabel(raw):textValue(raw);
+    let value=f.key==='source'?compactSource(raw,meta?.source_short):textValue(raw);
     if (f.key==='difficulty') {
       const rating = typeof raw === 'number' || typeof raw === 'string' ? String(raw).trim() : '';
       value = /^[1-5]$/.test(rating) ? '★'.repeat(Number(rating)) : '';
@@ -3244,7 +3260,7 @@ function mwbQuestionMeta(document, meta, fields) {
   const box=document.createElement('span');
   box.className='mwb-question-meta';
   box.setAttribute('data-mwb-presentation-only','true');
-  box.textContent='（'+rows.map(row => row.label+'：'+row.value).join('，')+'）';
+  box.textContent='（'+rows.map(row => row.value).join('，')+'）';
   return box;
 }
 module.exports={META_FIELDS,FIELD_KEYS,MODE_DEFAULTS,formatMeta,sourceLabel,mwbQuestionMeta};

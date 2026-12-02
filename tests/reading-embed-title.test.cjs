@@ -66,7 +66,7 @@ function checkFilenames(watch, preferences) {
   viewRoot.append(lessonHeading);
   document.body.append(viewRoot);
   const cache=type=>({
-    frontmatter:{type,source:'真题汇编',difficulty:3},
+    frontmatter:{type,source:'普通高中教学参考·各地模拟考试与真题汇编',source_short:'真题汇编',difficulty:3},
     headings:[{level:5,heading:'卡内题标',position:{start:{line:1}}}],
     sections:[{type:'paragraph',position:{start:{line:3}}}]
   });
@@ -91,7 +91,7 @@ function checkFilenames(watch, preferences) {
   const view={containerEl:viewRoot,file:{path:'讲义.md'}};
   const old={showTitle:false,metaSelections:{reading:['difficulty','source'],student:[],teacher:['difficulty']}};
   const meta=e=>e.content.querySelector(':scope > .markdown-preview-sizer .mwb-embedded-meta');
-  const combined='（难度：★★★，来源：真题汇编）';
+  const combined='（★★★，真题汇编）';
   const upgraded=preferences(old);
   results.push({name:'old preferences keep chosen headings and fields, with filenames shown',
     passed:preferences().showFilename===true && upgraded.showFilename===true && upgraded.showTitle===false &&
