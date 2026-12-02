@@ -5053,12 +5053,20 @@ async function waitForStableRender(root, source, stableMs = DEFAULTS.stableMs, t
   mwbThrowIfRenderAborted(signal);
   const deadline = performance.now() + timeoutMs;
   expandPrintCallouts(root);
-  await mwbBeforeDeadline(() => finishRenderMath(), deadline, 'MathJax 排版', signal);
-  mwbThrowIfRenderAborted(signal);
-  const fonts = root.ownerDocument?.fonts || (typeof document !== 'undefined' ? document.fonts : null);
-  if (fonts?.ready) await mwbBeforeDeadline(() => fonts.ready, deadline, '字体加载', signal);
-  mwbThrowIfRenderAborted(signal);
   const expectedMath = mwbHasRenderableMath(source);
+  const hasMathNodes = () => !!root.querySelector('.math-inline, .math-block, mjx-container, .MathJax, .katex, math, script[type^="math/tex"]');
+  const fonts = root.ownerDocument?.fonts || (typeof document !== 'undefined' ? document.fonts : null);
+  let mathSettled = false;
+  async function settleResources(needsMath) {
+    if (needsMath) {
+      await mwbBeforeDeadline(() => finishRenderMath(), deadline, 'MathJax 排版', signal);
+      mathSettled = true;
+    }
+    mwbThrowIfRenderAborted(signal);
+    if (fonts?.ready) await mwbBeforeDeadline(() => fonts.ready, deadline, '字体加载', signal);
+    mwbThrowIfRenderAborted(signal);
+  }
+  await settleResources(expectedMath || hasMathNodes());
   let lastMutation = performance.now();
   const Observer = root.ownerDocument?.defaultView?.MutationObserver || MutationObserver;
   const observer = new Observer(() => { lastMutation = performance.now(); });
@@ -5071,6 +5079,12 @@ async function waitForStableRender(root, source, stableMs = DEFAULTS.stableMs, t
       // Avoid walking every formula/ancestor until the quiet window is reached.
       const stable = performance.now() - lastMutation >= stableMs;
       if (stable) {
+        // An async embed may acquire its first formula after the initial render.
+        if (!mathSettled && hasMathNodes()) {
+          await settleResources(true);
+          lastMutation = performance.now();
+          continue;
+        }
         const problems = issuesInRenderedNode(root, source, undefined, expectedMath);
         const {warnings, blockers} = divideRenderIssues(root, problems);
         if (!blockers.length) return warnings;
