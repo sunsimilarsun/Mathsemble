@@ -238,10 +238,10 @@ function mwbNormalizePrintBlanks(source) {
 
 // Shared source context for edition projection, measuring and answer tokens.
 // Quote depth is structural; fenced/indented code is never teaching syntax.
-function mwbMarkdownLines(markdown) {
+function mwbMarkdownLines(markdown, {renderMathGuard = false} = {}) {
   const lines = String(markdown).replace(/\r\n?/g, '\n').split('\n');
   let yaml = lines[0]?.replace(/^\uFEFF/, '').trim() === '---', fence = null, displayMath = false, offset = 0;
-  const inlineContext = {};
+  const inlineContext = {renderMathGuard};
   let paragraph = false, previousDepth = 0, listItems = [];
   const columns = text => [...text].reduce((n, char) => char === '\t' ? n + 4 - n % 4 : n + 1, 0);
   const removeIndent = (text, count) => {
@@ -264,6 +264,9 @@ function mwbMarkdownLines(markdown) {
       if (index > 0 && /^(?:---|\.\.\.)\s*$/.test(line)) yaml = false;
       return record;
     }
+    if (renderMathGuard && (!paragraph || depth !== previousDepth || !body.trim() ||
+        /^ {0,3}(?:#{1,6}(?:\s|$)|(?:`{3,}|~{3,})|(?:[-+*]|\d+[.)])\s)/.test(body)))
+      inlineContext.openInlineMath = false;
     if (depth !== previousDepth) { paragraph = false; listItems = []; }
     previousDepth = depth;
     const startsLiteral = !!(inlineContext.comment || inlineContext.htmlTag || inlineContext.rawHtml);
@@ -1106,7 +1109,7 @@ function mwbQuestionHeadingEdit(source, lineNumber) {
 }
 
 function mwbScanTypedLine(line,displayMath=false,context={}){
-  const slots=[],literals=[];let code=0,inlineMath=false,inlineStart=-1,mathCount=0;
+  const slots=[],literals=[];let code=0,inlineMath=!!context.openInlineMath,inlineStart=-1,mathCount=0;
   const protect=(from,to)=>{literals.push({from,to});return to;};
   for(let i=0;i<line.length;){
     if(context.comment){
@@ -1159,8 +1162,17 @@ function mwbScanTypedLine(line,displayMath=false,context={}){
       displayMath=!displayMath;context.mathContent=false;i+=2;continue;
     }
     if(line[i]==='$'&&!displayMath){
-      if(inlineMath && line.slice(inlineStart+1,i).trim())mathCount++;
-      inlineMath=!inlineMath;inlineStart=i;i++;continue;
+      if(context.renderMathGuard){
+        // Obsidian leaves currency and whitespace-flanked inline dollars literal.
+        const next = line[i+1] || '';
+        if (inlineMath) {
+          if (!/\s/.test(line[i-1] || ' ') && !/[0-9]/.test(next)) {mathCount++;inlineMath=false;}
+        } else if (next && !/\s/.test(next)) inlineMath=true;
+      } else {
+        if(inlineMath && line.slice(inlineStart+1,i).trim())mathCount++;
+        inlineMath=!inlineMath;inlineStart=i;
+      }
+      i++;continue;
     }
     if(displayMath && /\S/.test(line[i]))context.mathContent=true;
     if((line[i]==='?'||line[i]==='!')&&line[i+1]==='{'){
@@ -1182,6 +1194,7 @@ function mwbScanTypedLine(line,displayMath=false,context={}){
     }
     i++;
   }
+  if (context.renderMathGuard) context.openInlineMath = inlineMath;
   return {slots,displayMath,literals,mathCount};
 }
 function mwbTypedSlots(markdown){
@@ -4950,7 +4963,7 @@ function mathDiagnosticContext(math, number) {
 // context used by edition projection. Literal mathematical examples are not
 // expected MathJax nodes. A real equation with no rendered nodes still blocks.
 function mwbHasRenderableMath(source) {
-  return mwbMarkdownLines(source).some(row => !row.yaml && !row.code && row.scan?.mathCount > 0);
+  return mwbMarkdownLines(source,{renderMathGuard:true}).some(row => !row.yaml && !row.code && row.scan?.mathCount > 0);
 }
 
 function issuesInRenderedNode(root, source, getStyle = (el) => el.ownerDocument?.defaultView?.getComputedStyle?.(el) || getComputedStyle(el), expectedMath) {

@@ -17,7 +17,7 @@ function loadPreview(finishRenderMath = async () => {}) {
   const obsidian = {Plugin:class {}, Modal, Notice:class {}, finishRenderMath};
   const context = {module:{exports:{}}, require:name => name==='obsidian' ? obsidian : require(name),
     Buffer, console, performance, setTimeout, clearTimeout};
-  return vm.runInNewContext(source + '\n;({waitForStableRender,issuesInRenderedNode,metadataAudit,RolePickerModal,paginatePreviewDocument,openDeclaredChapterIndex,classifyQuestionType})', context);
+  return vm.runInNewContext(source + '\n;({waitForStableRender,issuesInRenderedNode,metadataAudit,RolePickerModal,paginatePreviewDocument,openDeclaredChapterIndex,classifyQuestionType,mwbHasRenderableMath})', context);
 }
 
 test('source formulas and existing math wrappers use the MathJax deadline; plain text still waits for fonts', {timeout:5000}, async () => {
@@ -49,6 +49,17 @@ test('plain text reaches DOM stability on a cold host, while late embedded math 
   lateMath=true;
   await assert.rejects(host.waitForStableRender(target,'嵌入材料',0,350),/超时.*MathJax/);
   assert.deepEqual([observeCount,disconnectCount,mathCalls],[2,2,1]);
+});
+
+test('A4 math detection distinguishes literal currency from valid inline and display equations',()=>{
+  const {mwbHasRenderableMath:hasMath}=loadPreview();
+  for (const text of ['价格 $5 和 $10。','价格 $5，另付 $10。','$5.00，折扣 $2.50。','价格 $5至$10。',
+    '$x\n\n+y$','价格 $5\n另付 $10。','价格 $5\n\n另付 $10。','$5$10','$x$2','$ x$','$x $','$ x $','价格 \\$5 和 \\$10。']) {
+    assert.equal(hasMath(text),false,text);
+  }
+  for (const text of ['$2$ 和 $3$','A$x$B','$x\n+y$','费用 $5 至 $10，公式 $x$。','$$x$$','$$\nx+1\n$$']) {
+    assert.equal(hasMath(text),true,text);
+  }
 });
 
 test('missing-formula diagnostics distinguish escaped, code and resource literals from math in the same note', () => {
