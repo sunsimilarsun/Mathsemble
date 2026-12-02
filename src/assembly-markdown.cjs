@@ -437,7 +437,7 @@ function stemInHeading(label) {
   return math && (asks || conditions) ? stem : '';
 }
 
-function normalizeHeadings(text, kind, takeQuestionHeading, restore = value => value) {
+function normalizeHeadings(text, kind, takeQuestionHeading, restore = value => value, onHeadingPrompt) {
   const lines = text.split('\n');
   let firstContent = true, afterTitle = true, previousProse = false;
   for (let i=0;i<lines.length;i++) {
@@ -461,6 +461,7 @@ function normalizeHeadings(text, kind, takeQuestionHeading, restore = value => v
     // Some original notes put a prompt, first subquestion or an answer slot
     // inside the opening heading. Preserve the prompt in the numbered paragraph.
     if (afterTitle && takeQuestionHeading && ['#','#####'].includes(atx?.[1]) && stemInHeading(restore(atx[2]))) {
+      if (atx[1] === '#####') onHeadingPrompt?.(lines[i]);
       lines[i]=atx[2].slice(questionPrefix(atx[2]).length).trim();
       firstContent=false; afterTitle=false; previousProse=true; continue;
     }
@@ -478,9 +479,21 @@ function normalizeHeadings(text, kind, takeQuestionHeading, restore = value => v
   return lines.join('\n');
 }
 
-function splitQuestionHeading(protectedSource,restore) {
+function splitQuestionHeading(protectedSource,restore,onHeadingPrompt) {
   let heading = '';
-  let body = normalizeHeadings(protectedSource, 'question', value => { heading = value; },restore);
+  let body = normalizeHeadings(protectedSource, 'question', value => { heading = value; },restore,onHeadingPrompt);
+  // If the opening H5 is the sole prompt, hiding a title must still keep
+  // that prompt. An answer/solution Callout alone cannot replace a question.
+  if (heading) {
+    const visible = (restore ? restore(body) : body).replace(/<!--[^]*?(?:-->|$)|%%[^]*?(?:%%|$)/g,'')
+      .replace(/^ {0,3}>[ \t]*\[!(?:answer|solution)\][^\n]*(?:\n {0,3}>[^\n]*)*/gim,'').trim();
+    if (!visible) {
+      onHeadingPrompt?.(heading);
+      const label = heading.replace(/^#####[ \t]+/,'');
+      body = (label.slice(questionPrefix(label).length).trim() || label) + '\n\n' + body.trimStart();
+      heading = '';
+    }
+  }
   // Some original exam papers put their total points directly before the stem.
   // Require an independent question opening so a score used as data survives.
   const score = /^((?:[ \t]*\n)*)(\*\*|__|)[（(][ \t]*\d+(?:\.\d+)?[ \t]*分[ \t]*[）)]\2[ \t\n]*/.exec(body);
@@ -494,8 +507,55 @@ function splitQuestionHeading(protectedSource,restore) {
   return {heading,body};
 }
 
+function cardDisplayParts(source,restore) {
+  let promptHeading = '';
+  const parts = splitQuestionHeading(source,restore,heading => {promptHeading = heading;});
+  return {...parts,heading:parts.heading || promptHeading,headingContainsPrompt:!!promptHeading};
+}
 function numberedQuestionHeading(number) {
   return `##### <span class="mwb-auto-question-number">${number}.</span>`;
+}
+
+// A display title belongs to its original card. Relocate its inline links and
+// reference labels in the same namespace as the body. Store a title-only error
+// so opting for the ordinal and stem can still render a valid question.
+async function embeddedCardTitle(heading, source, path, namespace, options) {
+  if (!heading) return {title:''};
+  const title = heading.replace(/^#####[ \t]+/,'').replace(/[ \t]+#+[ \t]*$/,'').trim();
+  if (!title) return {title:''};
+  if (!/[\r\n\[<]/.test(title)) return {title};
+  try {
+    if (/[\r\n]/.test(title)) throw new Error('题卡题名跨行');
+    const protector = makeProtector(source);
+    const labels = protectLiterals(source,protector).match(/^ {0,3}\[[^\]\n]+\]:/gm) || [];
+    const input = protectLiterals(title,protector) + '\n' + labels.map(label => label + ' #').join('\n');
+    const mapped = await rewriteLinks(input,path,namespace,options,protector);
+    return {title:protector.restore(mapped.split('\n',1)[0])};
+  } catch (error) { return {title:'',titleError:String(error.message || error)}; }
+}
+function cardMetadataSnapshot(value,copies = new WeakMap()) {
+  if (!value || typeof value !== 'object') return value;
+  if (copies.has(value)) return copies.get(value);
+  const copy = Array.isArray(value) ? [] : {};
+  copies.set(value,copy);
+  for (const [key,child] of Object.entries(value)) {
+    Object.defineProperty(copy,key,{value:cardMetadataSnapshot(child,copies),enumerable:true});
+  }
+  return Object.freeze(copy);
+}
+function withEmbeddedCardTitles(markdown, cards, show = true) {
+  if (!show || !cards?.length) return markdown;
+  const lines = markdown.split('\n');
+  for (const card of cards) {
+    if (card.titleError) throw new Error('题卡题名无法显示：' + card.path + '：' + card.titleError);
+    if (!card.title) continue;
+    const index = card.line - 1;
+    if (!/^#####[ \t]+.*<span class="mwb-auto-question-number">[1-9]\d*\.<\/span>[ \t]*$/.test(lines[index] || ''))
+      throw new Error('题卡题名与讲义题号位置不一致：' + card.path);
+    lines[index] += ' ' + card.title;
+    if (card.stemLine) lines[card.stemLine-1] = '';
+  }
+  return lines.join('\n');
 }
 
 async function questionEmbed(path, config) {
@@ -522,7 +582,7 @@ async function compileMarkdown(plan, resolved, options = {}) {
     student:text(course.student),class_time:text(course.time),subject:text(course.subject),
     grade:text(course.grade),learning_objectives:text(course.objectives)};
   const blocks = ['---\n' + Object.entries(metadata).map(([key,value]) => key + ': ' + JSON.stringify(value)).join('\n') + '\n---\n\n# ' + plainTitle(title)];
-  const origins = [null];
+  const origins = [null], cardTitles = new Map();
   let questionNumber = 0;
   for (let i=0;i<resolved.length;i++) {
     const {entry,item,status} = resolved[i];
@@ -541,7 +601,14 @@ async function compileMarkdown(plan, resolved, options = {}) {
       const protector = makeProtector(source);
       let body = protectLiterals(source,protector);
       if (entry.kind === 'question') body=body.replace(/%%[\s\S]*?(?:%%|$)/g, value=>protector.save(value));
-      body = entry.kind === 'question' ? splitQuestionHeading(body,protector.restore).body : normalizeHeadings(body,entry.kind);
+      if (entry.kind === 'question') {
+        const parts = cardDisplayParts(body,protector.restore);
+        body = parts.body;
+        if (config.onEmbeddedCards) {
+          const title = await embeddedCardTitle(projected ? '' : protector.restore(parts.heading),source,item.path,`mwb-${i+1}`,config);
+          cardTitles.set(blocks.length,{path:item.path,...title,headingContainsPrompt:!projected && parts.headingContainsPrompt,metadata:cardMetadataSnapshot(item.metadata || {})});
+        }
+      } else body = normalizeHeadings(body,entry.kind);
       body = protector.restore((await rewriteLinks(body,item.path,`mwb-${i+1}`,config,protector)).trim());
       if (!body.trim()) throw new Error('来源正文为空：' + item.path);
       if (entry.kind === 'knowledge') {
@@ -562,19 +629,24 @@ async function compileMarkdown(plan, resolved, options = {}) {
         ...(Object.hasOwn(entry,'score')?{score:entry.score}:{})} : null);
   }
   const markdown = blocks.join('\n\n') + '\n';
-  if (typeof config.onSourceMap === 'function') {
+  if (config.onSourceMap || config.onEmbeddedCards) {
     // These are generated-document ranges, not source-note line numbers.
     // Count the final restored blocks, including literal multiline content;
     // the joining blank lines belong to neither adjacent source entry.
-    const sourceMap = [];
+    const sourceMap = [], embeddedCards = [];
     let startLine = 1;
     for (let i=0;i<blocks.length;i++) {
       const lineCount = blocks[i].split('\n').length;
+      if (cardTitles.has(i)) {
+        const {headingContainsPrompt,...card} = cardTitles.get(i);
+        embeddedCards.push(Object.freeze({line:startLine,...card,...(headingContainsPrompt ? {stemLine:startLine+2} : {})}));
+      }
       if (origins[i]) sourceMap.push(Object.freeze({...origins[i],startLine,endLine:startLine+lineCount-1}));
       startLine += lineCount + 1;
     }
-    config.onSourceMap(Object.freeze(sourceMap));
+    config.onSourceMap?.(Object.freeze(sourceMap));
+    config.onEmbeddedCards?.(Object.freeze(embeddedCards));
   }
   return markdown;
 }
-module.exports = {compileMarkdown,collectMediaDependencies,stripFrontmatter,makeProtector,protectLiterals,rewriteLinks,escapedAt,markdownLinkBounds,splitQuestionHeading,numberedQuestionHeading,questionPrefix,stemInHeading};
+module.exports = {compileMarkdown,collectMediaDependencies,stripFrontmatter,makeProtector,protectLiterals,rewriteLinks,escapedAt,markdownLinkBounds,splitQuestionHeading,numberedQuestionHeading,questionPrefix,stemInHeading,embeddedCardTitle,cardDisplayParts,withEmbeddedCardTitles};

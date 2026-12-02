@@ -364,6 +364,17 @@ test('settings reject traversal and non-folders, preserving unrelated plugin dat
   assert.equal(f.writes.length,0);
 });
 
+test('concurrent embedded-card and assembly preferences survive each other and preserve other settings',async()=>{
+  const f=fixture({'题库/题.md':q(),'知识/集合.md':k()},{unrelated:{keep:true}});
+  const prefs={showTitle:false,metaSelections:{reading:['source'],student:[],teacher:['difficulty']}};
+  await Promise.all([f.service.saveSettings(roots),f.service.saveEmbeddedCardDisplay(prefs)]);
+  assert.deepEqual(f.getStored(),{unrelated:{keep:true},assemblySettings:roots,embeddedCardDisplay:prefs});
+  const changed={...prefs,showTitle:true};
+  await Promise.all([f.service.saveEmbeddedCardDisplay(changed),f.service.saveSettings({...roots,recursive:false})]);
+  assert.deepEqual(f.getStored(),{unrelated:{keep:true},assemblySettings:{...roots,recursive:false},embeddedCardDisplay:changed});
+  assert.deepEqual(f.writes,[]);
+});
+
 test('plans save and reload under their dedicated folder with no source writes',async()=>{
   const f=await prepared(); const path=await f.service.savePlan(f.plan);
   assert.match(path,/^Mathsemble\/组题方案\/集合复习_.*\.json$/);
@@ -907,4 +918,19 @@ test('v1 skips are reread for new teaching types, while recognized v1 rows remai
   f.reads.length=0;
   await read();
   assert.deepEqual(f.reads,[]);
+});
+
+test('temporary A4 captures the real card title and immutable metadata at the compiled question line',async()=>{
+  const metadata={id:'Q1',question_type:'fill_blank',source:{title:'单元卷'},methods:['配方']};
+  const f=await temporaryPreview({}, {'题库/题.md':source(metadata,'# 文件\n\n##### 配方与最值\n求最小值。')});
+  const cards=f.preview.embeddedCards;
+  assert.equal(cards.length,1);
+  const [card]=cards,line=f.preview.sourceMap.find(row=>row.kind==='question').startLine;
+  assert.equal(card.line,line);assert.equal(card.path,'题库/题.md');assert.equal(card.title,'配方与最值');
+  assert.deepEqual(card.metadata,metadata);
+  assert.match(f.preview.markdown.split('\n')[line-1],/^##### .*1\./);
+  assert(Object.isFrozen(cards)&&Object.isFrozen(card)&&Object.isFrozen(card.metadata.source)&&Object.isFrozen(card.metadata.methods));
+  f.nodes.get(card.path).content=source({...metadata,source:'新卷'},'##### 新题名\n新题干。');
+  assert.equal(card.metadata.source.title,'单元卷');assert.equal(card.title,'配方与最值');
+  assert.equal(f.writes.length,0);
 });

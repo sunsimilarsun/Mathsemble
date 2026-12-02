@@ -1,7 +1,7 @@
 'use strict';
 
 const {stripFrontmatter, makeProtector, protectLiterals, rewriteLinks, escapedAt, markdownLinkBounds,
-  splitQuestionHeading, numberedQuestionHeading, questionPrefix, stemInHeading} =
+  cardDisplayParts, numberedQuestionHeading, questionPrefix, stemInHeading, embeddedCardTitle} =
   typeof mwbAssemblyMarkdown !== 'undefined' ? mwbAssemblyMarkdown : require('./assembly-markdown.cjs');
 
 function destination(text) {
@@ -16,11 +16,15 @@ function decoded(value) {
 function materialSection(label) {
   return /^[【\[]?\s*(?:知识(?:点|模块|网络|回顾|梳理|总结)?|方法(?:总结|归纳|小结)|课堂小结|归纳总结|概念辨析|要点回顾|复习提要)(?:[】\]：:\s]|$)/.test(label);
 }
-function questionOutputSource(markdown) {
+function questionParts(markdown) {
   const body = stripFrontmatter(markdown);
   const literal = makeProtector(body);
   const protectedBody = protectLiterals(body,literal).replace(/%%[\s\S]*?(?:%%|$)/g, value=>literal.save(value));
-  return literal.restore(splitQuestionHeading(protectedBody,literal.restore).body);
+  const {heading,body:prompt,headingContainsPrompt} = cardDisplayParts(protectedBody,literal.restore);
+  return {heading:literal.restore(heading),body:literal.restore(prompt),headingContainsPrompt};
+}
+function questionOutputSource(markdown) {
+  return questionParts(markdown).body;
 }
 
 function* lineEmbeds(line, protect) {
@@ -44,7 +48,8 @@ function* lineEmbeds(line, protect) {
 // All paths are vault paths. The host owns Obsidian's link resolution and
 // heading/block boundaries. Expanded text exists only for this render.
 async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile, selectSubpath, isQuestionNote, isQuestionTitle}) {
-  const snapshots = new Map(), embeddedLinks = [];
+  const snapshots = new Map(), embeddedLinks = [], embeddedCards = [];
+  const cardAtLine = new Map(), stemAtLine = new Map();
   let occurrence = 0, questionNumber = 0, rootLines;
 
   async function visit(raw, path, file, chain, isRoot, excerpt = false) {
@@ -143,8 +148,10 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
         }
         embeddedLinks.push({sourcePath:path, target:link+rawSubpath, ...(wiki ? {} : {syntax:match.syntax})});
         const wholeQuestion = fromCard && (!subpath || useView);
-        const visibleSource = wholeQuestion ? questionOutputSource(contents) : contents;
+        const parts = wholeQuestion ? questionParts(contents) : null;
+        const visibleSource = parts ? parts.body : contents;
         const linkCount = embeddedLinks.length;
+        const childNamespace = 'mwb-embed-' + (occurrence + 1);
         let expanded = await visit(visibleSource,target.path,target,[...chain,key],false,!!subpath || !!wholeQuestion);
         let title = '', closeQuestion = false;
         if (wholeQuestion) {
@@ -154,9 +161,22 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
           if (section) lines[adjacent.index] = lines[adjacent.index].replace(/^#####/, '####');
           const outer = section ? null : adjacent;
           if (!outer?.counted) questionNumber++;
+          const outerStem = outer && !outer.auto ? stemInHeading(outer.label) : '';
           if (!outer) title = numberedQuestionHeading(questionNumber);
-          else if (!useView) setNumber(outer.index);
+          else setNumber(outer.index,outerStem);
+          // A course-view link selects a section of the card. Its authored
+          // outer H5 names that occurrence; an unselected card title cannot.
+          const sourceHeading = !useView && parts.heading;
+          const sourceTitle = sourceHeading
+            ? await embeddedCardTitle(sourceHeading,contents,target.path,childNamespace,{outputPath:sourcePath,resolveLink})
+            : {title:outer && !outer.auto && !outer.compiled ? outer.label : ''};
+          const card = {path:target.path,...sourceTitle};
+          cardAtLine.set(outer ? outer.index : index,{offset:outer ? 0 : 1,card});
           if (linkCount !== embeddedLinks.length) expanded=questionOutputSource(expanded);
+          if (sourceHeading && parts.headingContainsPrompt) {
+            const first = expanded.split('\n').findIndex(row=>row.trim());
+            if (first>=0) stemAtLine.set(index,{card,offset:(title ? 3 : 1)+first});
+          } else if (!sourceHeading && outerStem) stemAtLine.set(outer.index,{card,offset:2});
           // Explicit hand-written H5 blocks can include teaching notes after the
           // embed. Preserve their existing scope; generated blocks end with the card.
           closeQuestion = !outer || outer.compiled || outer.auto;
@@ -183,6 +203,13 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
       const restored = lines.map((line, i) => {
         const index = replaced.exec(line);
         const value = index ? children[Number(index[1])] : protect.restore(line);
+        const occurrence = cardAtLine.get(i);
+        if (occurrence) {
+          occurrence.card.line = rootLines.length+1+occurrence.offset;
+          embeddedCards.push(occurrence.card);
+        }
+        const stem = stemAtLine.get(i);
+        if (stem) stem.card.stemLine = rootLines.length+1+stem.offset;
         for (const _ of value.split('\n')) {
           rootLines.push(original);
           if (!index && !changedHeadings.has(i)) original++;
@@ -203,7 +230,7 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
   }
 
   const expanded = await visit(markdown, sourcePath, null, [sourcePath], true);
-  return {markdown:expanded, dependencies:[...snapshots.values()], embeddedLinks, ...(rootLines ? {rootLines} : {})};
+  return {markdown:expanded, dependencies:[...snapshots.values()], embeddedLinks, embeddedCards, ...(rootLines ? {rootLines} : {})};
 }
 
 module.exports = {expandHandoutEmbeds,questionOutputSource};

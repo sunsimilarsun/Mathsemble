@@ -71,6 +71,7 @@ async function browserCases(data) {
       status:contentEl.createDiv(),diagnosticResourceSummary:contentEl.createDiv(),diagnosticResourceDetails:contentEl.createDiv(),
       plugin:{manifest:{version:'0.2.4'}},app:{},renderQueue:Promise.resolve(),ready:false,silentRender:true,
       solutionOptions:{solutionSpaces:false,showSolution:true},metaSelections:{student:[],teacher:[]},
+      embeddedCardDisplay:{showTitle:true,metaSelections:{reading:[],student:[],teacher:[]}},
       updateCompactStatus(){this.updateDiagnostics();}});
   }
   function math(parent,tex) {

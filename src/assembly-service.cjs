@@ -6,7 +6,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
   const app = plugin.app, vault = app.vault;
   const planFolder = 'Mathsemble/组题方案', outputFolder = 'Mathsemble/讲义';
   const blueprintFolder = 'Mathsemble/组卷蓝图', runFolder = 'Mathsemble/组卷记录';
-  let settings, data, saveQueue = Promise.resolve(), planIO = Promise.resolve();
+  let settings, saveQueue = Promise.resolve(), planIO = Promise.resolve();
   let blueprintIO = Promise.resolve();
   const cleanPath = value => {
     const path = String(value || '').trim().replace(/\\/g, '/').replace(/\/$/, '');
@@ -20,7 +20,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
   };
   async function loadSettings() {
     if (!settings) {
-      data = (await plugin.loadData()) || {};
+      const data = (await plugin.loadData()) || {};
       const existing = path => vault.getAbstractFileByPath(path) ? [path] : [];
       settings = normalizeSettings(data.assemblySettings || {
         questionRoots:existing('数学教学/初中题库'),
@@ -34,12 +34,18 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     for (const path of [...next.questionRoots,...next.knowledgeRoots]) {
       if (!Array.isArray(vault.getAbstractFileByPath(path)?.children)) throw new Error('目录不存在：' + path);
     }
-    // Serialize settings saves so a slow write cannot restore an older config.
+    await savePreference('assemblySettings',next);
+    settings = next;
+  }
+  // Both settings screens share data.json. Merge the latest data inside the
+  // same write queue so either screen can be edited while the other is open.
+  function savePreference(key,value) {
     const task = saveQueue.catch(() => {}).then(async () => {
-      await plugin.saveData({...data,assemblySettings:next});
-      settings = next; data = {...data,assemblySettings:next};
+      const data = await plugin.loadData();
+      await plugin.saveData({...data,[key]:value});
     });
-    saveQueue = task; await task;
+    saveQueue = task;
+    return task;
   }
   function frontmatter(markdown) {
     const {yaml} = core.splitFrontmatter(markdown);
@@ -907,10 +913,11 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       const config = normalizeSettings(options.config || await io.run(loadSettings,'读取素材目录'));
       guard = beginSourceCheck(config);
       const {result,sources} = await readResolvedSources(plan,config,io);
-      let sourceMap = Object.freeze([]);
+      let sourceMap = Object.freeze([]), embeddedCards = Object.freeze([]);
       const outputPath = options.outputPath || `${outputFolder}/讲义.md`;
       const markdown = await io.run(()=>compileMarkdown(plan,result.entries,{outputPath,questionFormat:options.questionFormat,
         onSourceMap:rows => {sourceMap = Object.freeze(rows.map(row=>Object.freeze({...row})));},
+        onEmbeddedCards:options.forPreview ? rows => {embeddedCards = rows;} : undefined,
         resolveLink:async (target,sourcePath) => {
           io.check();
           const file = app.metadataCache.getFirstLinkpathDest(target,sourcePath);
@@ -918,7 +925,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
         }}),'生成讲义预览');
       // Recheck after async link resolution, before preview publication or writes.
       await recheckSources(sources,io,guard);
-      return {markdown,sources,sourceMap};
+      return {markdown,sources,sourceMap,embeddedCards};
     } finally {guard?.dispose();io.close();}
   }
   async function exportMarkdown(plan,index,{questionFormat = 'reference'} = {}) {
@@ -942,7 +949,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     // A source-path context for relative links only; this file is never read,
     // written, or used as a diagnostic destination, even if the path exists.
     const file = Object.freeze({path:`${outputFolder}/__preview__.md`,basename:plan.title,extension:'md'});
-    const prepared = await compile(plan,index,{...timeouts,config,outputPath:file.path,signal:options.signal});
+    const prepared = await compile(plan,index,{...timeouts,config,outputPath:file.path,signal:options.signal,forPreview:true});
     const assemblyPreview = Object.freeze({...prepared,
       getEvidence() {
         if (typeof collectMediaDependencies !== 'function') throw new Error('媒体依赖收集器未配置，无法生成归档证据');
@@ -1035,7 +1042,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       return {plan:next,index,...(run?{run}:{})};
     } finally {guard?.dispose();io.close();}
   }
-  return {loadSettings,saveSettings,beginSourceCheck,scan,browseIndex,disposeBrowseIndex,flushBrowseStore:()=>storeQueue,listPlans,createPlanSession,savePlan,loadPlan,compile,exportMarkdown,preview,openSource,
+  return {loadSettings,saveSettings,saveEmbeddedCardDisplay:value=>savePreference('embeddedCardDisplay',value),beginSourceCheck,scan,browseIndex,disposeBrowseIndex,flushBrowseStore:()=>storeQueue,listPlans,createPlanSession,savePlan,loadPlan,compile,exportMarkdown,preview,openSource,
     listBlueprints,listBlueprintRuns,createBlueprintSession,saveBlueprint,loadBlueprint,generateBlueprintCandidate,applyBlueprintCandidate,
     replaceBlueprintCandidate,updateBlueprintLocks,validateBlueprintRun,saveBlueprintRun,loadBlueprintRun,verifyBlueprintRun,
     listMatchingBlueprintRuns,prepareFamilyReplacement,applyFamilyReplacement,findSimilarQuestions,
