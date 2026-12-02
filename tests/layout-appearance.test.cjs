@@ -277,9 +277,10 @@ async function browserUiCases() {
     } finally {modal.onClose();modal.modalEl.remove();mockObsidian.MarkdownRenderer.render=previous;}
   });
   await check('single-card and folder previews put selected fields after the number on the stem', async () => {
+    const source = '高中同步讲义 M58 思考链 6：从对称性出发推导离散型随机变量的概率分布';
     const records = [2,5].map((difficulty,index) => ({
       file:{path:'题库/'+index+'.md',basename:String(index),extension:'md'},
-      markdown:'---\nquestion_type: choice\ndifficulty: '+difficulty+'\nsource: 校本\n---\n\n求值。'
+      markdown:'---\nquestion_type: choice\ndifficulty: '+difficulty+'\nsource: '+source+'\n---\n\n求值。'
     }));
     for (const exam of [null,collectExamItems(records)]) {
       const modal = new PreviewModal({vault:{}},{manifest:{version:'test'}},records[0].file,records[0].markdown,exam);
@@ -293,7 +294,7 @@ async function browserUiCases() {
         ok(numbers.length===(exam?2:1),'one automatic number per question');
         numbers.forEach((number,index)=>{
           const meta=number.nextElementSibling;
-          ok(meta?.matches('.mwb-question-meta') && meta.textContent==='（'+(index?'★★★★★':'★★')+'，校本）','wrong inline fields');
+          ok(meta?.matches('.mwb-question-meta') && meta.textContent==='（'+(index?'★★★★★':'★★')+'，同步M58·思考链6）','wrong inline fields');
           ok(number.parentElement.tagName==='P' && number.parentElement.textContent.endsWith('求值。'),'prefix separated from question');
         });
         await modal.renderMode('teacher');

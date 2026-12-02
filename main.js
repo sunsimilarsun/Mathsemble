@@ -3213,31 +3213,191 @@ function textValue(x, limit = 180) {
   if (typeof x === 'string' || typeof x === 'number') return String(x).trim().slice(0, limit);
   return '';
 }
-function sourceLabel(raw) {
+function sourceLabel(raw, allowBankCitation = true) {
   let text='';
   if (typeof raw === 'string') text=raw.trim();
   else if (raw && typeof raw === 'object' && !Array.isArray(raw)) text=textValue(raw.title || raw.name || raw.label || raw.book || raw.publication, Infinity);
-  // This authoring label is used verbatim in the card bank. Only the exact
-  // standalone or parenthesized phrase is exempt from the slash check.
-  const pathText = text.replace(/^自编\/改编$|（自编\/改编）|\(自编\/改编\)/g, ' ').trim();
-  if (!text || /[\/\\]|https?:|file:|^[A-Za-z]:|\.(?:pdf|tex|md)(?![a-z0-9_])/i.test(pathText)) return '';
-  return text;
+  // Only remove the bank's literal authorship phrases while checking for
+  // paths. Inspect the entire remaining source, including editorial notes.
+  const pathText = text.replace(/^自编\/改编$|（自编\/改编）|\(自编\/改编\)/g, ' ')
+    .replace(/^(?:\d{4}-\d{2}-\d{2}\s+)?本库修订\/改编(?=[；;（(]|$)/u, ' ').trim();
+  if (!/[\/\\]|https?:|file:|^[A-Za-z]:|\.(?:pdf|tex|md)(?![a-z0-9_])/i.test(pathText)) return text;
+  if (!allowBankCitation) return '';
+
+  // Imported handouts attach private evidence after an explicit separator.
+  // Revalidate the public citation independently; never include the evidence.
+  const handout = text.match(/^(高中同步讲义\s+M\d+\s+[^；;\n]+)[；;]\s*(?:原讲义所载(?:出处)?[：:]|原资料\s+)(.*)$/su);
+  if (handout) {
+    const publicLabel = sourceLabel(handout[1],false);
+    if (!publicLabel) return '';
+    return publicLabel+(/^\s*ADAPTED\s+/.test(handout[2]) ? '；原讲义所载：ADAPTED' : '');
+  }
+  if (/^人教A版\s*(?:选择性必修|必修)第[一二三四五]册/.test(text)) {
+    const citation = text.split(/[；;]\s*[A-Za-z][A-Za-z ]*按原(?:PDF|书|文)为[-+]?\d+\/\d+$/u)[0]
+      .replace(/\b(P\d+)\s*图\/p(\d+)\s*题/giu,'$1图、P$2题');
+    return sourceLabel(citation,false);
+  }
+  return '';
 }
 const sourceGraphemes = new Intl.Segmenter('zh', {granularity:'grapheme'});
+const SOURCE_LIMIT = 24;
+function sourceCharacters(text) {
+  return Array.from(sourceGraphemes.segment(text), item => item.segment);
+}
+function fitSource(text) {
+  const parts = sourceCharacters(text);
+  if (parts.length <= SOURCE_LIMIT) return text;
+  return parts.slice(0,14).join('')+'…'+parts.slice(-9).join('');
+}
+function handoutSource(moduleId, description) {
+  const [heading, evidence = ''] = description.split(/[；;]\s*原讲义所载(?:出处)?[：:]\s*/u, 2);
+  const prefix = '同步'+moduleId+'·';
+  const notes = [];
+  const label = heading.replace(/（(教学改编|改编|新增|节选)）$/u, (_,qualifier) => {
+    notes.push(qualifier);
+    return '';
+  });
+  const chain = label.match(/^(思考链|共用思考)\s*(\d+)(?=[：:\s]|$)/u);
+  if (/本轮原创/.test(evidence)) notes.push('原创');
+  if (/新增短诊断/.test(evidence)) notes.push('新增');
+  if (/^ADAPTED\b|（改编）/.test(evidence) && !notes.some(note => note.endsWith('改编'))) notes.push('改编');
+  if (/非教材原题/.test(evidence)) notes.push('非教材原题');
+  if (/needs_review|待核/.test(evidence)) notes.push('待核');
+  const suffix = notes.length ? '·'+[...new Set(notes)].join('·') : '';
+  if (chain) return prefix+chain[1]+chain[2]+suffix;
+  const numbered = label.match(/^【(例|练习|变式)\s*([\d-]+)】/u);
+  if (numbered) return prefix+numbered[1]+numbered[2]+suffix;
+  const topic = label.match(/^(条件转化|概念辨析)[：:]\s*(.*)$/u);
+  if (topic) {
+    const section = prefix+topic[1];
+    const id = evidence.match(/^(?:new-id:\s*|ADAPTED\s+)C\d+-?(L\d+-[A-Z]+\d+)\b/iu);
+    const title = id && (!topic[2] || /^(条件|概念)诊断$/.test(topic[2])) ? id[1] : topic[2];
+    if (!title) return section+suffix;
+    const complete = section+'·'+title+suffix;
+    if (fitSource(complete) === complete) return complete;
+    // Keep a whole topic or clause alongside the module and provenance.
+    const brief = title.replace(/^把|^将/u,'').replace(/的(?=(要求|条件|意义)$)/u,'');
+    const clause = brief.split(/[，；、]|并(?:且)?/u)[0];
+    const relation = brief.replace(/^检查/u,'').replace(/转写为|转成|转为/u,'→');
+    for (const subject of [brief,relation,clause]) {
+      const citation = prefix+subject+suffix;
+      if (fitSource(citation) === citation) return citation;
+    }
+    return fitSource(prefix+brief+suffix);
+  }
+  return prefix+label.replace(/^原扩充稿\s+/, '原扩充·')+suffix;
+}
+function textbookSource(volume, number, rest) {
+  const book = '人教A'+(volume === '选择性必修' ? '选必' : '必修')+('一二三四五'.indexOf(number)+1);
+  const locator = rest.replace(/教师教学用书/g,'教师用书')
+    .replace(/(复习参考题|习题)\s*([\d.]+)\s*第\s*(\d+)\s*题/gu, (_,kind,unit,item) =>
+      (kind === '习题' ? '习' : '复习题')+unit+'-'+item)
+    .replace(/练习第(\d+)题/g,'练习$1')
+    .replace(/（讲义(同型改编|变式)）/gu,'（$1）');
+  const full = book+' '+locator;
+  if (sourceCharacters(full).length <= SOURCE_LIMIT) return full;
+  const page = locator.match(/^(教师用书\s+)?(P\d+(?:\s*[–—-]\s*P?\d+)?(?:图、P\d+题)?)\s+(.+)$/su);
+  if (!page) return full;
+  const prefix = book+(page[1] ? ' 教参' : '')+' '+page[2];
+  const details = page[3].replace(/学业水平测试/g,'学测').replace(/本章测试/g,'章测')
+    .replace(/文献阅读与数学写作/g,'文献阅读').replace(/阅读与思考/g,'阅读')
+    .replace(/阅读数学任务[：:]/g,'阅读·').replace(/信息技术应用/g,'信息技术')
+    .replace(/习题([\d.]+)综合运用(\d+)/gu,'习$1综合$2').replace(/^正文(.+)任务$/u,'$1')
+    .replace(/教学追问/gu,'追问').replace(/^目标检测（([^（）]+)）$/u,'检测·$1');
+
+  // Keep an author's qualification beside the locator even if the account
+  // of how the exercise was changed cannot fit on a printed line.
+  const qualifier = details.match(/[（(](?:讲义)?(未经改编|同型改编|改编|节选|变式|增问|限定\s*[^（）()]+|补充|增加|待核|未核实)[^（）()]*[）)]/u);
+  const status = qualifier?.[1]?.replace(/\s+/gu,'') || (details.includes('讲义补充假设') ? '补充假设' : '');
+  const suffix = status ? '·'+status : '';
+  const body = qualifier ? details.replace(qualifier[0],'') : details;
+  const primary = body.split(/[；;，,]/u)[0].trim();
+  const question = primary.match(/(?:复习题|习)[\d.]+-\d+|习(?:题)?[\d.]+(?:综合|拓广探索|复习巩固)\d+|(?:学测|章测)?第\d+题|性质\(\d+\)第\d+项|(?:练习|问题|例)\s*\d+(?:后)?|末题/u)?.[0] || '';
+  const figures = primary.match(/[图表]\d+(?:[.-]\d+)*/gu)?.join('、') || '';
+  const figurePage = details.match(/配图\s*(P\d+)/iu)?.[1];
+  const citedQuestion = details.match(/引用第(\d+)题/u)?.[1];
+  const reference = figurePage ? '图'+figurePage : citedQuestion ? '引'+citedQuestion : figures;
+  const activity = primary.match(/^(文献阅读|阅读|信息技术|页边问答|正文作图任务|例)/u)?.[1] || '';
+  const section = primary.match(/《[^《》]+》/u)?.[0] || primary.split(/\s+|·|[：:]/u).pop();
+  const combined = question && reference ? question+'·'+reference : '';
+  const choices = [body,combined,primary,question,reference,section,activity].filter(Boolean);
+  choices.push('');
+  for (const detail of choices) {
+    const label = prefix+(detail ? ' '+detail : '')+suffix;
+    if (sourceCharacters(label).length <= SOURCE_LIMIT) return label;
+    if (detail && (detail === question || detail === reference || detail === combined)) {
+      const tight = label.replace(/\s+/gu,'');
+      if (sourceCharacters(tight).length <= SOURCE_LIMIT) return tight;
+    }
+  }
+  return full;
+}
+function examSource(year, paper, question, detail) {
+  const citation = year+' '+paper+' '+question;
+  const direct = citation+detail;
+  if (fitSource(direct) === direct) return direct;
+  const parts = detail.match(/^\s*第?((?:[（(]\d+[）)]\s*)+)问/u);
+  const partLabel = parts ? parts[1].replace(/（/g,'(').replace(/）/g,')').replace(/\s/g,'') : '';
+  // Keep an explicit qualification when a lengthy editorial explanation is
+  // attached. "未经改编" must never turn into an assertion of adaptation.
+  const flags = [...detail.matchAll(/[（(](节选|同型改编|改编|待核|未核实|未经改编)[）)]/gu)].map(match => match[1]);
+  if (/后改编[）)]$/.test(detail) && !/是否|有无|待核|未核实/.test(detail)) flags.push('改编');
+  if (flags.length || (parts && /^[，,]\s*摘自\s*\[\[/.test(detail.slice(parts[0].length)))) {
+    return citation+partLabel+(flags.length ? '·'+[...new Set(flags)].join('·') : '');
+  }
+  const head = citation+partLabel;
+  const rest = (parts ? detail.slice(parts[0].length) : detail).trim().replace(/^[（(](.*)[）)]$/su,'$1');
+  const room = SOURCE_LIMIT-sourceCharacters(head).length;
+  if (room < 2) return fitSource(head+'…');
+  const tail = sourceCharacters(rest);
+  return head+(tail.length < room ? '·'+rest : '…'+tail.slice(1-room).join(''));
+}
+function abbreviatedSource(text) {
+  const exam = text.match(/^(\d{4})年普通高等学校招生全国统一考试数学\s*[（(]([^（）()\r\n]{1,20}卷)[）)]\s*(第\s*\d+\s*题)(.*)$/su);
+  if (exam) return examSource(exam[1],exam[2],exam[3],exam[4]);
+  const book = text.match(/^人教A版\s*(选择性必修|必修)第([一二三四五])册\s*(.+)$/su);
+  if (book) return textbookSource(book[1],book[2],book[3]);
+  const handout = text.match(/^高中同步讲义\s+(M\d+)\s+(.+)$/su);
+  if (handout) return handoutSource(handout[1],handout[2]);
+
+  const revision = text.match(/^(?:\d{4}-\d{2}-\d{2}\s+)?(本库修订\/改编|本库修订|本库改编|按授权(?:重新编题|重编为[\p{Script=Han}]+题)|按教学需要(?:改编|重编|修订))(?:（\d{4}-\d{2}-\d{2}）)?[；;]\s*(?:原来源线索[：:]\s*)?(.+)$/su);
+  if (revision) {
+    const action = revision[1].replace(/^按(?:授权|教学需要)/u,'');
+    const clue = revision[2].replace(/^几何模型\s+/u,'').replace(/模型——模型/u,'模型')
+      .replace(/^变式题\s+(?=[A-Z]+-)/u,'').replace(/例题\s*(\d+)$/u,'例$1')
+      .replace(/\s+/gu,'').replace(/题型方法(?=\d)/gu,'方法');
+    return action+'·'+(/^(?:原始题源|原题来源)未核实$/.test(clue) ? '来源未核' : '线索·'+clue);
+  }
+  const revisedExam = text.match(/^据(\d{4})年([^（）\n]{1,16}卷第\d+题)(?:整理)?修订（[^（）]*）$/u);
+  if (revisedExam) return revisedExam[1]+revisedExam[2]+'·修订'+(text.includes('非官方原文复认证') ? '·非官方原文复认证' : '');
+  const variant = text.match(/^变式题\s+([A-Z][A-Z\d-]*-)(\d+)\s+\1(\d+)$/u);
+  if (variant) return '变式 '+variant[1]+variant[2]+'、'+variant[3];
+  const linked = text.match(/^\[\[([A-Z][A-Z\d-]*-Q-\d+)\]\]\s+(.+)$/su);
+  if (linked) {
+    const item = linked[2].match(/^(?:取)?第[（(](\d+)[）)]问/u);
+    const form = /改为判断$/u.test(linked[2]) ? '·改为判断' : '';
+    const status = linked[2].match(/(?:[（(]|^|[；;，,])(未核实|待核|节选|改编|未经改编)[）)]?$/u);
+    return '据'+linked[1]+(item ? '('+item[1]+')' : '')+form+(status ? '·'+status[1] : '');
+  }
+  const exerciseBook = text.match(/^(《[^》]+》第\d+节)\s+PDF\s+(P\d+\s+变式\d+)（[^（）]*）$/u);
+  if (exerciseBook) return exerciseBook[1]+' '+exerciseBook[2];
+  const normalized = text.replace(/(初|高)中([一二三])年级/gu,'$1$2')
+    .replace(/([初高][一二三])([上下])学期/gu,'$1$2');
+  const exercise = normalized.match(/^(.*?[初高][一二三][上下]?)([^；;，,（）()]*?)(专题练习|阶段检测|期中卷|期末卷|模拟卷)(?:配套练习|教师研讨修订本)?((?:附录[一二三四五六七八九十\d]+)?第[一二三四五六七八九十百零〇\d]+题(?:（(?:节选|改编|变式)）)?)$/u);
+  if (exercise) {
+    const [,course,topic,kind,locator] = exercise;
+    const title = kind === '专题练习' && topic ? topic : topic.replace(/(?:数学)?教研组联合命题$/u,'')+kind;
+    return course+'·'+title+'·'+locator;
+  }
+  return normalized;
+}
 function compactSource(raw, shortName) {
   const full = sourceLabel(raw);
   if (!full) return '';
-  const alias = typeof shortName === 'string' && sourceLabel(shortName);
-  if (alias) return alias;
-
-  // Drop only the boilerplate in a recognized exam citation. Keep the
-  // author's paper name, original question number and any qualification.
-  const exam = full.match(/^(\d{4})年普通高等学校招生全国统一考试数学\s*[（(]([^（）()\r\n]{1,20}卷)[）)]\s*(第\s*\d+\s*题.*)$/u);
-  if (exam) return exam[1]+' '+exam[2]+' '+exam[3];
-
-  const characters = Array.from(sourceGraphemes.segment(full), part => part.segment);
-  if (characters.length <= 24) return full;
-  return characters.slice(0,14).join('')+'…'+characters.slice(-9).join('');
+  const alias = typeof shortName === 'string' && sourceLabel(shortName,false);
+  const display = alias || full;
+  if (fitSource(display) === display) return display;
+  return fitSource(abbreviatedSource(display));
 }
 function formatMeta(meta, chosen = []) {
   const selected = new Set(chosen.filter(k=>FIELD_KEYS.includes(k)));

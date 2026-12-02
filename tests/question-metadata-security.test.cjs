@@ -165,6 +165,24 @@ async function browserCases(realMath, fonts) {
       root.remove();preview.remove();
     });
   }
+  await check('export shows the public handout locator and omits private editorial records',async()=>{
+    const plan = qa.mwbHandoutQuestionPlan('##### <span class="mwb-auto-question-number">1.</span>\n\n求值。');
+    const card = {line:1, path:'private/Card.md', metadata:{
+      source:'高中同步讲义 M38 条件转化：两定点重合；原讲义所载：ADAPTED C12-L01-F02 | 内部资料/卷.tex'
+    }};
+    const root = await render(qa.handoutPlan(plan.markdown,'student').markdown);
+    try {
+      qa.mwbApplyHandoutQuestions(root,plan,'private/lesson.md',false,
+        {byLine:new Map([[card.line,card]]),showTitle:false,fields:['source']});
+      const html = await qa.exportHtml(root,'课堂讲义','',document);
+      const final = new DOMParser().parseFromString(html,'text/html');
+      for (const view of [root,final]) {
+        const printed = view.querySelector('.mwb-question-index + .mwb-question-meta')?.textContent || '';
+        ok(printed.includes('同步M38') && printed.includes('两定点重合') && printed.includes('改编'),'public locator missing');
+      }
+      ok(!/内部资料|卷\.tex|ADAPTED|C12-L01-F02/.test(html+root.outerHTML),'private editorial records survived');
+    } finally {root.remove();}
+  });
   await check('export strips stale diagnostics but preserves structural identity',async()=>{
     const root=document.createElement('main');root.dataset.mwbQuestionPolicy='strict-h5';
     root.innerHTML='<section class="mwb-handout-question" data-mwb-question-id="q-1" data-mwb-question-label="STALE_ANSWER_67321" data-mwb-source-path="private/STALE_PATH_8821.md" data-mwb-source-start="7" data-mwb-source-end="9" title="STALE_TOOLTIP_9137"><h5>例1</h5><p>学生题干</p></section>';
