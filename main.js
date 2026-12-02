@@ -1108,6 +1108,58 @@ function mwbQuestionHeadingEdit(source, lineNumber) {
   return candidate ? '##### '+candidate.title : null;
 }
 
+function mwbWriteSpaceChunks(space, height, chunkCm, doc = space.ownerDocument) {
+  space.setAttribute('data-mwb-space-px', height.toFixed(3));
+  while (space.firstChild) space.removeChild(space.firstChild);
+  for (const section of splitIntoChunks(height, chunkCm)) {
+    const chunk = doc.createElement('div');
+    chunk.className = 'mwb-answer-space-chunk';
+    chunk.style.height = section.toFixed(3) + 'px';
+    space.appendChild(chunk);
+  }
+}
+
+// Called once on a fresh student projection, after the source-mapped wrappers
+// exist. A question owns only the spaces the edition rules actually created.
+function mwbApplyQuestionSpaceMinimums(root, minimums, chunkCm, snapshot) {
+  const rows = [];
+  const rootText = snapshot?.rootLines && snapshot.entries[0]?.record.markdown.split(/\r?\n/);
+  const questions = Array.from(root.children).filter(node => node.matches('.mwb-exam-question,.mwb-handout-question'));
+  for (const [index, question] of questions.entries()) {
+    const spaces = Array.from(question.querySelectorAll('.mwb-answer-space'));
+    if (!spaces.length) continue;
+    const folderItem = question.classList.contains('mwb-exam-question');
+    const id = folderItem ? 'mwb-item-' + (index + 1) : question.getAttribute('data-mwb-question-id');
+    // Folder grouping can change the visible order without changing sources.
+    const key = folderItem ? 'card:' + question.getAttribute('data-mwb-source-path') : id;
+    const title = question.getAttribute('data-mwb-question-label') || '';
+    const ordinal = /^(\d+)\.$/.exec(title);
+    const projectedLine = Number(question.getAttribute('data-mwb-source-start'));
+    const line = snapshot?.rootLines?.[projectedLine - 1] || projectedLine;
+    const heading = rootText && /^#####[ \t]+(.+)$/.exec(rootText[line - 1] || '');
+    // A renumbered H5 may have a private answer in its source text. Only the
+    // existing parser's conventional label (e.g. 检测 1) is safe to recover.
+    const prefix = ordinal && heading && mwbAssemblyMarkdown.questionPrefix(heading[1]).trim();
+    const label = ordinal ? (prefix ? prefix + ' · ' : '') + '第 ' + ordinal[1] + ' 题'
+      : '第 ' + (index + 1) + ' 题' + (title ? ' · ' + title : '');
+    const defaultPx = spaces.reduce((sum, space) => sum + Number(space.getAttribute('data-mwb-space-px')), 0);
+    const minimumPx = (minimums[key] || 0) * CSS_PX_PER_CM;
+    if (minimumPx > defaultPx) {
+      const last = spaces[spaces.length - 1];
+      const height = Number(last.getAttribute('data-mwb-space-px')) + minimumPx - defaultPx;
+      mwbWriteSpaceChunks(last, height, chunkCm);
+    }
+    rows.push({key, id, label, line, defaultPx, totalPx:Math.max(defaultPx, minimumPx)});
+  }
+  const labels = new Set(), duplicates = new Set();
+  for (const row of rows) {
+    if (labels.has(row.label)) duplicates.add(row.label);
+    labels.add(row.label);
+  }
+  for (const row of rows) if (duplicates.has(row.label)) row.label += ' · 第 ' + row.line + ' 行';
+  return rows;
+}
+
 function mwbScanTypedLine(line,displayMath=false,context={}){
   const slots=[],literals=[];let code=0,inlineMath=!!context.openInlineMath,inlineStart=-1,mathCount=0;
   const protect=(from,to)=>{literals.push({from,to});return to;};
@@ -2663,6 +2715,18 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
   const pending = [];
   const documentHeadings = [];
   const consumed = new Set();
+  // A short section instruction can travel with the first question. Measure in
+  // the actual column so a passage that wraps into many lines stays independent.
+  const isShortIntroduction = paragraph => {
+    if (!paragraph.matches('p') || !paragraph.textContent.trim() ||
+        paragraph.querySelector('img, svg, table, .math-block, .mwb-answer-space')) return false;
+    body.appendChild(paragraph);
+    try {
+      const style = doc.defaultView.getComputedStyle(paragraph);
+      const lineHeight = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2;
+      return paragraph.getBoundingClientRect().height <= 3 * lineHeight + 1;
+    } finally { paragraph.remove(); }
+  };
   for (let index = 0; index < inputNodes.length; index++) {
     const node = inputNodes[index];
     if (consumed.has(node)) continue;
@@ -2714,6 +2778,13 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
       }
       if (documentHeadings.length) {
         if (node.matches?.('p, blockquote')) {
+          const nextQuestion = strictPolicy
+            ? next?.matches?.('.mwb-handout-question, .mwb-exam-question')
+            : next && questionGroupAt(index + 1);
+          if (nextQuestion && isShortIntroduction(node) && fitsOnFreshPage([...documentHeadings, node])) {
+            documentHeadings.push(node);
+            continue;
+          }
           const lead = [...documentHeadings.splice(0), node];
           if (isSpaceBlock(next) && placeWithFirstSpace(lead, next)) {
             // The first chunk has been placed; remaining chunks, if any,
@@ -3504,16 +3575,9 @@ function injectSpaceNodes(root, heights, settings, doc = document, skipSpaces = 
     space.setAttribute('aria-label', `第 ${index + 1} 个教师专用块对应的等高留白`);
     space.setAttribute('data-mwb-space-index', String(index));
     if (sourceTargets[index]) space.setAttribute('data-mwb-source-id', sourceTargets[index].id);
-    space.setAttribute('data-mwb-space-px', height.toFixed(3));
     space.setAttribute('data-mwb-solution-px', heights[index].toFixed(3));
     space.setAttribute('data-mwb-space-ratio', String(clampSettings(settings).ratio));
-    // Short blocks stay intact; long ones have page-break opportunities.
-    for (const section of splitIntoChunks(height, settings?.chunkCm ?? DEFAULT_SPACE_SETTINGS.chunkCm)) {
-      const chunk = doc.createElement('div');
-      chunk.className = 'mwb-answer-space-chunk';
-      chunk.style.height = `${section.toFixed(3)}px`;
-      space.appendChild(chunk);
-    }
+    mwbWriteSpaceChunks(space, height, settings?.chunkCm, doc);
     node.replaceWith(space);
     values[index] = height;
   }
@@ -3988,7 +4052,7 @@ async function mwbPaginateSavedHtml(html, doc, options = {}) {
 const { typographyCss } = (() => { const module = {exports:{}};
 module.exports = {typographyCss:"/* Mathsemble style boundaries: modal UI uses .mwb-modal; teaching material\n * uses .mwb-typography; PDF uses .mwb-print-document in isolated HTML.\n * The named teaching callout palette intentionally also works in ordinary notes.\n */\n/* One mathematical typography contract, shared verbatim by reading, A4 preview and PDF.\n * IMPORTANT: MathJax owns <mjx-container> and its descendant SVG dimensions, baseline,\n * viewBox, overflow and font metrics. Never apply generic svg{height:auto} here.\n */\n.mwb-typography {\n  font-family: \"Noto Serif CJK SC\", \"Songti SC\", \"SimSun\", serif;\n  font-size: 11pt;\n  line-height: 1.65;\n  letter-spacing: normal;\n  font-kerning: normal;\n  overflow: visible;\n}\n.mwb-typography p,\n.mwb-typography ul,\n.mwb-typography ol {\n  margin-block: 0.55em;\n  line-height: inherit;\n}\n.mwb-typography li { margin-block: 0.24em; line-height: inherit; }\n/* Host themes give HRs rem-based gaps while isolated PDF uses browser defaults.\n * Fix the paper geometry in both contexts; ordinary note styling is untouched. */\n.mwb-typography.mwb-print-document hr {\n  box-sizing: border-box;\n  height: 0;\n  margin: 0.5em 0;\n  padding: 0;\n  border: 0;\n  border-top: 1px solid #999;\n}\n.mwb-typography h1,\n.mwb-typography h2,\n.mwb-typography h3,\n.mwb-typography h4,\n.mwb-typography h5,\n.mwb-typography h6 {\n  line-height: 1.45;\n  margin-block: 0.85em 0.4em;\n  break-after: avoid;\n}\n.mwb-typography h1 { font-size: 1.42em; }\n.mwb-typography h2 { font-size: 1.27em; }\n.mwb-typography h3 { font-size: 1.13em; }\n.mwb-typography h4 { font-size: 1.03em; }\n.mwb-typography h5 { font-size: 1.03em; font-weight: 700; }\n.mwb-typography h6 { font-size: 1em; font-weight: 600; }\n.mwb-typography img {\n  max-width: 100%; height: auto; filter: none;\n  object-fit: contain;\n}\n/* Only known TikZ wrappers are scaled. Never select arbitrary SVG descendants. */\n.mwb-typography :is(.tikzjax, .tikzjax-output, .mwb-tikz, .tikz) > svg,\n.mwb-typography .block-language-tikz svg,\n.mwb-typography .block-language-tikzjax svg {\n  max-width: 100%; height: auto; filter: none;\n}\n.mwb-typography .mwb-answer-slot {\n  display: inline-block;\n  box-sizing: border-box;\n  min-width: 3em;\n  min-height: 1.35em;\n  padding-inline: 0.18em;\n  /* Answer text is intentionally transparent. A currentColor underline would\n     therefore be transparent too; the writing line needs its own ink color. */\n  --mwb-answer-underline-color: var(--text-normal, #141414);\n  border-bottom: 1px solid var(--mwb-answer-underline-color);\n  vertical-align: baseline;\n  color: transparent;\n  white-space: nowrap;\n}\n/* Teacher-mode fill answers: red text centered on a persistent black line.\n * Choice letters use mwb-answer-revealed instead and are never underlined.\n * Math answers use TeX \\underline{\\color{red}{...}} for correct MathJax baselines. */\n.mwb-typography .mwb-teacher-fill-slot {\n  display: inline-block;\n  box-sizing: border-box;\n  min-width: 3em;\n  min-height: 1.35em;\n  padding-inline: 0.18em;\n  border: 0;\n  border-bottom: 1px solid var(--mwb-answer-underline-color, #141414);\n  color: #ad2323;\n  font-weight: 600;\n  text-align: center;\n  white-space: nowrap;\n  vertical-align: baseline;\n  print-color-adjust: exact;\n  -webkit-print-color-adjust: exact;\n}\n.mwb-print-document .mwb-teacher-fill-slot {\n  border-bottom-color: #141414;\n}\n/* Choice slots reserve a little inline space in parentheses, NEVER a writing line. */\n.mwb-typography .mwb-choice-slot,\n.mwb-typography.mwb-print-document .mwb-choice-slot {\n  display: inline-block;\n  min-width: 1.4em;\n  min-height: 0;\n  padding: 0;\n  border: 0;\n  border-bottom: none;\n  box-shadow: none;\n  background: transparent;\n  vertical-align: baseline;\n  text-decoration: none;\n  white-space: nowrap;\n}\n.mwb-typography .mwb-answer-revealed { color: #ad2323; font-weight: 600; }\n.mwb-typography blockquote { margin-block: 0.8em; padding: 0.3em 0.85em; border-left: 3px solid #999; }\n.mwb-typography .callout { border: 1px solid #bbb; border-radius: 4px; padding: 0.4em 0.75em; margin-block: 0.7em; }\n.mwb-print-document .callout-icon,\n.mwb-print-document .callout-fold { display: none; }\n.mwb-typography table { border-collapse: collapse; max-width: 100%; }\n.mwb-typography td, .mwb-typography th { border: 1px solid #999; padding: 0.25em 0.45em; }\n/* A unified print-mode font/color, distinct from dark-theme reading foreground. */\n.mwb-print-document { color: #141414; background: white; }\n/* Keep explicit Markdown page breaks when saved HTML is printed directly.\n * The A4 paginator consumes these markers before placing content on paper. */\n.mwb-print-document .mwb-page-break {\n  display: block;\n  height: 0;\n  margin: 0;\n  padding: 0;\n  border: 0;\n  break-before: page;\n  page-break-before: always;\n}\n/* Keep ink black even when the original Obsidian theme is dark or inherited\n   text fill is transparent. This is separate from the hidden answer content. */\n.mwb-print-document .mwb-answer-slot {\n  --mwb-answer-underline-color: #141414;\n  border-bottom-color: #141414;\n  print-color-adjust: exact;\n  -webkit-print-color-adjust: exact;\n}\n/* White print background; unthemed callouts retain a gray fallback border. */\n.mwb-typography.mwb-print-document .callout { background: #fff; border-color: #c4c4c4; border-left: 2px solid #999; }\n/* Teacher solutions must occupy the same geometry in preview and isolated PDF. */\n.mwb-print-document .callout-title { display: block; font-weight: 600; line-height: 1.5; padding: 0; margin: 0 0 0.35em; }\n.mwb-print-document .callout-content { display: block; padding: 0; margin: 0; }\n/* Export-only callout expansion: Obsidian themes can make folded content\n   display:none with higher specificity. Do not change the reading view. */\n.mwb-typography.mwb-print-document .callout > .callout-content,\n.mwb-typography.mwb-print-document .callout.is-collapsed > .callout-content {\n  display: block;\n  visibility: visible;\n}\n.mwb-print-document .callout-content > :first-child { margin-top: 0; }\n.mwb-print-document .callout-content > :last-child { margin-bottom: 0; }\n/* TikZJax can invert drawings in dark themes; the paper output stays unfiltered. */\n/* stylelint-disable-next-line selector-type-no-unknown -- MathJax creates mjx-container DOM elements. */\n.mwb-print-document mjx-container svg { filter: none; }\n.mwb-print-document pre,\n.mwb-print-document figure,\n.mwb-print-document table,\n.mwb-print-document blockquote { break-inside: avoid; }\n.mwb-print-document p,\n.mwb-print-document li { orphans: 2; widows: 2; }\n/* Do not force height, overflow, vertical-align or display on MathJax containers. */\n\n/* Student response space measured from the fully rendered teacher solution.\n * Short questions with a response space are permitted to split on these chunks;\n * the first prompt paragraph remains protected by the rule below. */\n.mwb-print-document .mwb-answer-space {\n  display: block;\n  box-sizing: border-box;\n  width: 100%;\n  margin: 0;\n  padding: 0;\n  border: 0;\n  background: transparent;\n  overflow: visible;\n  break-inside: auto;\n  page-break-inside: auto;\n}\n.mwb-print-document .mwb-answer-space-chunk {\n  box-sizing: border-box;\n  display: block;\n  width: 100%;\n  margin: 0;\n  padding: 0;\n  border: 0;\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\n/* v0.1.4: options use the SAME responsive grid after live measurement. */\n.mwb-typography :is(ul,ol).mwb-options {\n  display: grid;\n  gap: 0.3em 12px;\n  margin: 0.3em 0 0.7em;\n  padding: 0;\n  list-style: none;\n  break-inside: avoid;\n}\n.mwb-typography .mwb-options li { list-style: none; margin:0; min-width:0; }\n.mwb-typography .mwb-options-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }\n.mwb-typography .mwb-options-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.mwb-typography .mwb-options-1 { grid-template-columns: minmax(0, 1fr); }\n/* Measure natural, unwrapped MathJax and text widths without retaining these rules in PDF. */\n.mwb-typography :is(ul,ol).mwb-options.mwb-options-measuring { display: block; padding: 0; margin: 0; }\n.mwb-typography :is(ul,ol).mwb-options.mwb-options-measuring > li {\n  display: block;\n  width: max-content;\n  max-width: none;\n  white-space: nowrap;\n  margin:0;\n  padding:0;\n  list-style:none;\n}\n.mwb-typography .mwb-options-1 > li { overflow-wrap: anywhere; }\n/* Q numbering and sectional headers are print content, not Obsidian file metadata. */\n.mwb-print-document .mwb-exam-title { font-size: 18pt; text-align:center; margin: 0 0 0.85em; line-height:1.4; }\n.mwb-print-document .mwb-exam-section {\n  font-weight:700; font-size: 12pt; margin: 1.15em 0 0.65em;\n  break-after:avoid; page-break-after:avoid;\n}\n.mwb-print-document .mwb-exam-question { margin: 0 0 1.05em; break-inside: auto; }\n.mwb-print-document .mwb-exam-question.mwb-question-keep { break-inside: avoid; page-break-inside: avoid; }\n.mwb-print-document .mwb-number-only { break-after: avoid; page-break-after: avoid; }\n.mwb-print-document .mwb-question-index { font-weight:700; display:inline-block; margin-right:0.42em; white-space:nowrap; vertical-align:baseline; }\n.mwb-print-document .mwb-exam-question-content > p:first-child { break-after: avoid; page-break-after:avoid; }\n/* stylelint-disable-next-line selector-type-no-unknown -- MathJax creates mjx-container DOM elements. */\n.mwb-print-document mjx-container[display=\"true\"],\n.mwb-print-document .math.math-block,\n.mwb-print-document .block-language-tikz,\n.mwb-print-document .block-language-tikzjax { break-inside: avoid; page-break-inside: avoid; }\n/* No forced no-break for a *long* question; a long answer space can split. */\n\n/* v0.1.4.1: MathJax-based answers have a stable underlined inline slot. */\n.mwb-typography .mwb-answer-slot-math { min-width: 3em; height: 1.65em; line-height: 1.65em; }\n.mwb-print-document .mwb-exam-edition {\n  text-align: right; font-size: 9pt; font-weight: 600; color:#444;\n  margin: -0.85em 0 0.85em;\n}\n\n/* Mathsemble mathematics teaching palette — reading-view reach fix (2026-10-23).\n * Read/Live Preview: match native Obsidian .callout markup DIRECTLY, even for\n * notes lacking YAML or Mathsemble class annotations. The previous version\n * required .mwb-math-material/.mwb-answer-note and could miss regular notes.\n * Keep colors independent of edition-specific - Callout projection.\n * Example questions remain ordinary Markdown; [!example] gets no special look.\n * Do not globally style mark, strong, body fonts, or MathJax containers.\n */\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout:is(\n  [data-callout=\"definition\"],\n  [data-callout=\"theorem\"],\n  [data-callout=\"method\"],\n  [data-callout=\"conclusion\"],\n  [data-callout=\"attention\"],\n  [data-callout=\"thinking\"],\n  [data-callout=\"answer\"],\n  [data-callout=\"scaffold\"],\n  [data-callout=\"solution\"]\n) {\n  background-color: transparent;\n  /* Match all four edge colors without changing the existing border widths. */\n  border-color: var(--mwb-callout-accent, #999);\n}\n/* Default Obsidian callouts have zero-width borders. Draw a matching inner\n * outline as well as the left accent so all four edges are visible without\n * changing their box geometry. Paper retains its physical 2px left border. */\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6) .callout:is(\n  [data-callout=\"definition\"],\n  [data-callout=\"theorem\"],\n  [data-callout=\"method\"],\n  [data-callout=\"conclusion\"],\n  [data-callout=\"attention\"],\n  [data-callout=\"thinking\"],\n  [data-callout=\"answer\"],\n  [data-callout=\"scaffold\"],\n  [data-callout=\"solution\"]\n) {\n  box-shadow: inset 3px 0 0 var(--mwb-callout-accent, #999),\n    inset 0 0 0 1px var(--mwb-callout-accent, #999);\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout:is(\n  [data-callout=\"definition\"],\n  [data-callout=\"theorem\"],\n  [data-callout=\"method\"],\n  [data-callout=\"conclusion\"],\n  [data-callout=\"attention\"],\n  [data-callout=\"thinking\"],\n  [data-callout=\"answer\"],\n  [data-callout=\"scaffold\"],\n  [data-callout=\"solution\"]\n) > .callout-title {\n  color: var(--mwb-callout-title-ink, #444);\n  font-weight: 600;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"definition\"] {\n  --callout-color: 46, 164, 79;\n  --callout-icon: book-open;\n  --mwb-callout-accent: #2ea44f;\n  --mwb-callout-title-ink: #237b39;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"theorem\"] {\n  --callout-color: 47, 129, 247;\n  --callout-icon: sigma;\n  --mwb-callout-accent: #2f81f7;\n  --mwb-callout-title-ink: #1f64c2;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"method\"] {\n  --callout-color: 155, 89, 182;\n  --callout-icon: lightbulb;\n  --mwb-callout-accent: #9b59b6;\n  --mwb-callout-title-ink: #793a97;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"conclusion\"] {\n  --callout-color: 0, 168, 150;\n  --callout-icon: check-circle;\n  --mwb-callout-accent: #00a896;\n  --mwb-callout-title-ink: #007d70;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"attention\"] {\n  --callout-color: 241, 196, 15;\n  --callout-icon: alert-triangle;\n  --mwb-callout-accent: #f1c40f;\n  --mwb-callout-title-ink: #866600;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"thinking\"] {\n  --callout-color: 99, 110, 114;\n  --callout-icon: help-circle;\n  --mwb-callout-accent: #636e72;\n  --mwb-callout-title-ink: #525c60;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"answer\"] {\n  --callout-color: 230, 126, 34;\n  --callout-icon: list-ordered;\n  --mwb-callout-accent: #e67e22;\n  --mwb-callout-title-ink: #a44f06;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"scaffold\"] {\n  --callout-color: 143, 112, 181;\n  --callout-icon: list-checks;\n  --mwb-callout-accent: #8f70b5;\n  --mwb-callout-title-ink: #684b91;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"solution\"] {\n  --callout-color: 135, 148, 173;\n  --callout-icon: list-ordered;\n  --mwb-callout-accent: #8794ad;\n  --mwb-callout-title-ink: #53637e;\n}\n\n/* v0.2.1: optional metadata is always separate from math/answer DOM. */\n.mwb-typography .mwb-print-meta { color:#666; font-size:8.5pt; line-height:1.5;\n  display:flex; flex-wrap:wrap; gap:0.12em 1.1em; margin:0.2em 0 0.45em;\n  break-inside:avoid; }\n.mwb-typography .mwb-print-meta-item { white-space:normal; overflow-wrap:anywhere; }\n.mwb-typography .mwb-long-document { line-height:inherit; }\n\n/* v0.1.7: literal Markdown writing blanks, not LaTeX or answer reveal slots. */\n.mwb-typography .mwb-fixed-blank {\n  display:inline-block; box-sizing:border-box; min-height:1em;\n  border-bottom:1px solid #333; margin:0 0.22em; vertical-align:baseline;\n}\n/* Marker - controls student/teacher projection in JavaScript only; + is shared.\n * Do not apply visibility, fixed height, text recoloring or break-inside rules\n * based on callout names; long teacher solutions must remain fully measurable. */\n/* Headings must stay with following paragraphs. Do NOT break before all H2:\n   an automatic new page on every unit wastes sheets and disrupts space. */\n@media print {\n  .mwb-print-document h2,.mwb-print-document h3,.mwb-print-document h4 { break-after:avoid; page-break-after:avoid; }\n  .mwb-print-document .mwb-fixed-blank { border-bottom-color:#333; }\n}\n\n/* Source-mapped question containers add no padding or extra height. */\n.mwb-print-document .mwb-handout-question { display: flow-root; margin: 0; padding: 0; }\n.mwb-print-document .mwb-section-leaders { display: flow-root; margin: 0; padding: 0; }\n\n/* Physical layout is shared by the A4 preview, saved HTML and PDF. The\n * paginator fills explicit column bodies in reading order, not CSS columns. */\n.mwb-print-document[data-mwb-layout=\"two-column\"] .mwb-paper-two-column .mwb-paper-columns {\n  display: flex; height: 100%; gap: 8mm;\n}\n.mwb-print-document[data-mwb-layout=\"two-column\"] .mwb-paper-two-column .mwb-paper-body {\n  flex: 1; min-width: 0; width: 0; height: 100%;\n}\n.mwb-print-document[data-mwb-layout=\"trial\"] .mwb-paper.mwb-paper-trial {\n  display: flex; flex-direction: column; padding-top: 20mm;\n}\n.mwb-print-document .mwb-trial-header { flex: none; margin: 0; padding: 0; color: #141414; }\n.mwb-print-document table.mwb-trial-table {\n  table-layout: fixed; border-collapse: collapse; width: 100%; max-width: 100%;\n  margin: 0; font-size: 10.5pt; line-height: 1.55; background: #fff;\n}\n.mwb-print-document .mwb-trial-table :is(th, td) {\n  border: 1px solid #888; padding: 2mm; height: 10mm;\n  vertical-align: middle; color: #141414; background: #fff;\n  white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal;\n}\n.mwb-print-document .mwb-trial-table tr:nth-child(-n+2) > :is(th, td) {\n  height: 7.5mm; padding-block: 1.5mm; line-height: 1.15;\n  text-align: center;\n}\n.mwb-print-document .mwb-trial-table th { text-align: center; font-weight: 700; }\n.mwb-print-document .mwb-trial-table td { text-align: left; font-weight: 400; }\n.mwb-print-document .mwb-trial-content-label {\n  box-sizing: border-box; border: 1px solid #888; border-top: 0; border-bottom: 0;\n  padding: 1.5mm; margin: 0; text-align: center; font-weight: 700;\n  color: #141414; background: #ddd; line-height: 1.5;\n  print-color-adjust: exact; -webkit-print-color-adjust: exact;\n}\n.mwb-print-document .mwb-trial-frame {\n  box-sizing: border-box; flex: 1; min-height: 0;\n  border: 1px solid #888; padding: 4mm;\n}\n.mwb-print-document .mwb-trial-frame > .mwb-paper-body { height: 100%; width: 100%; }\n\n/* Modal-only UI rules below are excluded from export CSS. */\n"};
 return module.exports; })();
-const { DEFAULT_SPACE_SETTINGS, studentSpacePlan, teacherOnlyCalloutIndices, teacherSolutionHeights, injectSpaceNodes, auditSpaceGeometry, assertMeasurementWidth } = (() => { const module = {exports:{}};
+const { DEFAULT_SPACE_SETTINGS, CSS_PX_PER_CM, splitIntoChunks, studentSpacePlan, teacherOnlyCalloutIndices, teacherSolutionHeights, injectSpaceNodes, auditSpaceGeometry, assertMeasurementWidth } = (() => { const module = {exports:{}};
 'use strict';
 
 // Student exam space is derived from the *rendered* teacher solution. Do not
@@ -4200,16 +4264,9 @@ function injectSpaceNodes(root, heights, settings, doc = document, skipSpaces = 
     space.setAttribute('aria-label', `第 ${index + 1} 个教师专用块对应的等高留白`);
     space.setAttribute('data-mwb-space-index', String(index));
     if (sourceTargets[index]) space.setAttribute('data-mwb-source-id', sourceTargets[index].id);
-    space.setAttribute('data-mwb-space-px', height.toFixed(3));
     space.setAttribute('data-mwb-solution-px', heights[index].toFixed(3));
     space.setAttribute('data-mwb-space-ratio', String(clampSettings(settings).ratio));
-    // Short blocks stay intact; long ones have page-break opportunities.
-    for (const section of splitIntoChunks(height, settings?.chunkCm ?? DEFAULT_SPACE_SETTINGS.chunkCm)) {
-      const chunk = doc.createElement('div');
-      chunk.className = 'mwb-answer-space-chunk';
-      chunk.style.height = `${section.toFixed(3)}px`;
-      space.appendChild(chunk);
-    }
+    mwbWriteSpaceChunks(space, height, settings?.chunkCm, doc);
     node.replaceWith(space);
     values[index] = height;
   }
@@ -6146,7 +6203,8 @@ function addSection(plan,title) {
 function removeEntry(plan,entryId) {
   const next=validatePlan(plan);
   if (!next.entries.some(entry => entry.entryId === entryId)) throw new Error('编排项不存在');
-  next.entries=next.entries.filter(entry => entry.entryId !== entryId); return next;
+  next.entries=next.entries.filter(entry => entry.entryId !== entryId);
+  return validatePlan(next);
 }
 function moveEntry(plan,entryId,targetIndex) {
   const next=validatePlan(plan), sourceIndex=next.entries.findIndex(entry => entry.entryId === entryId);
@@ -9727,7 +9785,7 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
           this.candidate===candidate&&JSON.stringify(this.view.plan)===beforePlan&&JSON.stringify(this.view.settings)===beforeSettings;
         const result=await service.applyBlueprintCandidate(clone(this.view.plan),candidate,{...options,isCurrent});
         if(!isCurrent())throw new Error('编排或目录设置已变化，旧候选未应用；请重新生成');
-        this.view.index=result.index;this.view.indexState='ready';this.view.populateFilters();this.view.renderTree();this.view.setPlan(result.plan);this.view.pendingBlueprintRun=result.run;
+        this.view.index=result.index;this.view.indexState='ready';this.view.populateFilters();this.view.renderTree();this.view.setPlan(result.plan,'按配额组卷',result.run||null);
         this.view.setStatus('已应用完整配额；保存方案时将同时保存配额归属与锁定记录。');this.close();
       });
     }
@@ -9842,7 +9900,7 @@ module.exports = function createFamilyModal({Modal,Component,core,service,render
         const isCurrent=()=>options.isCurrent()&&this.candidate===candidate&&this.current(this.candidateSnapshot);
         const result=await service.applyFamilyReplacement(clone(this.view.plan),candidate,key,{...options,isCurrent});
         if(!isCurrent())throw new Error('编排已变化，本次替换未应用');
-        this.view.index=result.index;this.view.indexState='ready';this.view.populateFilters();this.view.renderTree();this.view.setPlan(result.plan);this.view.pendingBlueprintRun=result.run||null;
+        this.view.index=result.index;this.view.indexState='ready';this.view.populateFilters();this.view.renderTree();this.view.setPlan(result.plan,'同族换题',result.run||null);
         this.view.setStatus('已替换同族题，位置、卷内标题和角色保持。'+(result.run?'保存方案时会同时保存新的配额记录。':'请保存方案。'));this.close();
       });
     }
@@ -9970,7 +10028,7 @@ module.exports = function createSimilarityModal({Modal,Component,core,service,re
         const isCurrent=()=>options.isCurrent()&&this.candidate===candidate&&this.current(this.candidateSnapshot);
         const result=await service.applySimilarityReplacement(clone(this.view.plan),candidate,key,{...options,isCurrent});
         if(!isCurrent())throw new Error('编排已变化，本次替换未应用');
-        this.view.index=result.index;this.view.indexState='ready';this.view.populateFilters();this.view.renderTree();this.view.setPlan(result.plan);this.view.pendingBlueprintRun=result.run||null;
+        this.view.index=result.index;this.view.indexState='ready';this.view.populateFilters();this.view.renderTree();this.view.setPlan(result.plan,'相似换题',result.run||null);
         this.view.setStatus('已选用候选题。请核对题意与卷内设置。'+(result.run?'保存方案时会同时保存新的配额记录。':'请保存方案。'));this.close();
       });
     }
@@ -10005,6 +10063,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.plan = core.createPlan();
       this.planPath = null;
       this.dirty = false;
+      this.undoStep = null;
+      this.pendingBlueprintRun = null;
       this.index = {items:[],issues:[]};
       this.indexState = 'unread';
       this.settings = {questionRoots:[],knowledgeRoots:[],recursive:true};
@@ -10047,8 +10107,14 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     async setState(state, result) {
       if (state?.plan) {
         try {
-          this.plan = core.validatePlan(state.plan);
-          this.planPath = typeof state.planPath === 'string' ? state.planPath : null;
+          const plan = core.validatePlan(state.plan);
+          const path = typeof state.planPath === 'string' ? state.planPath : null;
+          if (this.planPath !== path || JSON.stringify(this.plan) !== JSON.stringify(plan)) {
+            this.undoStep = null;
+            this.pendingBlueprintRun = null;
+          }
+          this.plan = plan;
+          this.planPath = path;
           this.dirty = !!state.dirty;
           if (state.filters && typeof state.filters === 'object') {
             delete this.filters.chapter; delete this.filters.section;
@@ -10168,30 +10234,56 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.restoreWorkspaceAnchor(mode);
       this.app.workspace.requestSaveLayout?.();
     }
-    stateChanged() {
+    stateChanged(dirty = true) {
       this.similarityModal?.invalidate('编排已变化，请刷新候选。');
       if(this.presentationModal&&!this.presentationModal.closed)this.presentationModal.fail(new Error('编排已变化，请重新打开逐题投影'));
       this.clearArrangementDrag();
       this.clearSelection('编排已变化，请重新生成候选。');
-      this.dirty = true;
+      this.dirty = dirty;
       this.pendingDiscard = null;
       this.app.workspace.requestSaveLayout?.();
       this.updateSummary();
     }
-    setPlan(plan) {
+    recordEdit(plan, label, run = this.pendingBlueprintRun, input = null) {
+      // Plan edits replace immutable values. Keeping the previous draft also
+      // keeps its exact quota assignments and locks, without touching sidecars.
+      if (!input || this.undoStep?.input !== input) {
+        this.undoStep = {plan:this.plan, run:this.pendingBlueprintRun, dirty:this.dirty, label, input};
+      }
       this.plan = plan;
+      this.pendingBlueprintRun = run;
       this.stateChanged();
+    }
+    setPlan(plan, label = '编辑编排', run = this.pendingBlueprintRun) {
+      if (JSON.stringify(plan) === JSON.stringify(this.plan) && run === this.pendingBlueprintRun) return;
+      this.recordEdit(plan,label,run);
       this.refreshPlanSettings();
       this.renderOutline();
       this.renderResults();
     }
-    applyPlanSettings(settings) {
+    undoLastEdit() {
+      const step = this.undoStep;
+      if (!step || this.closed || this.actionBusy || this.scanBusy) return;
+      const modals = [this.blueprintModal,this.familyModal,this.similarityModal,this.presentationModal,this.usageModal,this.libraryModal];
+      if (modals.some(modal => modal && !modal.closed)) return;
+      this.undoStep = null;
+      // Fresh identity prevents a pre-edit preview from becoming current again.
+      this.plan = {...step.plan};
+      this.pendingBlueprintRun = step.run;
+      this.titleInput.value = this.plan.title;
+      this.stateChanged(step.dirty);
+      this.refreshPlanSettings();
+      this.renderOutline();
+      this.renderResults();
+      this.setStatus('已撤销' + step.label + '。');
+    }
+    applyPlanSettings(settings, input = null) {
       if(this.closed)throw new Error('编排工作区已关闭，请重新打开方案后再应用设置');
       if(this.actionBusy||this.scanBusy)throw new Error('编排正在处理其他操作，请完成后再应用设置');
       const course=core.validateCourse(settings.course),output=core.validateOutputSettings(settings.output);
       if(JSON.stringify(course)===JSON.stringify(this.plan.course)&&JSON.stringify(output)===JSON.stringify(this.plan.output))return false;
-      this.plan=core.validatePlan({...this.plan,course,output});
-      this.stateChanged();this.refreshPlanSettings();
+      this.recordEdit(core.validatePlan({...this.plan,course,output}),'修改课程与排版',this.pendingBlueprintRun,input);
+      this.refreshPlanSettings();
       return true;
     }
     bindPreviewSettings() {
@@ -10257,9 +10349,9 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const body=this.el('div',panel,'mwb-assembly-plan-settings-body');
       this.el('p',body,'mwb-assembly-muted','随“保存方案”保存；下次从此方案生成 A4 时恢复。');
       const inputs={course:new Map(),output:new Map(),callouts:new Map(),follow:null};this.planSettingsInputs=inputs;
-      const edit=change=>{
+      const edit=(change,input)=>{
         if(this.planSettingsInputs!==inputs||!panel.isConnected)return;
-        try{if(this.applyPlanSettings(change()))this.setStatus('课程与排版已修改，请保存方案。');}
+        try{if(this.applyPlanSettings(change(),input))this.setStatus('课程与排版已修改，请保存方案。');}
         catch(error){this.refreshPlanSettings();this.setStatus(errorText(error),true);}
       };
       const followLabel=this.el('label',body,'mwb-assembly-check');
@@ -10273,7 +10365,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if(key==='objectives')input.rows=3;
         if(key==='teacher')input.placeholder='留空使用孙老师';
         this.planSettingsInputs.course.set(key,input);
-        input.addEventListener('input',()=>edit(()=>({course:{...this.plan.course,[key]:input.value},output:this.plan.output})));
+        input.addEventListener('input',()=>edit(()=>({course:{...this.plan.course,[key]:input.value},output:this.plan.output}),input));
       }
       const select=(key,label,choices,group)=>{
         const input=this.field(body,label,'select');input.dataset.outputField=key;
@@ -10364,6 +10456,10 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         this.sourceStateEl.classList.toggle('is-dirty',attention);
       }
       for(const button of this.primaryButtons||[])button.disabled=this.actionBusy||this.scanBusy;
+      if (this.undoButton) {
+        this.undoButton.disabled = !this.undoStep || this.actionBusy || this.scanBusy;
+        this.undoButton.title = this.undoStep ? '撤销' + this.undoStep.label : '当前没有可撤销的编排编辑';
+      }
       for(const add of this.results?.querySelectorAll('.mwb-assembly-add')||[])
         add.disabled=this.actionBusy||this.scanBusy||add.closest('.mwb-assembly-result').classList.contains('is-added');
       const previewAdd=this.preview?.querySelector('.mwb-assembly-preview-add');
@@ -10426,6 +10522,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     }
     async onClose() {
       this.closed = true;
+      this.undoStep = null;
       this.resetSearchInput();
       this.blueprintModal?.close();
       this.familyModal?.close();
@@ -10556,13 +10653,17 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.contentEl.replaceChildren();
       this.root = this.el('div', this.contentEl, 'mwb-assembly');
       this.root.setAttribute('aria-label','选材与编排');
+      this.root.addEventListener('focusout',event=>{
+        if (this.undoStep?.input === event.target) this.undoStep.input = null;
+      });
       const toolbar = this.el('header', this.root, 'mwb-assembly-toolbar');
       this.titleInput = this.field(toolbar, '讲义标题');
       this.titleInput.value = this.plan.title;
       this.titleInput.maxLength = 200;
       this.titleInput.addEventListener('input', () => {
         if (this.actionBusy) { this.titleInput.value=this.plan.title; return; }
-        this.plan = {...this.plan,title:this.titleInput.value.trim() || '新讲义'}; this.stateChanged();
+        const title = this.titleInput.value.trim() || '新讲义';
+        if (title !== this.plan.title) this.recordEdit({...this.plan,title},'修改讲义标题',this.pendingBlueprintRun,this.titleInput);
       });
       this.titleInput.addEventListener('blur', () => { if (!this.titleInput.value.trim()) this.titleInput.value=this.plan.title; });
       this.modeNav=this.el('nav',toolbar,'mwb-assembly-mode-nav');this.modeNav.setAttribute('aria-label','选材与编排模式');
@@ -10572,6 +10673,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const primary=this.el('div',toolbar,'mwb-assembly-primary-actions');
       const save=this.button(primary, '保存方案', () => this.saveCurrentPlan(false));
       save.title=planSaveHint;
+      this.undoButton = this.button(primary,'撤销上一步',()=>this.undoLastEdit());
+      this.undoButton.dataset.action = 'undo-arrangement';
       const pdf=this.button(primary, '预览 A4', () => this.runAction('准备临时 A4 预览', async () => {
         await service.preview(core.validatePlan(this.plan), this.index,this.bindPreviewContext());
         this.setStatus('临时 A4 预览已打开。需要 Markdown 时，请在方案操作中保存讲义。');
@@ -10590,7 +10693,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       if(openPresentation)this.button(menuActions,'逐题投影',()=>openPresentation(this));
       this.button(menuActions, '新建', () => {
         if (this.actionBusy || !this.confirmDiscard('new','新建')) return;
-        this.plan = core.createPlan(); this.planPath = null; this.dirty = false; this.pendingBlueprintRun=null;
+        this.plan = core.createPlan(); this.planPath = null; this.dirty = false; this.pendingBlueprintRun=null;this.undoStep=null;
         this.render(); this.setStatus('新建方案，可加入知识与题目。');
       });
       this.button(menuActions, '另存方案', () => this.saveCurrentPlan(true));
@@ -11247,7 +11350,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           const next=core.addSelectedQuestions(this.plan,this.usageIndex(latest,usageLedger,new Date().toISOString()),this.filters,selection.items);
           this.index=latest;this.indexState='ready';this.selection=null;
           this.selectionNotice=`已将 ${count} 道题加入编排，可在“预览编排”调整顺序和角色。`;
-          this.populateFilters();this.renderTree();this.setPlan(next);
+          this.populateFilters();this.renderTree();this.setPlan(next,'加入候选题');
           this.setStatus(this.selectionNotice);
         } catch(error) {
           if(this.closed)return;
@@ -11273,7 +11376,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if (!current) {this.notice('素材已变化，请重新选择');return;}
         item=current;
       }
-      try {this.setPlan(core.addItem(this.plan,item));this.setStatus(`已加入${item.kind==='knowledge'?'整篇知识':'题目'}：${item.title}`);}
+      try {this.setPlan(core.addItem(this.plan,item),'加入素材');this.setStatus(`已加入${item.kind==='knowledge'?'整篇知识':'题目'}：${item.title}`);}
       catch(error){this.setStatus(errorText(error),true);this.notice(errorText(error));}
     }
     async showItem(item,origin) {
@@ -11345,7 +11448,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const add=this.button(sectionForm,'加入分区',()=>{
         if(this.closed||!sectionMenu.isConnected||this.actionBusy||this.scanBusy)return;
         const title=this.arrangementSectionInput.value.trim();if(!title){this.notice('请输入分区标题');return;}
-        this.setPlan(core.addSection(this.plan,title));this.arrangementSectionInput.value='';
+        this.setPlan(core.addSection(this.plan,title),'添加分区');this.arrangementSectionInput.value='';
         sectionMenu.open=false;sectionToggle.focus({preventScroll:true});
       });add.dataset.arrangementMutate='true';
       this.arrangementSectionInput.addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();add.click();}});
@@ -11405,15 +11508,13 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         return core.moveSection(plan,entryId,sectionIndex+direction);
       },row);
     }
-    changeArrangement(entryId,change,row) {
+    changeArrangement(entryId,change,row,label = '移动编排项') {
       if(this.closed||this.workspaceMode!=='arrangement'||this.actionBusy||this.scanBusy)return;
       if(row&&!row.isConnected)return;
       const index=this.plan.entries.findIndex(entry=>entry.entryId===entryId);
       if(index<0)return;
       try {
-        const next=change(this.plan,index);
-        if(JSON.stringify(next)===JSON.stringify(this.plan))return;
-        this.setPlan(next);
+        this.setPlan(change(this.plan,index),label);
       }
       catch(error){this.setStatus(errorText(error),true);this.notice(errorText(error));this.renderArrangement();}
     }
@@ -11425,7 +11526,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         const next=core.updateEntry(this.plan,entryId,patch);
         const before=this.plan.entries.find(entry=>entry.entryId===entryId),after=next.entries.find(entry=>entry.entryId===entryId);
         if(before.title===after.title&&before.role===after.role)return true;
-        this.plan=next;this.stateChanged();this.renderResults();this.renderOrderingSidebar(true);
+        this.recordEdit(next,'修改卷内标题或角色');this.renderResults();this.renderOrderingSidebar(true);
         return true;
       }catch(error){this.setStatus(errorText(error),true);this.notice(errorText(error));return false;}
     }
@@ -11539,7 +11640,12 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         const run=this.pendingBlueprintRun||(runPath?await service.loadBlueprintRun(runPath,plan):undefined);
         const result=await service.updateEntryContent(plan,entryId,patch,{...options,...(run?{run}:{})});
         if(this.closed||this.plan!==plan)return;
-        this.index=result.index;this.indexState='ready';this.setPlan(result.plan);this.pendingBlueprintRun=result.run||null;
+        this.index=result.index;this.indexState='ready';
+        if (JSON.stringify(plan) === JSON.stringify(result.plan)) {
+          this.setStatus('本次内容范围与分值没有变化。');
+          return;
+        }
+        this.setPlan(result.plan,'调整内容范围与分值',result.run||null);
         this.setStatus('已更新本次内容范围与分值；原题卡保持不变。');
       });
     }
@@ -11868,7 +11974,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           const replace=action(actions,'相似换题','similarity',()=>{if(row.isConnected)openSimilarity(this,{entryId:entry.entryId});});
           replace.dataset.arrangementMutate='true';replace.title='按题族、考点或方法选择候选，并核对配额与来源';
         }
-        const remove=action(actions,entry.kind==='section'?'移除分区标题':'移除','remove',()=>this.changeArrangement(entry.entryId,plan=>core.removeEntry(plan,entry.entryId),row));
+        const remove=action(actions,entry.kind==='section'?'移除分区标题':'移除','remove',()=>this.changeArrangement(entry.entryId,plan=>core.removeEntry(plan,entry.entryId),row,'移除编排项'));
         remove.dataset.arrangementMutate='true';remove.classList.add('mwb-assembly-remove');
         if(section)remove.title='只移除分区标题，下方内容保留。';
         this.el('p',more,'mwb-assembly-muted',section?`第 ${sectionIndex+1} 个分区，共 ${sections.length} 个；整体移动标题及下方 ${section.end-section.start-1} 项内容，直到下一个分区。移除标题会保留内容。`:`第 ${index+1} 项，共 ${this.plan.entries.length} 项；位置包含题目、知识和分区。`);
@@ -11993,7 +12099,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if(item&&(status==='changed'||(status==='ok'&&entry.sourcePath!==item.path))){count++;return {...entry,sourceId:item.id||'',sourcePath:item.path,sourceFingerprint:item.fingerprint};}
         return entry;
       });
-      if(count)this.setPlan({...this.plan,entries});
+      if(count)this.setPlan({...this.plan,entries},'接受来源更新');
       const unresolved=resolved.entries.filter(row=>row.status==='missing'||row.status==='conflict').length;
       this.setStatus(`已接受 ${count} 项来源更新${unresolved?`；仍有 ${unresolved} 项缺失或冲突` : ''}。本次标题和角色保留${count?'；方案有更改，请保存':''}。`,!!unresolved);
     }
@@ -12012,6 +12118,11 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         }
         if (this.closed) return;
         this.planPath = path;
+        if (asNew) this.undoStep = null;
+        else if (this.undoStep) {
+          this.undoStep.dirty = JSON.stringify(this.undoStep.plan) !== serialized;
+          this.undoStep.input = null;
+        }
         if (JSON.stringify(this.plan) === serialized) this.dirty = false;
         this.app.workspace.requestSaveLayout?.();
         await this.refreshPlans();
@@ -12036,7 +12147,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       if(!this.confirmDiscard('load:'+path,'打开方案'))return;
       await this.runAction('打开方案',async()=>{
         const plan=core.validatePlan(await this.planSession.loadPlan(path));if(this.closed)return;
-        this.plan=plan;this.planPath=path;this.dirty=false;this.pendingDiscard=null;this.pendingBlueprintRun=null;this.render();
+        this.plan=plan;this.planPath=path;this.dirty=false;this.pendingDiscard=null;this.pendingBlueprintRun=null;this.undoStep=null;this.render();
         this.setStatus('方案已打开；缺失或变化的来源会在编排中标出。');this.app.workspace.requestSaveLayout?.();
       });
     }
@@ -13200,6 +13311,8 @@ class PreviewModal extends Modal {
     this.closed = false;
     this.generation = 0;
     this.spaceSettings = { ...DEFAULT_SPACE_SETTINGS };
+    this.questionSpaceMinimums = {};
+    this.questionSpaceRows = [];
     this.solutionOptions = { studentBlankCallouts: [], teacherVisibleCallouts: [] };
     this.planCourse = null;
     this.onApplyPlanSettings = null;
@@ -13389,6 +13502,9 @@ class PreviewModal extends Modal {
       const record = exam ? exam.items[0] : snapshot.entries[0]?.record;
       if (!record) throw new Error('源文件为空，快照未替换');
       this.sourceSnapshot = snapshot;
+      this.questionSpaceMinimums = {};
+      this.questionSpaceRows = [];
+      this.selectedQuestionSpaceKey = null;
       this.resetMediaSession();
       this.sourceScope.path = snapshot.path;
       this.file = record.file;
@@ -13477,6 +13593,85 @@ class PreviewModal extends Modal {
       const input = this.trialInputs?.get(key);
       if (input) input.value = value;
     }
+  }
+
+  createQuestionSpaceControls(parent) {
+    const group = parent.createEl('fieldset', {cls:'mwb-question-space-settings'});
+    group.createEl('legend', {text:'逐题作答区'});
+    const picker = group.createEl('label', {text:'选择题目'}).createEl('select', {attr:{'aria-label':'调整作答区的题目'}});
+    const input = group.createEl('label', {text:'本题最小总高度（cm）'}).createEl('input', {
+      type:'number', attr:{'aria-label':'本题最小作答区（厘米）', min:'0.1', max:'100', step:'0.1', placeholder:'按全卷设置', required:''}});
+    const actions = group.createDiv();
+    const apply = actions.createEl('button', {text:'应用本题设置'});
+    const reset = actions.createEl('button', {text:'恢复本题默认'});
+    const locate = actions.createEl('button', {text:'定位本题'});
+    const summary = group.createEl('small', {attr:{role:'status','aria-live':'polite'}});
+    group.createEl('small', {text:'逐题设置仅用于本次预览，重新读取源文后清除。'});
+    this.questionSpaceControls = {group, picker, input, apply, reset, locate, summary};
+    picker.onchange = () => {
+      this.selectedQuestionSpaceKey = picker.value;
+      this.loadQuestionSpaceInput();
+      this.updateQuestionSpaceControls();
+    };
+    const change = restore => {
+      const key = picker.value;
+      if (!key || !this.ready || this.renderBusy || this.exportJob || this.sourceDirty || this.sourceReadJob) return;
+      if (restore) delete this.questionSpaceMinimums[key];
+      else {
+        if (!input.reportValidity()) return;
+        this.questionSpaceMinimums[key] = input.valueAsNumber;
+      }
+      void this.renderMode('student');
+    };
+    apply.onclick = () => change(false);
+    reset.onclick = () => change(true);
+    locate.onclick = () => {
+      const row = this.questionSpaceRows.find(row => row.key === picker.value);
+      const first = row && [...(this.previewPages?.querySelectorAll('[data-mwb-question-id]') || [])]
+        .find(node => node.getAttribute('data-mwb-question-id') === row.id);
+      if (!first) return;
+      group.closest('details').open = false;
+      first.scrollIntoView({block:'start', inline:'nearest'});
+    };
+  }
+
+  loadQuestionSpaceInput() {
+    const {input, picker} = this.questionSpaceControls;
+    input.value = this.questionSpaceMinimums[picker.value] ?? '';
+  }
+
+  populateQuestionSpaceChoices() {
+    if (!this.questionSpaceControls || this.mode !== 'student') return;
+    const {picker} = this.questionSpaceControls;
+    picker.empty();
+    for (const row of this.questionSpaceRows) picker.createEl('option', {value:row.key, text:row.label});
+    if (this.questionSpaceRows.some(row => row.key === this.selectedQuestionSpaceKey)) picker.value = this.selectedQuestionSpaceKey;
+    this.selectedQuestionSpaceKey = picker.value;
+    this.loadQuestionSpaceInput();
+  }
+
+  updateQuestionSpaceControls() {
+    if (!this.questionSpaceControls) return;
+    const {picker, input, apply, reset, locate, summary} = this.questionSpaceControls;
+    const row = this.questionSpaceRows.find(row => row.key === picker.value);
+    const disabled = !row || this.mode !== 'student' || !this.ready || this.renderBusy || !!this.exportJob || this.sourceDirty || !!this.sourceReadJob;
+    picker.disabled = input.disabled = apply.disabled = disabled;
+    reset.disabled = disabled || !Object.hasOwn(this.questionSpaceMinimums, picker.value);
+    const report = this.previewPaginationReport;
+    const position = row && report?.strictQuestionPages?.find(group => group.id === row.id);
+    locate.disabled = disabled || !position;
+    let text;
+    if (this.sourceDirty || this.sourceReadJob) text = '请先更新源文并完成排版。';
+    else if (this.renderBusy) text = '正在排版…';
+    else if (!this.ready) text = '学生版预览尚未就绪。';
+    else if (!row) text = '当前没有带作答区的题目。';
+    else {
+      const pages = position ? '第 ' + position.startPage +
+        (position.endPage === position.startPage ? '' : '–' + position.endPage) + ' 页，共 ' + report.pages + ' 页' : '分页位置待核';
+      text = pages + ' · 全卷设置下本题 ' + (row.defaultPx / CSS_PX_PER_CM).toFixed(1) +
+        ' cm，当前合计 ' + (row.totalPx / CSS_PX_PER_CM).toFixed(1) + ' cm。';
+    }
+    summary.setText(text);
   }
 
   onOpen() {
@@ -13598,6 +13793,7 @@ class PreviewModal extends Modal {
       option.value = String(amount);
       if (amount === this.spaceSettings.minimumCm) option.selected = true;
     }
+    this.createQuestionSpaceControls(settingsControls);
     // Per-type choices apply only to - Callouts in this output copy.
     this.solutionModeLabels = {};
     for (const mode of ['student', 'teacher']) {
@@ -13764,6 +13960,7 @@ class PreviewModal extends Modal {
         this.previewPaginationIssue = String(error?.message || error).slice(0,1000);
         this.status.setText('A4 分页预览失败，当前显示连续内容：' + this.previewPaginationIssue);
       }
+      this.updateQuestionSpaceControls();
       this.updateCompactStatus();
     };
     const copyMetadata = diagnosticBlocks.createEl('button', {text:'复制元信息检查'});
@@ -14130,6 +14327,7 @@ class PreviewModal extends Modal {
 
   setRenderBusy(busy) {
     this.renderBusy = busy;
+    this.updateQuestionSpaceControls();
     if (this.refreshPreviewButton) this.refreshPreviewButton.setText(busy ? '取消预览' : '重新排版');
     this.updateCompactStatus();
   }
@@ -14246,6 +14444,7 @@ class PreviewModal extends Modal {
     this.diagnosticTargets = new Map();
     this.diagnosticSequence = 0;
     this.mode = mode;
+    if (this.questionSpaceControls) this.questionSpaceControls.group.hidden = mode !== 'student';
     if (this.singlePdfButton) this.singlePdfButton.setText(`保存${this.editionLabel()} PDF`);
     this.syncCalloutOptionControls();
     if (this.solutionModeLabels) {
@@ -14346,6 +14545,10 @@ class PreviewModal extends Modal {
         mwbThrowIfRenderAborted(signal);
         if (!this.documentMode && !this.exam) mwbWrapSingleQuestion(this.rendered,this.file.path);
         if (this.exam) this.rendered.setAttribute('data-mwb-question-policy','strict-h5');
+        this.questionSpaceRows = mode === 'student'
+          ? mwbApplyQuestionSpaceMinimums(this.rendered, this.questionSpaceMinimums, this.spaceSettings.chunkCm,
+            this.documentMode && !this.assemblyPreview ? this.sourceSnapshot : null) : [];
+        this.populateQuestionSpaceChoices();
         this.updateQuestionBoundaryReport();
         // Audit actual student PREVIEW geometry after all MathJax and styles
         // settle. The PDF engine may still create pagination gaps independently.
@@ -14768,6 +14971,7 @@ class PreviewModal extends Modal {
       this.cancelExportButton.style.display = busy ? '' : 'none';
       this.cancelExportButton.disabled = !busy;
     }
+    this.updateQuestionSpaceControls();
     this.updateCompactStatus();
   }
 
@@ -15033,6 +15237,7 @@ class PreviewModal extends Modal {
 
   dualExportSettings() {
     return {spaceSettings:{...this.spaceSettings}, solutionOptions:{...this.solutionOptions},
+      questionSpaceMinimums:{...this.questionSpaceMinimums},
       layout:mwbNormalizeLayout(this.layout), trialDetails:{...this.trialDetails},
       metaSelections:{student:[...this.metaSelections.student], teacher:[...this.metaSelections.teacher]},
       metaPosition:this.metaPosition, examTitle:this.examTitle};

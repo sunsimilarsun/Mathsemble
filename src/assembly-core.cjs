@@ -524,7 +524,8 @@ function addSection(plan,title) {
 function removeEntry(plan,entryId) {
   const next=validatePlan(plan);
   if (!next.entries.some(entry => entry.entryId === entryId)) throw new Error('编排项不存在');
-  next.entries=next.entries.filter(entry => entry.entryId !== entryId); return next;
+  next.entries=next.entries.filter(entry => entry.entryId !== entryId);
+  return validatePlan(next);
 }
 function moveEntry(plan,entryId,targetIndex) {
   const next=validatePlan(plan), sourceIndex=next.entries.findIndex(entry => entry.entryId === entryId);

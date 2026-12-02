@@ -89,7 +89,7 @@ module.exports = function createFamilyModal({Modal,Component,core,service,render
         const isCurrent=()=>options.isCurrent()&&this.candidate===candidate&&this.current(this.candidateSnapshot);
         const result=await service.applyFamilyReplacement(clone(this.view.plan),candidate,key,{...options,isCurrent});
         if(!isCurrent())throw new Error('编排已变化，本次替换未应用');
-        this.view.index=result.index;this.view.indexState='ready';this.view.populateFilters();this.view.renderTree();this.view.setPlan(result.plan);this.view.pendingBlueprintRun=result.run||null;
+        this.view.index=result.index;this.view.indexState='ready';this.view.populateFilters();this.view.renderTree();this.view.setPlan(result.plan,'同族换题',result.run||null);
         this.view.setStatus('已替换同族题，位置、卷内标题和角色保持。'+(result.run?'保存方案时会同时保存新的配额记录。':'请保存方案。'));this.close();
       });
     }

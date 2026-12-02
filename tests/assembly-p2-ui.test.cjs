@@ -52,6 +52,64 @@ async function browserCases(sources,css) {
     for(const input of panel.querySelectorAll('[data-part-id]'))input.checked=true;panel.querySelector('[data-part-score="a"]').value='2';
     button(panel,'应用内容与分值').click();await tick();await tick();ok(JSON.stringify(f.view.plan)===before,'partial scores were persisted');ok(f.view.statusEl.textContent.includes('所有'),'missing partial-score explanation');
   });
+  await check('undo restores a deleted scored fragment and its position without losing the earlier unsaved addition',async f=>{
+    const {view}=f;view.add(view.index.items[0]);view.switchWorkspaceMode('arrangement');
+    const panel=view.arrangementList.querySelector('.mwb-assembly-part-settings');
+    panel.querySelector('[data-part-id="b"]').click();panel.querySelector('[data-part-score="b"]').value='4.5';
+    button(panel,'应用内容与分值').click();
+    await until(()=>!view.actionBusy&&view.plan.entries[0].score===4.5,'stable part was not committed');
+    view.add(view.index.items[1]);
+    const before=JSON.stringify(view.plan),writes=f.writes.length;
+    const undo=view.root.querySelector('[data-action="undo-arrangement"]');
+    view.arrangementList.querySelector('[data-arrangement-action="remove"]').click();await tick();
+    ok(view.plan.entries.length===1&&!undo.disabled,'removal did not offer undo');
+    undo.click();await tick();
+    ok(JSON.stringify(view.plan)===before&&view.dirty,'undo lost earlier edits, position, fragment or score');
+    ok(undo.disabled&&f.writes.length===writes,'undo offered redo or wrote to disk');
+    const restored=view.arrangementList.querySelector('.mwb-assembly-part-settings');
+    restored.querySelector('[data-part-score="b"]').value='7';button(restored,'应用内容与分值').click();
+    await until(()=>!view.actionBusy&&view.plan.entries[0].score===7,'score edit missing');
+    undo.click();await tick();ok(JSON.stringify(view.plan)===before,'undoing score edit lost fragment metadata');
+    await view.saveCurrentPlan(true);
+    view.arrangementList.querySelector('[data-arrangement-action="remove"]').click();await tick();await view.saveCurrentPlan();
+    const persisted=f.nodes.get(view.planPath).content;
+    ok(!view.dirty&&JSON.parse(persisted).schemaVersion===3,'saving after removing the last scored entry left a phantom edit');
+    undo.click();await tick();
+    ok(JSON.stringify(view.plan)===before&&view.dirty&&f.nodes.get(view.planPath).content===persisted,'undo after saving did not restore the scored entry in memory');
+  });
+  await check('save keeps undo in the draft, external changes survive and open/save-as/new clear history',async f=>{
+    const {view}=f;view.add(view.index.items[0]);await view.saveCurrentPlan();
+    const file=f.nodes.get(view.planPath),saved=file.content;
+    ok(!view.undoButton.disabled&&!view.dirty,'saving discarded undo or left the saved draft dirty');
+    view.undoButton.click();await tick();
+    ok(view.plan.entries.length===0&&view.dirty&&file.content===saved,'undo after saving wrote or failed to mark differences');
+    view.add(view.index.items[1]);const external=JSON.stringify({...JSON.parse(saved),title:'另一个窗口'});
+    await view.app.vault.modify(file,external);const writes=f.writes.length;
+    await view.saveCurrentPlan();ok(view.statusEl.textContent.includes('外部修改'),'external write was not detected');
+    view.undoButton.click();await tick();
+    ok(view.plan.entries.length===0&&view.dirty&&file.content===external&&f.writes.length===writes,'undo reverted an external edit');
+    view.add(view.index.items[2]);view.savedSelect.value=file.path;await view.loadSelectedPlan();
+    ok(!view.undoButton.disabled,'discard confirmation destroyed undo before opening');await view.loadSelectedPlan();
+    ok(view.undoButton.disabled&&!view.dirty&&view.plan.title==='另一个窗口','open inherited previous undo');
+    view.add(view.index.items[1]);await view.saveCurrentPlan(true);
+    ok(view.planPath!==file.path&&view.undoButton.disabled&&file.content===external,'Save As changed the original or inherited history');
+    view.add(view.index.items[2]);const create=button(view.root,'新建');create.click();await tick();create.click();await tick();
+    ok(!view.planPath&&view.undoButton.disabled&&!view.dirty,'new draft inherited undo');
+  });
+  await check('typing coalesces during one focus, keeps native undo and skips no-op edits',async f=>{
+    const {view}=f;view.add(view.index.items[0]);await view.saveCurrentPlan();
+    const input=view.titleInput;
+    const type=value=>{input.value=value;input.dispatchEvent(new Event('input',{bubbles:true}));};
+    input.focus();type('课');type('课后');input.blur();
+    input.focus();type('课后练习');
+    const native=new KeyboardEvent('keydown',{key:'z',metaKey:true,bubbles:true,cancelable:true});input.dispatchEvent(native);
+    ok(!native.defaultPrevented&&view.plan.title==='课后练习','typing shortcut intercepted');input.blur();
+    view.setPlan(core.validatePlan(view.plan));view.undoButton.click();await tick();
+    ok(view.plan.title==='课后'&&view.titleInput.value==='课后'&&view.dirty,'refocusing did not start a new edit');
+    const current={...view.getState(),plan:core.createPlan('另一个工作区')};
+    view.add(view.index.items[1]);await view.setState(current,{});
+    ok(view.undoButton.disabled&&view.titleInput.value==='另一个工作区','restore leaked a different draft history');
+  });
   await check('class/course usage filters feed selection; another class and revoke restore eligible questions',async f=>{
     f.view.add(f.view.index.items[0]);const plan=JSON.parse(JSON.stringify(f.view.plan)),context={classId:'甲班',courseId:'数学'};
     const candidate=await f.usage.preparePlanUsage({plan,context,action:'taught'});const recorded=await f.usage.recordPlanUsage(candidate,{actionId:'one-class-use'});
@@ -87,6 +145,6 @@ test('P2 real service and view integration in Chromium',{skip:!chrome&&!process.
     const html='<!doctype html><body><script>'+script.replace(/<\/script/gi,'<\\/script')+'</script>';
     server=http.createServer((req,res)=>{if(req.method==='POST'){const chunks=[];req.on('data',c=>chunks.push(c));req.on('end',()=>res.end(crypto.createHash('sha256').update(Buffer.concat(chunks)).digest('hex')));}else{res.setHeader('Content-Type','text/html; charset=utf-8');res.end(html);}});
     await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const result=await runChromeDocument(chrome,null,path.join(dir,'profile'),{url:'http://127.0.0.1:'+server.address().port});
-    assert.deepEqual(result.filter(row=>!row.ok),[]);assert.equal(result.length,5);
+    assert.deepEqual(result.filter(row=>!row.ok),[]);assert.equal(result.length,8);
   }finally{await new Promise(resolve=>server?server.close(resolve):resolve());fs.rmSync(dir,{recursive:true,force:true,maxRetries:20,retryDelay:100});}
 });

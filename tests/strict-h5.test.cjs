@@ -158,6 +158,22 @@ async function browserCases(fixtures,math,setextSources){
   ok(r.pageOf('s1')===1&&r.pageOf('a1')===1,'short question split');
   ok(r.report.strictQuestionPages[0].pages.length===1,'short audit failed');
  });
+ const title='<h2 data-key="title">独立检测</h2>';
+ const intro='<p data-key="intro">先独立完成，再核对。</p>';
+ const firstQuestion=question('检测 1',[p('stem',40),ans([p('answer',32)])]);
+ for(const preview of [true,false])await check('brief section introduction follows the first question in '+(preview?'preview':'print'),()=>{
+   const result=layout(p('previous',195)+title+intro+firstQuestion,preview);
+   for(const key of ['title','intro','stem','answer'])ok(result.pageOf(key)===1,key+' is on the wrong page');
+   ok(result.report.pages===2,'unexpected extra page');
+ });
+ await check('a long introduction and a manual break keep their own page flow',()=>{
+   const longIntro='<p data-key="intro">说明一<br>说明二<br>说明三<br>说明四<br>说明五</p>';
+   const manual='<div class="mwb-page-break" data-mwb-page-break="true"></div>';
+   const long=layout(p('previous',162)+title+longIntro+firstQuestion);
+   ok(long.pageOf('title')===0&&long.pageOf('intro')===0&&long.pageOf('stem')===1,'long introduction was moved');
+   const explicit=layout(title+intro+manual+firstQuestion);
+   ok(explicit.pageOf('intro')===0&&explicit.pageOf('stem')===1&&explicit.report.forcedPageBreaks===1,'explicit break was ignored');
+ });
  await check('long question always starts fresh even if previous page could hold stem and first step',()=>{
   const r=layout(p('f',25)+question('Q1',[p('s1',25),ans(Array.from({length:8},(_,i)=>p('a'+i,35)))]));
   ok(r.pageOf('s1')===1,'long question incorrectly consumed previous page remainder');

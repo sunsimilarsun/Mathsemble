@@ -54,7 +54,7 @@ async function browserCases(sources) {
     file('题库/B.md',question('B'));file('题库/C.md',question('C',{type:'fill_blank',difficulty:4}));file('题库/D.md',question('D',{family:'另一族'}));
     for(let i=0;i<extra;i++)file('题库/X'+i+'.md',question('X'+i));index=await service.scan();
     const view={plan,settings:clone(stored.assemblySettings),filters:clone(filters),index,closed:false,actionBusy:false,scanBusy:false,
-      pendingBlueprintRun:mode==='pending'?run:null,populateFilters(){},renderTree(){},setPlan(value){this.plan=value;this.dirty=true;},setStatus(text){this.status=text;}};
+      pendingBlueprintRun:mode==='pending'?run:null,populateFilters(){},renderTree(){},setPlan(value,_label,run){this.plan=value;this.pendingBlueprintRun=run;this.dirty=true;},setStatus(text){this.status=text;}};
     const calls={list:[],load:[],prepare:[],apply:[],find:[]},control={listGate:null,prepareGate:null,findGate:null,applyGate:null,applyResultReady:false},original={};
     for(const [key,method]of [['list','listMatchingBlueprintRuns'],['load','loadBlueprintRun'],['find','findSimilarQuestions'],['prepare','prepareSimilarityReplacement'],['apply','applySimilarityReplacement']]){
       original[key]=service[method].bind(service);service[method]=async(...args)=>{

@@ -126,6 +126,14 @@ async function browserCases(sources,css) {
     await act(f,'C','down');equal(sequence(f),['P','A','Q1','K1','Q2','B','Q3','D','Q4','K2','C'],'empty section failed to move');invariant(f);
   });
 
+  await check('undo moves one question or a complete section without disturbing earlier unsaved edits',async()=>{
+    const f=await fixture();await act(f,'Q1','down');const edited=f.clone(f.view.plan);
+    await act(f,'A','down');ok(JSON.stringify(edited)!==JSON.stringify(f.view.plan),'section not moved');
+    f.view.undoButton.click();await pause();equal(f.view.plan,edited,'undo lost earlier question move or split section');invariant(f);
+    ok(f.view.undoButton.disabled&&f.view.dirty,'one undo should leave earlier unsaved work');
+    await act(f,'Q2','up');f.view.undoButton.click();await pause();equal(f.view.plan,edited,'single question undo failed');
+  });
+
   await check('position control uses item positions and section ranks, rejecting invalid values',async()=>{
     const f=await fixture();await position(f,'Q1',11);equal(sequence(f),['P','A','K1','Q2','B','Q3','C','D','Q4','K2','Q1'],'explicit position did not move item');invariant(f);
     await act(f,'A','jump');ok(f.view.orderingPosition.max==='4','section control must use section count');

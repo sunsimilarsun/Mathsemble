@@ -88,7 +88,7 @@ async function browserCases(sources) {
       }
     };
     const view={plan:core.createPlan('原讲义'),settings:{questionRoots:['题库'],knowledgeRoots:[],recursive:true},index,closed:false,actionBusy:false,scanBusy:false,dirty:false,
-      populateFilters(){},renderTree(){},setPlan(plan){this.plan=plan;this.dirty=true;},setStatus(message){this.status=message;}};
+      populateFilters(){},renderTree(){},setPlan(plan,_label,run){this.plan=plan;this.pendingBlueprintRun=run;this.dirty=true;},setStatus(message){this.status=message;}};
     const renderMarkdown=(md,node,sourcePath,owner,signal)=>{
       const gate=deferred();renderCalls.push({md,node,sourcePath,owner,signal});pending.push(gate);
       if(!previewDeferred)gate.resolve();return gate.promise.then(()=>{if(!signal.aborted)node.textContent=md;});

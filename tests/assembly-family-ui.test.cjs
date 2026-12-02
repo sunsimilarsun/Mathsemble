@@ -53,7 +53,7 @@ async function browserCases(sources) {
     file('题库/B.md',question('B'));file('题库/C.md',question('C',{type:'fill_blank',difficulty:4}));file('题库/D.md',question('D',{family:'另一族'}));
     for(let i=0;i<extra;i++)file('题库/X'+i+'.md',question('X'+i));index=await service.scan();
     const view={plan,settings:clone(stored.assemblySettings),filters:clone(filters),index,closed:false,actionBusy:false,scanBusy:false,
-      pendingBlueprintRun:mode==='pending'?run:null,populateFilters(){},renderTree(){},setPlan(value){this.plan=value;this.dirty=true;},setStatus(text){this.status=text;}};
+      pendingBlueprintRun:mode==='pending'?run:null,populateFilters(){},renderTree(){},setPlan(value,_label,run){this.plan=value;this.pendingBlueprintRun=run;this.dirty=true;},setStatus(text){this.status=text;}};
     const calls={list:[],load:[],prepare:[],apply:[]},control={listGate:null,prepareGate:null,applyGate:null,applyResultReady:false},original={};
     for(const [key,method]of [['list','listMatchingBlueprintRuns'],['load','loadBlueprintRun'],['prepare','prepareFamilyReplacement'],['apply','applyFamilyReplacement']]){
       original[key]=service[method].bind(service);service[method]=async(...args)=>{
@@ -168,6 +168,26 @@ async function browserCases(sources) {
   }
   const navigationSnapshot=f=>({plan:clone(f.realView.plan),writes:[...f.writes],sources:[...f.nodes.values()].filter(node=>node.extension==='md').map(node=>[node.path,node.content])});
   const assertNoNavigationWrite=(f,before)=>eq(navigationSnapshot(f),before,'family navigation changed the plan or source notes');
+
+  await check('undoing an explicitly unlocked replacement restores the pending allocation and its exact locks',async()=>{
+    const f=await fixture({mode:'pending',locked:true,open:false}),view=await openNavigationView(f);
+    view.pendingBlueprintRun=f.run;await view.setState(view.getState(),{});
+    ok(view.pendingBlueprintRun===f.run,'same-view layout refresh lost pending allocation');
+    const before=clone(view.plan),runBefore=clone(f.run),writes=[...f.writes];
+    view.switchWorkspaceMode('arrangement');
+    const step=view.undoStep,row=view.arrangementList.querySelector('[data-entry-id="'+f.entryId+'"]');
+    await view.applyEntryContent(f.entryId,{score:null,fragmentRef:null},row);
+    ok(view.statusEl.textContent.includes('没有变化')&&view.undoStep===step&&view.pendingBlueprintRun===f.run,'unchanged score generated a new allocation or replaced undo');
+    const Type=createModal({Modal,Component,core,service:f.service,renderMarkdown:f.renderMarkdown});
+    const modal=new Type(f.app,f.plugin,view,f.entryId);view.familyModal=modal;await modal.open();
+    view.undoButton.click();await pause();eq(view.plan,before,'workspace undo changed a draft behind a live modal');
+    modal.unlockInput.click();await pause();button(modal.contentEl,'刷新候选').click();
+    await until(()=>!modal.busy&&modal.candidate,'explicit unlock did not prepare');
+    await modal.apply('id:B');ok(view.plan.entries[1].sourceId==='B'&&!view.pendingBlueprintRun.locks.length,'replacement failed');
+    view.undoButton.click();await pause();eq(view.plan,before,'undo did not restore replaced source and position');
+    ok(view.dirty&&view.pendingBlueprintRun===f.run,'undo lost pending record identity or prior dirty state');
+    eq(view.pendingBlueprintRun,runBefore,'lock or assignment changed');eq(f.writes,writes,'undo wrote a plan or quota file');
+  });
 
   await check('view-family click presents a focused family overview and re-enters an already selected family',async()=>{
     const f=await fixture({open:false}),view=await openNavigationView(f),before=navigationSnapshot(f);
