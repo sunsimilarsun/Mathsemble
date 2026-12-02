@@ -1029,6 +1029,10 @@ mark.mwb-hover-answer.mwb-reading-answer-math.mwb-choice-answer {
 .mwb-assembly-section-heading h4 { margin:0; font-size:var(--font-small,13px); }
 .mwb-assembly-text-button { padding:2px 0; height:auto; box-shadow:none; background:transparent; color:var(--text-muted); font-size:11px; }
 .mwb-assembly-filter-grid { display:grid; gap:9px; }
+.mwb-assembly-stages { grid-column:1 / -1; margin:0; padding:0; min-width:0; border:0; }
+.mwb-assembly-stages legend { padding:0; margin-bottom:5px; font-size:var(--font-smallest,12px); }
+.mwb-assembly-stage-options { display:flex; flex-wrap:wrap; gap:4px 10px; }
+.mwb-assembly-stage-options label { display:inline-flex; align-items:center; gap:3px; white-space:nowrap; }
 .mwb-assembly-advanced-filters { padding-top:8px; border-top:1px solid var(--background-modifier-border); }
 .mwb-assembly-advanced-filters[open] > summary { margin-bottom:10px; }
 .mwb-assembly-tree { border-top:1px solid var(--background-modifier-border); padding-top:4px; }

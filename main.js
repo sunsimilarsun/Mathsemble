@@ -5589,10 +5589,15 @@ const FORBIDDEN = new Set(['__proto__', 'prototype', 'constructor']);
 const ROLES = Object.freeze({example:'例题', '例题':'例题', variant:'变式', '变式':'变式',
   practice:'训练', problem:'训练', '训练':'训练', '练习':'训练'});
 const TIERS = ['核心','基础','培优','扩展'];
+const TEACHING_STAGES = Object.freeze(['高一上','高一下','高二上','高二下','总复习']);
 const text = value => typeof value === 'string' ? value.trim() : '';
 const fold = value => String(value ?? '').normalize('NFKC').toLocaleLowerCase().trim();
 const list = value => [...new Set((Array.isArray(value) ? value : typeof value === 'string' ? [value] : [])
   .map(text).filter(Boolean))];
+function normalizeTeachingStages(value) {
+  const stages = list(value);
+  return TEACHING_STAGES.filter(stage => stages.includes(stage));
+}
 const normalizeRole = value => Object.hasOwn(ROLES,fold(value)) ? ROLES[fold(value)] : text(value);
 const basename = path => path.split('/').pop().replace(/\.md$/i, '');
 
@@ -5779,7 +5784,7 @@ function questionScope(path, metadata, questionRoots) {
     text(metadata.chapter_id) || folderLabel(chapterFolder);
   const section = text(metadata.section) || text(metadata.section_name) || text(metadata.小节) ||
     text(metadata.section_id) || (folderLabel(chapterFolder) && folderLabel(sectionFolder));
-  return {chapter, section};
+  return {chapter, section, teachingStages:normalizeTeachingStages(metadata.教学阶段)};
 }
 
 function buildIndex(records, {questionRoots = []} = {}) {
@@ -5870,10 +5875,11 @@ function filterItems(index, filters = {}) {
   const familyIds=(Array.isArray(filters.familyId)?filters.familyId:[filters.familyId]).filter(value=>value!=null&&!(typeof value==='string'&&!value.trim()));
   const familyStates=options(filters.familyState);
   const methodTargets=new Set(options(filters.method).map(value=>fold(parseKnowledgeRef(value).target)));
-  const chapters = list(filters.chapter), sections = list(filters.section);
+  const chapters = list(filters.chapter), sections = list(filters.section), stages = list(filters.teachingStage);
   return items.filter(item => {
     if (filters.kind !== 'knowledge' &&
       ((chapters.length && !chapters.includes(item.chapter)) || (sections.length && !sections.includes(item.section)))) return false;
+    if (filters.kind !== 'knowledge' && stages.length && !item.teachingStages?.some(stage => stages.includes(stage))) return false;
     if (familyIds.length && (item.kind!=='question' || item.familyState!=='classified' ||
       !familyIds.some(value=>typeof value==='string'&&value.trim()===item.familyId))) return false;
     if (familyStates.length && (item.kind!=='question' || !familyStates.includes(item.familyState))) return false;
@@ -6169,7 +6175,7 @@ function resolvePlan(plan,index) {
 
 module.exports={buildIndex,filterItems,selectQuestions,addSelectedQuestions,createPlan,addItem,addSection,removeEntry,moveEntry,getSections,moveSection,updateEntry,
   resolvePlan,validatePlan,defaultCourse,defaultOutputSettings,validateCourse,validateOutputSettings,
-  normalizeRole,normalizeFamilyMetadata,familyGroups,parseKnowledgeRef,fingerprint,
+  TEACHING_STAGES,normalizeTeachingStages,normalizeRole,normalizeFamilyMetadata,familyGroups,parseKnowledgeRef,fingerprint,
   splitFrontmatter:fragments.splitFrontmatter,
   validateScore:fragments.validateScore,validateFragmentRef:fragments.validateFragmentRef,
   listFragments:fragments.listFragments,resolveFragment:fragments.resolveFragment};
@@ -7090,7 +7096,7 @@ const mwbAssemblyFamily = (() => { const module = {exports:{}};
 // blueprint records and persistence belong to the service, never this module.
 const ALGORITHM='family-replacement-v1';
 const CONSTRAINED_ALGORITHM='constrained-replacement-v1';
-const FILTERS=new Set(['kind','query','subject','chapter','section','questionType','difficulty','tier','role','method','source','knowledge','familyId','familyState']);
+const FILTERS=new Set(['kind','query','subject','chapter','section','teachingStage','questionType','difficulty','tier','role','method','source','knowledge','familyId','familyState']);
 const forbidden=new Set(['__proto__','prototype','constructor']);
 const compare=(a,b)=>a<b?-1:a>b?1:0;
 const error=(code,message,issues)=>Object.assign(new Error(message),{code,...(issues?{issues}:{})});
@@ -9996,6 +10002,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           this.dirty = !!state.dirty;
           if (state.filters && typeof state.filters === 'object') {
             delete this.filters.chapter; delete this.filters.section;
+            this.setTeachingStages(state.filters.teachingStage);
             for (const key of ['kind','query','knowledge','subject','chapter','section','questionType','difficulty','tier','role','method','source','familyId','familyState']) {
               if (typeof state.filters[key] === 'string') this.filters[key] = state.filters[key];
             }
@@ -10576,6 +10583,31 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.renderLeft(); this.renderCenter(); this.renderOutline();
       if(this.scanBusy)this.renderScanStatus();
     }
+    setTeachingStages(raw) {
+      const selected = core.normalizeTeachingStages(raw);
+      if (selected.length) this.filters.teachingStage = selected;
+      else delete this.filters.teachingStage;
+    }
+    renderStageFilter(container) {
+      this.stageField = this.el('fieldset',container,'mwb-assembly-stages');
+      this.stageField.setAttribute('aria-label','教学阶段');
+      this.el('legend',this.stageField,'','教学阶段');
+      const options = this.el('div',this.stageField,'mwb-assembly-stage-options');
+      for (const stage of core.TEACHING_STAGES) {
+        const label = this.el('label',options);
+        const input = this.el('input',label);
+        input.type = 'checkbox';
+        input.value = stage;
+        label.appendChild(this.contentEl.ownerDocument.createTextNode(stage));
+      }
+      this.stageField.addEventListener('change',()=>{
+        const selected = [...options.querySelectorAll('input:checked')].map(input=>input.value);
+        this.setTeachingStages(selected);
+        this.limit = 100;
+        this.renderResults();
+        this.app.workspace.requestSaveLayout?.();
+      });
+    }
     renderLeft() {
       this.left.replaceChildren();
       this.panelHeader(this.left,'01','内容筛选','从题库与知识笔记中查找');
@@ -10615,6 +10647,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.advancedFilters=this.el('details',filters,'mwb-assembly-advanced-filters');
       this.el('summary',this.advancedFilters,'','更多筛选');
       const advanced=this.el('div',this.advancedFilters,'mwb-assembly-filter-grid');
+      this.renderStageFilter(basics);
       const specs = [['subject','学段学科'],['chapter','章节'],['section','小节'],['knowledge','知识点'],['questionType','题型'],['tier','教学分层'],['familyId','题族'],['familyState','题族状态'],['difficulty','难度'],['role','题目角色'],['method','方法'],['source','来源']];
       for (const [key,label] of specs) {
         const select = this.field(['difficulty','role','method','source'].includes(key)?advanced:basics,label,'select');
@@ -10684,6 +10717,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if (nodes.has(filters.knowledge) || !core.filterItems(this.index,{kind:'question',subject:filters.subject,
           chapter:filters.chapter,section:filters.section,knowledge:filters.knowledge}).length) delete filters.knowledge;
       }
+      this.stageField.hidden=!questionTab;
+      for (const input of this.stageField.querySelectorAll('input')) input.checked=!!filters.teachingStage?.includes(input.value);
       this.filterSelects.chapter.parentElement.hidden=!questionTab;
       this.filterSelects.section.parentElement.hidden=!questionTab;
       this.filterSelects.section.disabled=!filters.chapter || !sections.size;
@@ -10897,16 +10932,17 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     }
     renderActiveFilters() {
       if(!this.activeFilters)return;this.activeFilters.replaceChildren();
-      const labels={query:'搜索',subject:'学段学科',chapter:'章节',section:'小节',questionType:'题型',difficulty:'难度',tier:'教学分层',role:'题目角色',knowledge:'知识点',method:'方法',source:'来源',familyId:'题族',familyState:'题族状态'};
+      const labels={query:'搜索',subject:'学段学科',teachingStage:'教学阶段',chapter:'章节',section:'小节',questionType:'题型',difficulty:'难度',tier:'教学分层',role:'题目角色',knowledge:'知识点',method:'方法',source:'来源',familyId:'题族',familyState:'题族状态'};
       for(const [key,label] of Object.entries(labels)){
-        if (this.filters.kind==='knowledge' && (key==='chapter'||key==='section')) continue;
+        if (this.filters.kind==='knowledge' && ['chapter','section','teachingStage'].includes(key)) continue;
         const value=String(this.filters[key]||'');if(!value)continue;
         const select=this.filterSelects?.[key];
-        const display=select?.selectedOptions?.[0]?.textContent||labelOf(value);
+        const display=key==='teachingStage'?this.filters.teachingStage.join('、'):select?.selectedOptions?.[0]?.textContent||labelOf(value);
         const chip=this.button(this.activeFilters,`${label}：${display} ×`,()=>{
           delete this.filters[key];if (key==='chapter') delete this.filters.section;this.limit=100;
           if(key==='query')this.resetSearchInput();
           this.populateFilters();this.renderResults();
+          this.app.workspace.requestSaveLayout?.();
         },'mwb-assembly-filter-chip');
         chip.dataset.filterKey=key;chip.setAttribute('aria-label',`清除${label}筛选`);
       }

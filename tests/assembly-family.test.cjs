@@ -20,6 +20,14 @@ const apply=(state,overrides={})=>engine.applyReplacement({freshIndex:state.inde
   filters:state.filters,rowFilters:state.rowFilters,maxPerFamily:state.maxPerFamily,locked:state.locked,
   candidateKey:state.candidates[0]?.key,expectedContext:state.context,...overrides});
 
+test('active teaching stages constrain replacements together with an existing quota row',()=>{
+  const result=setup([q('old'),q('a',{教学阶段:'高一下'}),q('b',{教学阶段:'总复习'}),
+    q('c',{教学阶段:'总复习',question_type:'proof'}),q('d',{教学阶段:'高二上'})],{
+    filters:{teachingStage:['高一下','总复习']},rowFilters:{questionType:'choice'}
+  });
+  assert.deepEqual(result.candidates.map(candidate=>candidate.key),['id:a','id:b']);
+});
+
 test('family and explicit parent identities only trim, retaining case and Unicode spellings',()=>{
   for(const id of ['F','f','Ｆ','é','e\u0301','all']) {
     const value=core.normalizeFamilyMetadata({family_id:' '+id+' ',parent_id:' '+id+' '});

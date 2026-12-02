@@ -52,7 +52,7 @@ function fixture(initial={},saved={}) {
 const roots={questionRoots:['题库'],knowledgeRoots:['知识'],recursive:true};
 test('restored browsing reconciles edits, moves and deletions, while compiling still verifies original text',async t=>{
   const a='题库/A.md',b='题库/B.md',c='题库/C.md',d='题库/D.md';
-  const f=fixture({[a]:q('A','甲题'),[b]:q('B','乙题'),[c]:q('C'),[d]:q('D')},{assemblySettings:roots});
+  const f=fixture({[a]:q('A','甲题'),[b]:source({id:'B',question_type:'choice',教学阶段:['高二下','总复习']},'乙题'),[c]:q('C'),[d]:q('D')},{assemblySettings:roots});
   let saved;
   const store={load:async()=>structuredClone(saved),save:async value=>{saved=structuredClone(value);}};
   const start=()=>{const service=createService(f.plugin,{...f.deps,browseStore:store});t.after(()=>service.disposeBrowseIndex());return service;};
@@ -61,6 +61,9 @@ test('restored browsing reconciles edits, moves and deletions, while compiling s
   const next=start();f.reads.length=0;
   const restored=await next.browseIndex(roots);
   assert.deepEqual(restored.items.map(i=>i.key),initial.items.map(i=>i.key));
+  assert.equal(saved.version,1);
+  assert.equal(Object.hasOwn(saved.entries.find(row=>row.path===b).record,'teachingStages'),false);
+  assert.deepEqual(core.filterItems(restored,{kind:'question',teachingStage:'高二下'}).map(i=>i.id),['B']);
   assert.deepEqual(f.reads,[]);
   next.disposeBrowseIndex();
 

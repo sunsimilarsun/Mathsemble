@@ -20,8 +20,8 @@ test('conditional selection UI keeps review separate from atomic insertion and r
  fragmentApi=load(${source('assembly-fragments.cjs')});
  const core=load(${source('assembly-core.cjs')});
  const topics=[
-   {chapter:'集合',section:'表示',knowledge_nodes:['集合','列举法']},
-   {chapter:'集合',section:'运算',knowledge_nodes:['集合','并集']},
+   {教学阶段:'高一上',chapter:'集合',section:'表示',knowledge_nodes:['集合','列举法']},
+   {教学阶段:['高一下','总复习'],chapter:'集合',section:'运算',knowledge_nodes:['集合','并集']},
    {chapter:'函数',section:'表示',knowledge_nodes:['集合','图象']},
    {chapter:'函数',section:'性质',knowledge_nodes:['集合','单调性']},
    {knowledge_nodes:['集合','综合证明']}
@@ -50,7 +50,15 @@ test('conditional selection UI keeps review separate from atomic insertion and r
  const results=()=>[...view.results.querySelectorAll('[data-source-path]')].map(row=>row.dataset.sourcePath).sort().join();
  check(view.filterSelects.chapter.value==='集合'&&view.filterSelects.section.value==='表示'&&
    view.filterSelects.knowledge.value==='列举法'&&results()==='题库/Q0.md','restored scope survives rendering before the initial scan');
+ const stage=value=>view.stageField.querySelector('input[value="'+value+'"]');
+ stage('高一上').click();
+ check(results()==='题库/Q0.md','stage intersects with restored chapter, section and knowledge');
  await click(view.left,'清除筛选');
+ stage('高一上').click();stage('总复习').click();
+ check(results()==='题库/Q0.md,题库/Q1.md','multiple selected stages retrieve their union');
+ check(view.getState().filters.teachingStage.join()==='高一上,总复习','workspace retains both selected stages');
+ view.activeFilters.querySelector('[data-filter-key="teachingStage"]').click();await pause();
+ check(!view.stageField.querySelector('input:checked')&&results().split(',').length===5,'clearing the stage chip restores unmarked cards');
  filter('knowledge','综合证明');
  check(results()==='题库/Q4.md','global knowledge filtering includes questions without a chapter');
  filter('chapter','集合');
