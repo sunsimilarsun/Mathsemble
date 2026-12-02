@@ -214,3 +214,19 @@ test('a named course view supplies the outer question body and keeps card-relati
   assert.deepEqual(result.dependencies.map(d=>d.markdown),[original]);
   await assert.rejects(expandHandoutEmbeds('##### 例题1 作图\n![[bank/Q.md#课程视图 8]]',entry,options),/无法定位/);
 });
+
+test('course-view headings use the host-resolved section across space and tab spellings',async()=>{
+  const reference = '##### 例题1\n![[Q#课程视图 0]]';
+  for (const separator of ['  ','\t']) {
+    const section='## 课程视图'+separator+'0\r\n##### 题目\r\n\r\n测量这条边。';
+    const options=host({'Q.md':'---\nobject_type: item\n---\n'+section});
+    options.isQuestionNote=text=>text.includes('object_type: item');
+    options.isQuestionTitle=()=>true;
+    options.selectSubpath=()=>section;
+    const {markdown}=await expandHandoutEmbeds(reference,entry,options);
+    assert.doesNotMatch(markdown,/课程视图|^##### 题目/m);
+    assert.match(markdown,/测量这条边/);
+    options.selectSubpath=()=>section.replace(separator+'0',separator+'01');
+    assert.match((await expandHandoutEmbeds(reference,entry,options)).markdown,/课程视图/);
+  }
+});

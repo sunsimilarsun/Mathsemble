@@ -126,16 +126,16 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
         }
         const adjacent = lastHeading?.index === previous ? lastHeading : null;
         const standalone = isRoot && !prefix.trim() && !listIndent;
-        const viewName = adjacent?.counted && /^#课程视图[ \t]+\d+$/.test(subpath) ? subpath.slice(1) : '';
-        const fromCard = standalone && (!subpath || viewName) && isQuestionNote?.(contents);
+        const requestedView = adjacent?.counted && /^#课程视图[ \t]+(\d+)$/.exec(subpath);
+        const fromCard = standalone && (!subpath || requestedView) && isQuestionNote?.(contents);
         let useView = false;
         if (subpath) {
           contents = await selectSubpath?.(target, contents, subpath);
           if (typeof contents !== 'string' || !contents.trim())
             throw new Error('无法定位嵌入的标题或块：' + where);
-          if (fromCard && viewName) {
-            const firstLine = /^(#{1,6})[ \t]+([^\n]+)(?:\n|$)/.exec(contents);
-            if (firstLine?.[2].trim() === viewName) {
+          if (fromCard && requestedView) {
+            const firstLine = /^#{1,6}[ \t]+课程视图[ \t]+(\d+)[ \t]*\r?(?:\n|$)/.exec(contents);
+            if (firstLine && firstLine[1] === requestedView[1]) {
               contents = contents.slice(firstLine[0].length);
               useView = true;
             }
