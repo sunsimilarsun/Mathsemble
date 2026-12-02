@@ -369,7 +369,7 @@ test('concurrent embedded-card and assembly preferences survive each other and p
   const prefs={showTitle:false,metaSelections:{reading:['source'],student:[],teacher:['difficulty']}};
   await Promise.all([f.service.saveSettings(roots),f.service.saveEmbeddedCardDisplay(prefs)]);
   assert.deepEqual(f.getStored(),{unrelated:{keep:true},assemblySettings:roots,embeddedCardDisplay:prefs});
-  const changed={...prefs,showTitle:true};
+  const changed={...prefs,showFilename:false};
   await Promise.all([f.service.saveEmbeddedCardDisplay(changed),f.service.saveSettings({...roots,recursive:false})]);
   assert.deepEqual(f.getStored(),{unrelated:{keep:true},assemblySettings:{...roots,recursive:false},embeddedCardDisplay:changed});
   assert.deepEqual(f.writes,[]);

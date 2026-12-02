@@ -234,7 +234,7 @@ async function browserUiCases() {
     const app={vault:{read:async item=>item.markdown,getAbstractFileByPath:path=>[lesson,card].find(item=>item.path===path)},
       metadataCache:{getFirstLinkpathDest:()=>card}};
     const scope=mwbHandoutScope(app,lesson),snapshot=await mwbReadSourceSnapshot(app.vault,scope);
-    const plugin={embeddedCardDisplay:{showTitle:true,metaSelections:{reading:['id'],student:[],teacher:[]}}};
+    const plugin={embeddedCardDisplay:{showFilename:false,showTitle:true,metaSelections:{reading:['id'],student:[],teacher:[]}}};
     const originalPreferences=JSON.stringify(plugin.embeddedCardDisplay);
     const modal=new PreviewModal(app,plugin,lesson,snapshot.expandedMarkdown,null,{documentMode:true,sourceScope:scope,sourceSnapshot:snapshot});
     modal.modalEl=document.body.createDiv();modal.contentEl=modal.modalEl.createDiv({cls:'modal-content'});
@@ -253,6 +253,7 @@ async function browserUiCases() {
       modal.modeButtons.teacher.click();await modal.renderQueue;
       ok(!metadata(visible()) && !label('教师版嵌入题卡显示来源').checked,'student fields copied to teacher');
       label('教师版嵌入题卡显示难度').click();await modal.renderQueue;
+      ok(!Object.hasOwn(modal.dualExportSettings().embeddedCardDisplay,'showFilename'),'native filename preference entered PDF export settings');
       const input={file:modal.file,markdown:modal.markdown,documentMode:true,sourceScope:scope,sourceSnapshot:snapshot,
         settingsKey:JSON.stringify(modal.dualExportSettings())};
       label('显示嵌入题卡标题').click();await modal.renderQueue;

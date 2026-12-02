@@ -971,6 +971,7 @@ mark.mwb-hover-answer.mwb-reading-answer-math.mwb-choice-answer {
   .mwb-modal .mwb-scroll { padding: 10px; }
 }
 
+.internal-embed.markdown-embed.mwb-embed-hide-filename > .markdown-embed-title { display: none; }
 .markdown-embed .markdown-embed-content h5.mwb-embed-hide-heading { display: none; }
 .markdown-embed .mwb-embed-stem {
   font-size: var(--font-text-size);
@@ -986,7 +987,7 @@ mark.mwb-hover-answer.mwb-reading-answer-math.mwb-choice-answer {
   font-size: var(--font-ui-small);
 }
 .mwb-embedded-preferences { padding: 0; border: 0; }
-.mwb-embedded-preferences label { display: inline-flex; align-items: center; gap: .5em; }
+.mwb-embedded-preferences > label { display: flex; align-items: center; width: fit-content; gap: .5em; margin-block: .25em; }
 .mwb-embedded-preferences table { border-collapse: collapse; }
 .mwb-embedded-preferences :is(td, th) { padding: .35em .7em; text-align: center; }
 .mwb-embedded-preferences th:first-child { text-align: start; }

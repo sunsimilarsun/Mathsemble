@@ -185,5 +185,20 @@ async function browserCases(){
     ok(!first.view.containerEl.querySelector('.mwb-reading-answer-toggle')&&!first.reading.classList.contains('mwb-reading-show-answers'),'closed leaf retained controller');
     for(const dispose of plugin.cleanups)dispose();ok(!mount.querySelector('.mwb-reading-answer-toggle'),'plugin unload retained reading actions');
   });
+  await check('loading only the filename preference decorates an existing leaf and unload restores it',async()=>{
+    const {view,reading}=newView('讲义.md');
+    reading.innerHTML='<span class="internal-embed markdown-embed" src="题库/Q"><span class="markdown-embed-title">Q</span><span class="markdown-embed-content">题干</span></span>';
+    const file={path:'题库/Q.md'};
+    const app={vault:{on(){}},workspace:{getLeavesOfType:()=>[{view}],onLayoutReady:cb=>cb()},metadataCache:{
+      getFirstLinkpathDest:()=>file,getFileCache:target=>({frontmatter:target===file?{type:'题卡'}:{}})}};
+    const plugin=new api.Plugin(app);
+    plugin.loadData=async()=>({embeddedCardDisplay:{showFilename:false}});
+    await plugin.onload();
+    const filename=reading.querySelector('.markdown-embed-title');
+    try {
+      ok(!filename.getClientRects().length && reading.innerText.includes('题干'),'filename-only preference did not apply on plugin load');
+    } finally {for(const dispose of plugin.cleanups)dispose();}
+    ok(filename.getClientRects().length,'unload left the native filename hidden');
+  });
   const result=document.createElement('pre');result.id='mwb-test-results';result.textContent=JSON.stringify(results);document.body.append(result);
 }

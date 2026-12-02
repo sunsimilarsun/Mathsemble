@@ -4902,6 +4902,10 @@ function isQuestion(frontmatter) {
 }
 
 function mwbEmbeddedCardDisplay(raw) {
+  return {...mwbEmbeddedCardPrintDisplay(raw),showFilename:raw?.showFilename !== false};
+}
+
+function mwbEmbeddedCardPrintDisplay(raw) {
   const metaSelections = {};
   for (const mode of ['reading','student','teacher']) {
     const chosen = raw?.metaSelections?.[mode];
@@ -4933,6 +4937,7 @@ function mwbWatchEmbeddedCards(view, app, prefs) {
 
   function clear(embed) {
     const old = decorations.get(embed);
+    embed.classList.remove('mwb-embed-hide-filename');
     old?.box?.remove();
     old?.heading?.classList.remove('mwb-embed-hide-heading','mwb-embed-stem');
     decorations.delete(embed);
@@ -4943,13 +4948,13 @@ function mwbWatchEmbeddedCards(view, app, prefs) {
     const cache = target && app.metadataCache.getFileCache(target.file);
     const meta = cache?.frontmatter;
     const content = embed.querySelector(':scope > .markdown-embed-content');
-    if (!content || !target || (target.part && !/^课程视图\s+\d+$/.test(target.part)) ||
-        !(isQuestion(meta) || meta?.type === '题卡')) {
+    if (!content || !target || !(isQuestion(meta) || meta?.type === '题卡')) {
       clear(embed);
       decorations.set(embed,{path:target?.file.path});
       return;
     }
 
+    embed.classList.toggle('mwb-embed-hide-filename',prefs.showFilename === false);
     let heading = null, carriesPrompt = false;
     if (!prefs.showTitle && !target.part) {
       const first = cache.headings?.[0];
@@ -4981,7 +4986,7 @@ function mwbWatchEmbeddedCards(view, app, prefs) {
       heading.classList.toggle('mwb-embed-hide-heading',!carriesPrompt);
       heading.classList.toggle('mwb-embed-stem',carriesPrompt);
     }
-    const fields = prefs.metaSelections.reading;
+    const fields = !target.part || /^课程视图\s+\d+$/.test(target.part) ? prefs.metaSelections.reading : [];
     const rows = formatMeta(meta,fields);
     const signature = JSON.stringify(rows);
     let box = old?.box;
@@ -5038,11 +5043,12 @@ function mwbEmbeddedSettingsTab(plugin, save) {
           finally { controls.disabled = false; }
         };
       };
-      const label = controls.createEl('label');
-      const title = '显示嵌入题卡的五级标题';
-      toggle(label,title,plugin.embeddedCardDisplay.showTitle,(next,on) => { next.showTitle = on; });
-      label.appendText(' ' + title);
-      controls.createEl('p',{text:'勾选各视图需要显示的题卡字段。A4 窗口可临时调整本次输出。'});
+      for (const [key,name] of [['showFilename','显示嵌入框顶部的题卡文件名'],['showTitle','显示嵌入题卡的五级标题']]) {
+        const label = controls.createEl('label');
+        toggle(label,name,plugin.embeddedCardDisplay[key],(next,on) => { next[key] = on; });
+        label.appendText(' ' + name);
+      }
+      controls.createEl('p',{text:'文件名开关用于阅读与实时预览。下表可为各视图选择题卡字段，A4 窗口可临时调整本次输出。'});
       const modes = [['reading','阅读与实时预览'],['student','A4 学生版'],['teacher','A4 教师版']];
       const table = controls.createEl('table');
       const header = table.createEl('thead').createEl('tr');
@@ -13587,7 +13593,7 @@ class PreviewModal extends Modal {
     this.documentMode = !!opts.documentMode;
     this.generatedHandout = !!opts.generatedHandout;
     this.metaSelections = {student:[...MODE_DEFAULTS.student], teacher:[...MODE_DEFAULTS.teacher]};
-    this.embeddedCardDisplay = mwbEmbeddedCardDisplay(plugin?.embeddedCardDisplay);
+    this.embeddedCardDisplay = mwbEmbeddedCardPrintDisplay(plugin?.embeddedCardDisplay);
     this.metaPosition = 'below';
     this.examTitle = exam?.title || file.basename;
     this.layout = 'default';
@@ -15584,7 +15590,7 @@ class PreviewModal extends Modal {
 
   dualExportSettings() {
     return {spaceSettings:{...this.spaceSettings}, solutionOptions:{...this.solutionOptions},
-      ...(this.documentMode ? {embeddedCardDisplay:mwbEmbeddedCardDisplay(this.embeddedCardDisplay)} : {}),
+      ...(this.documentMode ? {embeddedCardDisplay:mwbEmbeddedCardPrintDisplay(this.embeddedCardDisplay)} : {}),
       questionSpaceMinimums:{...this.questionSpaceMinimums},
       layout:mwbNormalizeLayout(this.layout), trialDetails:{...this.trialDetails},
       metaSelections:{student:[...this.metaSelections.student], teacher:[...this.metaSelections.teacher]},
@@ -15847,7 +15853,7 @@ module.exports = class MathsemblePlugin extends Plugin {
     const syncReadingAnswerViews = () => {
       const views = new Set((this.app.workspace.getLeavesOfType?.('markdown') || []).map(leaf => leaf.view));
       const prefs = this.embeddedCardDisplay;
-      const decorate = !prefs.showTitle || prefs.metaSelections.reading.length > 0;
+      const decorate = !prefs.showFilename || !prefs.showTitle || prefs.metaSelections.reading.length > 0;
       for (const [view, controller] of embeddedViews) {
         if (!decorate || !views.has(view) || view.file?.path !== controller.path || prefs !== controller.prefs) {
           controller.dispose();
