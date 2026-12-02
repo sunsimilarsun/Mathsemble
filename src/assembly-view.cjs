@@ -70,6 +70,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           this.dirty = !!state.dirty;
           if (state.filters && typeof state.filters === 'object') {
             delete this.filters.chapter; delete this.filters.section;
+            this.setTeachingStages(state.filters.teachingStage);
             for (const key of ['kind','query','knowledge','subject','chapter','section','questionType','difficulty','tier','role','method','source','familyId','familyState']) {
               if (typeof state.filters[key] === 'string') this.filters[key] = state.filters[key];
             }
@@ -650,6 +651,31 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.renderLeft(); this.renderCenter(); this.renderOutline();
       if(this.scanBusy)this.renderScanStatus();
     }
+    setTeachingStages(raw) {
+      const selected = core.normalizeTeachingStages(raw);
+      if (selected.length) this.filters.teachingStage = selected;
+      else delete this.filters.teachingStage;
+    }
+    renderStageFilter(container) {
+      this.stageField = this.el('fieldset',container,'mwb-assembly-stages');
+      this.stageField.setAttribute('aria-label','教学阶段');
+      this.el('legend',this.stageField,'','教学阶段');
+      const options = this.el('div',this.stageField,'mwb-assembly-stage-options');
+      for (const stage of core.TEACHING_STAGES) {
+        const label = this.el('label',options);
+        const input = this.el('input',label);
+        input.type = 'checkbox';
+        input.value = stage;
+        label.appendChild(this.contentEl.ownerDocument.createTextNode(stage));
+      }
+      this.stageField.addEventListener('change',()=>{
+        const selected = [...options.querySelectorAll('input:checked')].map(input=>input.value);
+        this.setTeachingStages(selected);
+        this.limit = 100;
+        this.renderResults();
+        this.app.workspace.requestSaveLayout?.();
+      });
+    }
     renderLeft() {
       this.left.replaceChildren();
       this.panelHeader(this.left,'01','内容筛选','从题库与知识笔记中查找');
@@ -689,6 +715,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.advancedFilters=this.el('details',filters,'mwb-assembly-advanced-filters');
       this.el('summary',this.advancedFilters,'','更多筛选');
       const advanced=this.el('div',this.advancedFilters,'mwb-assembly-filter-grid');
+      this.renderStageFilter(basics);
       const specs = [['subject','学段学科'],['chapter','章节'],['section','小节'],['knowledge','知识点'],['questionType','题型'],['tier','教学分层'],['familyId','题族'],['familyState','题族状态'],['difficulty','难度'],['role','题目角色'],['method','方法'],['source','来源']];
       for (const [key,label] of specs) {
         const select = this.field(['difficulty','role','method','source'].includes(key)?advanced:basics,label,'select');
@@ -758,6 +785,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if (nodes.has(filters.knowledge) || !core.filterItems(this.index,{kind:'question',subject:filters.subject,
           chapter:filters.chapter,section:filters.section,knowledge:filters.knowledge}).length) delete filters.knowledge;
       }
+      this.stageField.hidden=!questionTab;
+      for (const input of this.stageField.querySelectorAll('input')) input.checked=!!filters.teachingStage?.includes(input.value);
       this.filterSelects.chapter.parentElement.hidden=!questionTab;
       this.filterSelects.section.parentElement.hidden=!questionTab;
       this.filterSelects.section.disabled=!filters.chapter || !sections.size;
@@ -971,16 +1000,17 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     }
     renderActiveFilters() {
       if(!this.activeFilters)return;this.activeFilters.replaceChildren();
-      const labels={query:'搜索',subject:'学段学科',chapter:'章节',section:'小节',questionType:'题型',difficulty:'难度',tier:'教学分层',role:'题目角色',knowledge:'知识点',method:'方法',source:'来源',familyId:'题族',familyState:'题族状态'};
+      const labels={query:'搜索',subject:'学段学科',teachingStage:'教学阶段',chapter:'章节',section:'小节',questionType:'题型',difficulty:'难度',tier:'教学分层',role:'题目角色',knowledge:'知识点',method:'方法',source:'来源',familyId:'题族',familyState:'题族状态'};
       for(const [key,label] of Object.entries(labels)){
-        if (this.filters.kind==='knowledge' && (key==='chapter'||key==='section')) continue;
+        if (this.filters.kind==='knowledge' && ['chapter','section','teachingStage'].includes(key)) continue;
         const value=String(this.filters[key]||'');if(!value)continue;
         const select=this.filterSelects?.[key];
-        const display=select?.selectedOptions?.[0]?.textContent||labelOf(value);
+        const display=key==='teachingStage'?this.filters.teachingStage.join('、'):select?.selectedOptions?.[0]?.textContent||labelOf(value);
         const chip=this.button(this.activeFilters,`${label}：${display} ×`,()=>{
           delete this.filters[key];if (key==='chapter') delete this.filters.section;this.limit=100;
           if(key==='query')this.resetSearchInput();
           this.populateFilters();this.renderResults();
+          this.app.workspace.requestSaveLayout?.();
         },'mwb-assembly-filter-chip');
         chip.dataset.filterKey=key;chip.setAttribute('aria-label',`清除${label}筛选`);
       }
