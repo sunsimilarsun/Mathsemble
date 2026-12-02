@@ -590,6 +590,9 @@ async function browserCases(sources,css) {
     ok(card(f,entry(f,'Q1').entryId).dataset.sourceStatus==='missing'&&card(f,entry(f,'Q2').entryId).dataset.sourceStatus==='conflict','reference update hid unresolved identity problems');
     ok(f.view.dirty&&f.view.sourceStateEl.textContent.includes('2 项来源待处理'),'accepting source updates did not independently update save and source states');
     ok(entry(f,'Q0').title==='本次讲解题'&&entry(f,'Q0').role==='例题','accepting source updates overwrote local teaching choices');
+    await click(f.view.root,'撤销上一步');
+    ok(!f.view.dirty&&JSON.stringify(f.view.plan)===savedPlan,'undo failed to restore the saved reference');
+    ok(f.view.sourceStateEl.textContent.includes('3 项来源待处理')&&card(f,changedId).dataset.sourceStatus==='changed','undo hid external changes in the current index');
   });
 
   await check('switching workspaces and closing release arrangement tasks without resetting the shared concurrency limit',async()=>{

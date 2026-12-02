@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const posix = require('node:path').posix;
 const {expandHandoutEmbeds} = require('../src/handout-embeds.cjs');
+const {withEmbeddedCardTitles} = require('../src/assembly-markdown.cjs');
 
 const entry = 'lectures/M02.md';
 function host(files) {
@@ -108,7 +109,7 @@ test('detects cycles by resolved file and fragment and allows repetition outside
   await assert.rejects(expandHandoutEmbeds('![[a]]',entry,options), /循环嵌入.*bank\/a.md → bank\/b.md → bank\/a.md/);
 });
 
-test('whole question embeds use one ordinal per occurrence, remove both title layers and retain subheadings', async () => {
+test('whole-card occurrences keep one ordinal, retain the source H5 for display and preserve subheadings', async () => {
   const plain = '---\nobject_type: item\n---\n题干 $x$。\n\n## 题内提示\n内容';
   const named = '---\nobject_type: item\n---\n# 原题卡\n\n##### 【自设题标】\n已给题干\n\n##### 小问\n第二问';
   const options = host({'bank/A.md':plain,'bank/B.md':named,'bank/知识.md':'知识正文'});
@@ -119,6 +120,12 @@ test('whole question embeds use one ordinal per occurrence, remove both title la
   assert.deepEqual(result.markdown.match(/^##### .+$/gm),[1,2,3,4].map(n=>
     `##### <span class="mwb-auto-question-number">${n}.</span>`));
   assert.doesNotMatch(result.markdown,/【自设题标】|教师自设标题/);
+  const shown=withEmbeddedCardTitles(result.markdown,result.embeddedCards);
+  assert.deepEqual(result.embeddedCards.map(card=>[card.path,card.title]),[
+    ['bank/A.md',''],['bank/B.md','【自设题标】'],['bank/B.md','【自设题标】'],['bank/A.md','']]);
+  assert.equal((shown.match(/【自设题标】/g)||[]).length,2);assert.doesNotMatch(shown,/原题卡|教师自设标题/);
+  assert.equal(withEmbeddedCardTitles(result.markdown,result.embeddedCards,false),result.markdown);
+  for(const card of result.embeddedCards)assert.match(shown.split('\n')[card.line-1],/^##### /);
   assert.equal((result.markdown.match(/^###### 小问$/gm)||[]).length,2);
   assert.equal((result.markdown.match(/^###### 题内提示$/gm)||[]).length,2);
   assert.doesNotMatch(result.markdown,/^# 原题卡$/m);
@@ -185,7 +192,7 @@ test('ordinal-only output preserves answer-bearing handwritten stems and indepen
   assert.equal(result.rootLines.at(-1),source.split('\n').length);
 });
 
-test('a discarded card title cannot introduce a broken dependency into rendered output',async () => {
+test('a broken title-only resource points to its card and still permits the number-and-stem view',async () => {
   const original='# 原文件 ![[不存在的笔记]]\n\n##### 图题 ![不存在](失效.png)\n\n实际题干。\n\n![有效图](a.png)';
   const options=host({'bank/Q.md':original,'bank/a.png':''});
   options.isQuestionNote=()=>true;
@@ -195,4 +202,91 @@ test('a discarded card title cannot introduce a broken dependency into rendered 
   assert.match(result.markdown,/bank\/a\.png/);
   assert.deepEqual(options.reads,['bank/Q.md']);
   assert.equal(result.dependencies[0].markdown,original);
+  assert.equal(withEmbeddedCardTitles(result.markdown,result.embeddedCards,false),result.markdown);
+  assert.throws(()=>withEmbeddedCardTitles(result.markdown,result.embeddedCards),/题卡题名无法显示.*bank\/Q.md.*失效/);
+});
+
+test('a named course view supplies the outer question body and keeps card-relative assets',async () => {
+  const body = '## 课程视图 7\n\n##### 题目\n\n画出图中的直线。\n![[fig.png]]\n\n> [!answer]- 解答\n> 作图略。\n\n##### 子问\n观察斜率。';
+  const original = '---\nobject_type: item\n---\n# 原题\n\n'+body;
+  const options = host({'bank/Q.md':original,'bank/fig.png':''});
+  options.isQuestionNote = text=>text.startsWith('---\nobject_type: item');
+  options.isQuestionTitle = label=>label.startsWith('例题1');
+  options.selectSubpath = (_file,_text,heading)=>heading==='#课程视图 7'?body:null;
+  const result = await expandHandoutEmbeds('##### 例题1 作图\n\n![[bank/Q.md#课程视图 7]]',entry,options);
+  assert.equal(result.markdown.match(/^##### /gm)?.length,1);
+  assert.doesNotMatch(result.markdown,/课程视图|^##### 题目/m);
+  assert.equal(result.embeddedCards[0].title,'例题1 作图');
+  assert.match(withEmbeddedCardTitles(result.markdown,result.embeddedCards),/^##### .*例题1 作图$/m);
+  assert.match(result.markdown,/画出图中的直线。/);
+  assert.match(result.markdown,/bank\/fig.png/);
+  assert.match(result.markdown,/> \[!answer\]- 解答/);
+  assert.match(result.markdown,/^###### 子问/m);
+  assert.deepEqual(result.dependencies.map(d=>d.markdown),[original]);
+  await assert.rejects(expandHandoutEmbeds('##### 例题1 作图\n![[bank/Q.md#课程视图 8]]',entry,options),/无法定位/);
+});
+
+test('course-view headings use the host-resolved section across space and tab spellings',async()=>{
+  const reference = '##### 例题1\n![[Q#课程视图 0]]';
+  for (const separator of ['  ','\t']) {
+    const section='## 课程视图'+separator+'0\r\n##### 题目\r\n\r\n测量这条边。';
+    const options=host({'Q.md':'---\nobject_type: item\n---\n'+section});
+    options.isQuestionNote=text=>text.includes('object_type: item');
+    options.isQuestionTitle=()=>true;
+    options.selectSubpath=()=>section;
+    const {markdown}=await expandHandoutEmbeds(reference,entry,options);
+    assert.doesNotMatch(markdown,/课程视图|^##### 题目/m);
+    assert.match(markdown,/测量这条边/);
+    options.selectSubpath=()=>section.replace(separator+'0',separator+'01');
+    assert.match((await expandHandoutEmbeds(reference,entry,options)).markdown,/课程视图/);
+  }
+});
+
+test('repeated cards resolve title links and footnotes against each declaring file and keep nested notes in the card',async()=>{
+  const files={'bank/Q.md':'# Page title\n##### [图例](img.png) [提示][r]\n正文。\n![[part]]\n\n[r]: img.png',
+    'bank/part.md':'##### 补充\n嵌入材料。','bank/img.png':''};
+  const options=host(files);options.isQuestionNote=text=>text===files['bank/Q.md'];
+  const result=await expandHandoutEmbeds('![[bank/Q]]\n##### 例3 外层\n![[bank/Q]]\n外层说明。',entry,options);
+  const {embeddedCards:cards,markdown}=result,shown=withEmbeddedCardTitles(markdown,cards);
+  assert.equal(cards.length,2);assert.equal((shown.match(/^##### /gm)||[]).length,2);
+  for(const card of cards) {
+    assert.match(card.title,/\(\.\.\/bank\/img\.png\)/);
+    const reference=card.title.match(/\[提示\]\[([^\]]+)\]/)[1];assert(shown.includes('['+reference+']: ../bank/img.png'));
+    assert.equal((shown.match(/嵌入材料。/g)||[]).length,2);
+  }
+  assert.notEqual(cards[0].title,cards[1].title);
+  assert.deepEqual(options.reads,['bank/Q.md','bank/part.md']);
+  const marked=markdown.replace(/^(##### )/gm,'$1<span data-mwb-heading-token="fixture" style="display:none"></span> ');
+  assert.match(withEmbeddedCardTitles(marked,cards),/heading-token.*mwb-auto-question-number.*图例/);
+});
+
+test('heading-only prompts remain once with title visibility on or off, including typed answers, subquestions and a plain sole instruction',async()=>{
+  for(const [heading,body,stem] of [
+    ['例1 求 $x=?{42}$。','\n\n> [!answer]-\n> 解答。','求 $x=?{42}$。'],
+    ['（1）计算该量。','\n\n###### 第二问\n绘图。','（1）计算该量。'],
+    ['描述图中的变化','\n\n> [!solution]-\n> 说明。','描述图中的变化']]) {
+    const options=host({'Q.md':'# 文件标题\n\n##### '+heading+body});options.isQuestionNote=()=>true;
+    const result=await expandHandoutEmbeds('![[Q]]\n\n##### 例2 另题\n![[Q]]',entry,options);
+    for(const show of [true,false]) {
+      const out=withEmbeddedCardTitles(result.markdown,result.embeddedCards,show),lines=out.split('\n');
+      assert.equal(out.split(stem).length-1,2);
+      assert.equal(lines.length,result.markdown.split('\n').length);
+      for(const card of result.embeddedCards) {
+        assert.equal(lines[card.line-1].includes(heading),show);
+        assert.equal(lines[card.stemLine-1].includes(stem),!show);
+      }
+    }
+  }
+});
+
+test('authored outer prompt survives a full card label; selected excerpts do not inherit the source H5 or metadata mapping',async()=>{
+  const files={'Q.md':'##### 切线的判定\n求证条件。'};
+  const options=host(files);options.isQuestionNote=()=>true;options.selectSubpath=()=> '## 答案摘录\n选取片段。';
+  const result=await expandHandoutEmbeds('##### 例1 若 $a=2$，求 $a^2$。\n![[Q]]\n\n![[Q#普通摘录]]',entry,options);
+  assert.equal(result.embeddedCards.length,1);
+  for(const show of [true,false]) {
+    const out=withEmbeddedCardTitles(result.markdown,result.embeddedCards,show);
+    assert.equal(out.split('若 $a=2$，求 $a^2$。').length-1,1);assert.equal(out.split('选取片段。').length-1,1);
+    assert.equal(out.includes('切线的判定'),show);
+  }
 });

@@ -7,7 +7,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
   const VIEW_TYPE = 'mathsemble-assembly';
   const roles = ['例题', '变式', '训练'];
   const calloutTypes = ['solution','scaffold','thinking','method','conclusion','attention','definition','theorem','success'];
-  const typeNames = {choice:'单选',multiple_choice:'多选',fill_blank:'填空',true_false:'判断',short_answer:'解答',calculation:'计算',proof:'证明',comprehensive:'综合'};
+  const typeNames = core.questionTypeLabels;
   const labelOf = value => String(value ?? '').replace(/^\[\[|\]\]$/g, '').split('|').at(-1);
   const sortLabels = new Intl.Collator('zh-CN',{numeric:true}).compare;
   const errorText = error => String(error?.message || error);
@@ -23,6 +23,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.plan = core.createPlan();
       this.planPath = null;
       this.dirty = false;
+      this.undoStep = null;
+      this.pendingBlueprintRun = null;
       this.index = {items:[],issues:[]};
       this.indexState = 'unread';
       this.settings = {questionRoots:[],knowledgeRoots:[],recursive:true};
@@ -65,11 +67,18 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     async setState(state, result) {
       if (state?.plan) {
         try {
-          this.plan = core.validatePlan(state.plan);
-          this.planPath = typeof state.planPath === 'string' ? state.planPath : null;
+          const plan = core.validatePlan(state.plan);
+          const path = typeof state.planPath === 'string' ? state.planPath : null;
+          if (this.planPath !== path || JSON.stringify(this.plan) !== JSON.stringify(plan)) {
+            this.undoStep = null;
+            this.pendingBlueprintRun = null;
+          }
+          this.plan = plan;
+          this.planPath = path;
           this.dirty = !!state.dirty;
           if (state.filters && typeof state.filters === 'object') {
             delete this.filters.chapter; delete this.filters.section;
+            this.setTeachingStages(state.filters.teachingStage);
             for (const key of ['kind','query','knowledge','subject','chapter','section','questionType','difficulty','tier','role','method','source','familyId','familyState']) {
               if (typeof state.filters[key] === 'string') this.filters[key] = state.filters[key];
             }
@@ -185,30 +194,56 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.restoreWorkspaceAnchor(mode);
       this.app.workspace.requestSaveLayout?.();
     }
-    stateChanged() {
+    stateChanged(dirty = true) {
       this.similarityModal?.invalidate('编排已变化，请刷新候选。');
       if(this.presentationModal&&!this.presentationModal.closed)this.presentationModal.fail(new Error('编排已变化，请重新打开逐题投影'));
       this.clearArrangementDrag();
       this.clearSelection('编排已变化，请重新生成候选。');
-      this.dirty = true;
+      this.dirty = dirty;
       this.pendingDiscard = null;
       this.app.workspace.requestSaveLayout?.();
       this.updateSummary();
     }
-    setPlan(plan) {
+    recordEdit(plan, label, run = this.pendingBlueprintRun, input = null) {
+      // Plan edits replace immutable values. Keeping the previous draft also
+      // keeps its exact quota assignments and locks, without touching sidecars.
+      if (!input || this.undoStep?.input !== input) {
+        this.undoStep = {plan:this.plan, run:this.pendingBlueprintRun, dirty:this.dirty, label, input};
+      }
       this.plan = plan;
+      this.pendingBlueprintRun = run;
       this.stateChanged();
+    }
+    setPlan(plan, label = '编辑编排', run = this.pendingBlueprintRun) {
+      if (JSON.stringify(plan) === JSON.stringify(this.plan) && run === this.pendingBlueprintRun) return;
+      this.recordEdit(plan,label,run);
       this.refreshPlanSettings();
       this.renderOutline();
       this.renderResults();
     }
-    applyPlanSettings(settings) {
+    undoLastEdit() {
+      const step = this.undoStep;
+      if (!step || this.closed || this.actionBusy || this.scanBusy) return;
+      const modals = [this.blueprintModal,this.familyModal,this.similarityModal,this.presentationModal,this.usageModal,this.libraryModal];
+      if (modals.some(modal => modal && !modal.closed)) return;
+      this.undoStep = null;
+      // Fresh identity prevents a pre-edit preview from becoming current again.
+      this.plan = {...step.plan};
+      this.pendingBlueprintRun = step.run;
+      this.titleInput.value = this.plan.title;
+      this.stateChanged(step.dirty);
+      this.refreshPlanSettings();
+      this.renderOutline();
+      this.renderResults();
+      this.setStatus('已撤销' + step.label + '。');
+    }
+    applyPlanSettings(settings, input = null) {
       if(this.closed)throw new Error('编排工作区已关闭，请重新打开方案后再应用设置');
       if(this.actionBusy||this.scanBusy)throw new Error('编排正在处理其他操作，请完成后再应用设置');
       const course=core.validateCourse(settings.course),output=core.validateOutputSettings(settings.output);
       if(JSON.stringify(course)===JSON.stringify(this.plan.course)&&JSON.stringify(output)===JSON.stringify(this.plan.output))return false;
-      this.plan=core.validatePlan({...this.plan,course,output});
-      this.stateChanged();this.refreshPlanSettings();
+      this.recordEdit(core.validatePlan({...this.plan,course,output}),'修改课程与排版',this.pendingBlueprintRun,input);
+      this.refreshPlanSettings();
       return true;
     }
     bindPreviewSettings() {
@@ -274,9 +309,9 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const body=this.el('div',panel,'mwb-assembly-plan-settings-body');
       this.el('p',body,'mwb-assembly-muted','随“保存方案”保存；下次从此方案生成 A4 时恢复。');
       const inputs={course:new Map(),output:new Map(),callouts:new Map(),follow:null};this.planSettingsInputs=inputs;
-      const edit=change=>{
+      const edit=(change,input)=>{
         if(this.planSettingsInputs!==inputs||!panel.isConnected)return;
-        try{if(this.applyPlanSettings(change()))this.setStatus('课程与排版已修改，请保存方案。');}
+        try{if(this.applyPlanSettings(change(),input))this.setStatus('课程与排版已修改，请保存方案。');}
         catch(error){this.refreshPlanSettings();this.setStatus(errorText(error),true);}
       };
       const followLabel=this.el('label',body,'mwb-assembly-check');
@@ -290,7 +325,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if(key==='objectives')input.rows=3;
         if(key==='teacher')input.placeholder='留空使用孙老师';
         this.planSettingsInputs.course.set(key,input);
-        input.addEventListener('input',()=>edit(()=>({course:{...this.plan.course,[key]:input.value},output:this.plan.output})));
+        input.addEventListener('input',()=>edit(()=>({course:{...this.plan.course,[key]:input.value},output:this.plan.output}),input));
       }
       const select=(key,label,choices,group)=>{
         const input=this.field(body,label,'select');input.dataset.outputField=key;
@@ -381,6 +416,10 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         this.sourceStateEl.classList.toggle('is-dirty',attention);
       }
       for(const button of this.primaryButtons||[])button.disabled=this.actionBusy||this.scanBusy;
+      if (this.undoButton) {
+        this.undoButton.disabled = !this.undoStep || this.actionBusy || this.scanBusy;
+        this.undoButton.title = this.undoStep ? '撤销' + this.undoStep.label : '当前没有可撤销的编排编辑';
+      }
       for(const add of this.results?.querySelectorAll('.mwb-assembly-add')||[])
         add.disabled=this.actionBusy||this.scanBusy||add.closest('.mwb-assembly-result').classList.contains('is-added');
       const previewAdd=this.preview?.querySelector('.mwb-assembly-preview-add');
@@ -443,6 +482,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     }
     async onClose() {
       this.closed = true;
+      this.undoStep = null;
       this.resetSearchInput();
       this.blueprintModal?.close();
       this.familyModal?.close();
@@ -573,13 +613,17 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.contentEl.replaceChildren();
       this.root = this.el('div', this.contentEl, 'mwb-assembly');
       this.root.setAttribute('aria-label','选材与编排');
+      this.root.addEventListener('focusout',event=>{
+        if (this.undoStep?.input === event.target) this.undoStep.input = null;
+      });
       const toolbar = this.el('header', this.root, 'mwb-assembly-toolbar');
       this.titleInput = this.field(toolbar, '讲义标题');
       this.titleInput.value = this.plan.title;
       this.titleInput.maxLength = 200;
       this.titleInput.addEventListener('input', () => {
         if (this.actionBusy) { this.titleInput.value=this.plan.title; return; }
-        this.plan = {...this.plan,title:this.titleInput.value.trim() || '新讲义'}; this.stateChanged();
+        const title = this.titleInput.value.trim() || '新讲义';
+        if (title !== this.plan.title) this.recordEdit({...this.plan,title},'修改讲义标题',this.pendingBlueprintRun,this.titleInput);
       });
       this.titleInput.addEventListener('blur', () => { if (!this.titleInput.value.trim()) this.titleInput.value=this.plan.title; });
       this.modeNav=this.el('nav',toolbar,'mwb-assembly-mode-nav');this.modeNav.setAttribute('aria-label','选材与编排模式');
@@ -589,6 +633,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const primary=this.el('div',toolbar,'mwb-assembly-primary-actions');
       const save=this.button(primary, '保存方案', () => this.saveCurrentPlan(false));
       save.title=planSaveHint;
+      this.undoButton = this.button(primary,'撤销上一步',()=>this.undoLastEdit());
+      this.undoButton.dataset.action = 'undo-arrangement';
       const pdf=this.button(primary, '预览 A4', () => this.runAction('准备临时 A4 预览', async () => {
         await service.preview(core.validatePlan(this.plan), this.index,this.bindPreviewContext());
         this.setStatus('临时 A4 预览已打开。需要 Markdown 时，请在方案操作中保存讲义。');
@@ -607,7 +653,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       if(openPresentation)this.button(menuActions,'逐题投影',()=>openPresentation(this));
       this.button(menuActions, '新建', () => {
         if (this.actionBusy || !this.confirmDiscard('new','新建')) return;
-        this.plan = core.createPlan(); this.planPath = null; this.dirty = false; this.pendingBlueprintRun=null;
+        this.plan = core.createPlan(); this.planPath = null; this.dirty = false; this.pendingBlueprintRun=null;this.undoStep=null;
         this.render(); this.setStatus('新建方案，可加入知识与题目。');
       });
       this.button(menuActions, '另存方案', () => this.saveCurrentPlan(true));
@@ -650,6 +696,31 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.renderLeft(); this.renderCenter(); this.renderOutline();
       if(this.scanBusy)this.renderScanStatus();
     }
+    setTeachingStages(raw) {
+      const selected = core.normalizeTeachingStages(raw);
+      if (selected.length) this.filters.teachingStage = selected;
+      else delete this.filters.teachingStage;
+    }
+    renderStageFilter(container) {
+      this.stageField = this.el('fieldset',container,'mwb-assembly-stages');
+      this.stageField.setAttribute('aria-label','教学阶段');
+      this.el('legend',this.stageField,'','教学阶段');
+      const options = this.el('div',this.stageField,'mwb-assembly-stage-options');
+      for (const stage of core.TEACHING_STAGES) {
+        const label = this.el('label',options);
+        const input = this.el('input',label);
+        input.type = 'checkbox';
+        input.value = stage;
+        label.appendChild(this.contentEl.ownerDocument.createTextNode(stage));
+      }
+      this.stageField.addEventListener('change',()=>{
+        const selected = [...options.querySelectorAll('input:checked')].map(input=>input.value);
+        this.setTeachingStages(selected);
+        this.limit = 100;
+        this.renderResults();
+        this.app.workspace.requestSaveLayout?.();
+      });
+    }
     renderLeft() {
       this.left.replaceChildren();
       this.panelHeader(this.left,'01','内容筛选','从题库与知识笔记中查找');
@@ -689,6 +760,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.advancedFilters=this.el('details',filters,'mwb-assembly-advanced-filters');
       this.el('summary',this.advancedFilters,'','更多筛选');
       const advanced=this.el('div',this.advancedFilters,'mwb-assembly-filter-grid');
+      this.renderStageFilter(basics);
       const specs = [['subject','学段学科'],['chapter','章节'],['section','小节'],['knowledge','知识点'],['questionType','题型'],['tier','教学分层'],['familyId','题族'],['familyState','题族状态'],['difficulty','难度'],['role','题目角色'],['method','方法'],['source','来源']];
       for (const [key,label] of specs) {
         const select = this.field(['difficulty','role','method','source'].includes(key)?advanced:basics,label,'select');
@@ -758,6 +830,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if (nodes.has(filters.knowledge) || !core.filterItems(this.index,{kind:'question',subject:filters.subject,
           chapter:filters.chapter,section:filters.section,knowledge:filters.knowledge}).length) delete filters.knowledge;
       }
+      this.stageField.hidden=!questionTab;
+      for (const input of this.stageField.querySelectorAll('input')) input.checked=!!filters.teachingStage?.includes(input.value);
       this.filterSelects.chapter.parentElement.hidden=!questionTab;
       this.filterSelects.section.parentElement.hidden=!questionTab;
       this.filterSelects.section.disabled=!filters.chapter || !sections.size;
@@ -971,16 +1045,17 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     }
     renderActiveFilters() {
       if(!this.activeFilters)return;this.activeFilters.replaceChildren();
-      const labels={query:'搜索',subject:'学段学科',chapter:'章节',section:'小节',questionType:'题型',difficulty:'难度',tier:'教学分层',role:'题目角色',knowledge:'知识点',method:'方法',source:'来源',familyId:'题族',familyState:'题族状态'};
+      const labels={query:'搜索',subject:'学段学科',teachingStage:'教学阶段',chapter:'章节',section:'小节',questionType:'题型',difficulty:'难度',tier:'教学分层',role:'题目角色',knowledge:'知识点',method:'方法',source:'来源',familyId:'题族',familyState:'题族状态'};
       for(const [key,label] of Object.entries(labels)){
-        if (this.filters.kind==='knowledge' && (key==='chapter'||key==='section')) continue;
+        if (this.filters.kind==='knowledge' && ['chapter','section','teachingStage'].includes(key)) continue;
         const value=String(this.filters[key]||'');if(!value)continue;
         const select=this.filterSelects?.[key];
-        const display=select?.selectedOptions?.[0]?.textContent||labelOf(value);
+        const display=key==='teachingStage'?this.filters.teachingStage.join('、'):select?.selectedOptions?.[0]?.textContent||labelOf(value);
         const chip=this.button(this.activeFilters,`${label}：${display} ×`,()=>{
           delete this.filters[key];if (key==='chapter') delete this.filters.section;this.limit=100;
           if(key==='query')this.resetSearchInput();
           this.populateFilters();this.renderResults();
+          this.app.workspace.requestSaveLayout?.();
         },'mwb-assembly-filter-chip');
         chip.dataset.filterKey=key;chip.setAttribute('aria-label',`清除${label}筛选`);
       }
@@ -1235,7 +1310,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           const next=core.addSelectedQuestions(this.plan,this.usageIndex(latest,usageLedger,new Date().toISOString()),this.filters,selection.items);
           this.index=latest;this.indexState='ready';this.selection=null;
           this.selectionNotice=`已将 ${count} 道题加入编排，可在“预览编排”调整顺序和角色。`;
-          this.populateFilters();this.renderTree();this.setPlan(next);
+          this.populateFilters();this.renderTree();this.setPlan(next,'加入候选题');
           this.setStatus(this.selectionNotice);
         } catch(error) {
           if(this.closed)return;
@@ -1261,7 +1336,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if (!current) {this.notice('素材已变化，请重新选择');return;}
         item=current;
       }
-      try {this.setPlan(core.addItem(this.plan,item));this.setStatus(`已加入${item.kind==='knowledge'?'整篇知识':'题目'}：${item.title}`);}
+      try {this.setPlan(core.addItem(this.plan,item),'加入素材');this.setStatus(`已加入${item.kind==='knowledge'?'整篇知识':'题目'}：${item.title}`);}
       catch(error){this.setStatus(errorText(error),true);this.notice(errorText(error));}
     }
     async showItem(item,origin) {
@@ -1333,7 +1408,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const add=this.button(sectionForm,'加入分区',()=>{
         if(this.closed||!sectionMenu.isConnected||this.actionBusy||this.scanBusy)return;
         const title=this.arrangementSectionInput.value.trim();if(!title){this.notice('请输入分区标题');return;}
-        this.setPlan(core.addSection(this.plan,title));this.arrangementSectionInput.value='';
+        this.setPlan(core.addSection(this.plan,title),'添加分区');this.arrangementSectionInput.value='';
         sectionMenu.open=false;sectionToggle.focus({preventScroll:true});
       });add.dataset.arrangementMutate='true';
       this.arrangementSectionInput.addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();add.click();}});
@@ -1393,15 +1468,13 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         return core.moveSection(plan,entryId,sectionIndex+direction);
       },row);
     }
-    changeArrangement(entryId,change,row) {
+    changeArrangement(entryId,change,row,label = '移动编排项') {
       if(this.closed||this.workspaceMode!=='arrangement'||this.actionBusy||this.scanBusy)return;
       if(row&&!row.isConnected)return;
       const index=this.plan.entries.findIndex(entry=>entry.entryId===entryId);
       if(index<0)return;
       try {
-        const next=change(this.plan,index);
-        if(JSON.stringify(next)===JSON.stringify(this.plan))return;
-        this.setPlan(next);
+        this.setPlan(change(this.plan,index),label);
       }
       catch(error){this.setStatus(errorText(error),true);this.notice(errorText(error));this.renderArrangement();}
     }
@@ -1413,7 +1486,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         const next=core.updateEntry(this.plan,entryId,patch);
         const before=this.plan.entries.find(entry=>entry.entryId===entryId),after=next.entries.find(entry=>entry.entryId===entryId);
         if(before.title===after.title&&before.role===after.role)return true;
-        this.plan=next;this.stateChanged();this.renderResults();this.renderOrderingSidebar(true);
+        this.recordEdit(next,'修改卷内标题或角色');this.renderResults();this.renderOrderingSidebar(true);
         return true;
       }catch(error){this.setStatus(errorText(error),true);this.notice(errorText(error));return false;}
     }
@@ -1527,7 +1600,12 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         const run=this.pendingBlueprintRun||(runPath?await service.loadBlueprintRun(runPath,plan):undefined);
         const result=await service.updateEntryContent(plan,entryId,patch,{...options,...(run?{run}:{})});
         if(this.closed||this.plan!==plan)return;
-        this.index=result.index;this.indexState='ready';this.setPlan(result.plan);this.pendingBlueprintRun=result.run||null;
+        this.index=result.index;this.indexState='ready';
+        if (JSON.stringify(plan) === JSON.stringify(result.plan)) {
+          this.setStatus('本次内容范围与分值没有变化。');
+          return;
+        }
+        this.setPlan(result.plan,'调整内容范围与分值',result.run||null);
         this.setStatus('已更新本次内容范围与分值；原题卡保持不变。');
       });
     }
@@ -1856,7 +1934,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           const replace=action(actions,'相似换题','similarity',()=>{if(row.isConnected)openSimilarity(this,{entryId:entry.entryId});});
           replace.dataset.arrangementMutate='true';replace.title='按题族、考点或方法选择候选，并核对配额与来源';
         }
-        const remove=action(actions,entry.kind==='section'?'移除分区标题':'移除','remove',()=>this.changeArrangement(entry.entryId,plan=>core.removeEntry(plan,entry.entryId),row));
+        const remove=action(actions,entry.kind==='section'?'移除分区标题':'移除','remove',()=>this.changeArrangement(entry.entryId,plan=>core.removeEntry(plan,entry.entryId),row,'移除编排项'));
         remove.dataset.arrangementMutate='true';remove.classList.add('mwb-assembly-remove');
         if(section)remove.title='只移除分区标题，下方内容保留。';
         this.el('p',more,'mwb-assembly-muted',section?`第 ${sectionIndex+1} 个分区，共 ${sections.length} 个；整体移动标题及下方 ${section.end-section.start-1} 项内容，直到下一个分区。移除标题会保留内容。`:`第 ${index+1} 项，共 ${this.plan.entries.length} 项；位置包含题目、知识和分区。`);
@@ -1981,7 +2059,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if(item&&(status==='changed'||(status==='ok'&&entry.sourcePath!==item.path))){count++;return {...entry,sourceId:item.id||'',sourcePath:item.path,sourceFingerprint:item.fingerprint};}
         return entry;
       });
-      if(count)this.setPlan({...this.plan,entries});
+      if(count)this.setPlan({...this.plan,entries},'接受来源更新');
       const unresolved=resolved.entries.filter(row=>row.status==='missing'||row.status==='conflict').length;
       this.setStatus(`已接受 ${count} 项来源更新${unresolved?`；仍有 ${unresolved} 项缺失或冲突` : ''}。本次标题和角色保留${count?'；方案有更改，请保存':''}。`,!!unresolved);
     }
@@ -2000,6 +2078,11 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         }
         if (this.closed) return;
         this.planPath = path;
+        if (asNew) this.undoStep = null;
+        else if (this.undoStep) {
+          this.undoStep.dirty = JSON.stringify(this.undoStep.plan) !== serialized;
+          this.undoStep.input = null;
+        }
         if (JSON.stringify(this.plan) === serialized) this.dirty = false;
         this.app.workspace.requestSaveLayout?.();
         await this.refreshPlans();
@@ -2024,7 +2107,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       if(!this.confirmDiscard('load:'+path,'打开方案'))return;
       await this.runAction('打开方案',async()=>{
         const plan=core.validatePlan(await this.planSession.loadPlan(path));if(this.closed)return;
-        this.plan=plan;this.planPath=path;this.dirty=false;this.pendingDiscard=null;this.pendingBlueprintRun=null;this.render();
+        this.plan=plan;this.planPath=path;this.dirty=false;this.pendingDiscard=null;this.pendingBlueprintRun=null;this.undoStep=null;this.render();
         this.setStatus('方案已打开；缺失或变化的来源会在编排中标出。');this.app.workspace.requestSaveLayout?.();
       });
     }

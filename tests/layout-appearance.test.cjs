@@ -220,6 +220,58 @@ async function browserUiCases() {
       ok(!modal.partialExportApproved&&!modal.overflowOmissionEnabled,'output consent leaked into a reopened plan');
     } finally { modal?.onClose();modal?.modalEl.remove();mockObsidian.MarkdownRenderer.render=previousRenderer; }
   });
+  await check('embedded card controls use the current edition and freeze both worker projections', async () => {
+    const previous = mockObsidian.MarkdownRenderer.render;
+    mockObsidian.MarkdownRenderer.render = async (_app, text, target) => {
+      for (const line of text.split('\n').filter(Boolean)) {
+        const match = /^(#{1,6}) (.*)/.exec(line);
+        if (match) target.createEl('h' + match[1].length).innerHTML = match[2];
+        else target.createEl('p').innerHTML = line;
+      }
+    };
+    const lesson={path:'讲义.md',basename:'讲义',extension:'md',markdown:'![[题卡]]'};
+    const card={path:'题卡.md',basename:'题卡',extension:'md',markdown:'---\ntype: 题卡\nid: Q-17\nsource: 校本\ndifficulty: 基础\n---\n##### 独立题名\n\n写出推导。'};
+    const app={vault:{read:async item=>item.markdown,getAbstractFileByPath:path=>[lesson,card].find(item=>item.path===path)},
+      metadataCache:{getFirstLinkpathDest:()=>card}};
+    const scope=mwbHandoutScope(app,lesson),snapshot=await mwbReadSourceSnapshot(app.vault,scope);
+    const plugin={embeddedCardDisplay:{showFilename:false,showTitle:true,metaSelections:{reading:['id'],student:[],teacher:[]}}};
+    const originalPreferences=JSON.stringify(plugin.embeddedCardDisplay);
+    const modal=new PreviewModal(app,plugin,lesson,snapshot.expandedMarkdown,null,{documentMode:true,sourceScope:scope,sourceSnapshot:snapshot});
+    modal.modalEl=document.body.createDiv();modal.contentEl=modal.modalEl.createDiv({cls:'modal-content'});
+    modal.collectRenderWarnings=async()=>{};modal.silentRender=true;
+    try {
+      modal.onOpen();await modal.renderQueue;
+      const label = name => modal.contentEl.querySelector('[aria-label="'+name+'"]');
+      const visible = () => modal.previewPages?.querySelector('.mwb-handout-question');
+      const metadata = node => node.querySelector('.mwb-print-meta')?.textContent || '';
+      ok(visible()?.querySelector('h5')?.textContent.includes('独立题名') && metadata(visible())==='题目 ID：Q-17',
+        modal.lastRenderError || 'original preview missed saved reading choices');
+      modal.modeButtons.student.click();await modal.renderQueue;
+      ok(!metadata(visible()) && label('显示嵌入题卡标题').checked,'student inherited original metadata or lost default title');
+      label('学生版嵌入题卡显示来源').click();await modal.renderQueue;
+      ok(metadata(visible())==='来源：校本','student source not rendered');
+      modal.modeButtons.teacher.click();await modal.renderQueue;
+      ok(!metadata(visible()) && !label('教师版嵌入题卡显示来源').checked,'student fields copied to teacher');
+      label('教师版嵌入题卡显示难度').click();await modal.renderQueue;
+      ok(!Object.hasOwn(modal.dualExportSettings().embeddedCardDisplay,'showFilename'),'native filename preference entered PDF export settings');
+      const input={file:modal.file,markdown:modal.markdown,documentMode:true,sourceScope:scope,sourceSnapshot:snapshot,
+        settingsKey:JSON.stringify(modal.dualExportSettings())};
+      label('显示嵌入题卡标题').click();await modal.renderQueue;
+      ok(!visible().querySelector('h5') && visible().querySelectorAll('.mwb-question-index').length===1 &&
+        visible().textContent.includes('写出推导。') && metadata(visible())==='难度：基础','hidden title damaged numbering, stem or metadata');
+      for (const mode of ['student','teacher']) {
+        const hidden=modal.createDualExportWorker(input);
+        try {
+          hidden.worker.collectRenderWarnings=async()=>{};
+          await hidden.worker.renderMode(mode);
+          const question=hidden.worker.previewPages.querySelector('.mwb-handout-question');
+          ok(question.querySelector('h5')?.textContent.includes('独立题名') &&
+            metadata(question)===(mode==='student'?'来源：校本':'难度：基础'),'dual worker did not honor frozen '+mode+' settings');
+        } finally {hidden.dispose();}
+      }
+      ok(JSON.stringify(plugin.embeddedCardDisplay)===originalPreferences && lesson.markdown==='![[题卡]]','preview mutated persistent inputs');
+    } finally {modal.onClose();modal.modalEl.remove();mockObsidian.MarkdownRenderer.render=previous;}
+  });
   await check('dual-edition workers retain an independent appearance snapshot for both student and teacher', async () => {
     const modal = makeModal();
     try {

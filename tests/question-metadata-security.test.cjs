@@ -15,7 +15,7 @@ const chrome = [process.env.CHROME_PATH, '/Applications/Google Chrome.app/Conten
 // The desktop host supplies Node Buffer. The browser fixture only needs its
 // byte-array/base64 operation, while keeping production resource fetching real.
 const stub = `const Buffer={from(input){const bytes=new Uint8Array(input);return {length:bytes.length,toString(encoding){if(encoding!=='base64')throw Error('Unexpected Buffer encoding');let binary='';for(const byte of bytes)binary+=String.fromCharCode(byte);return btoa(binary);}};}};const module={exports:{}};const stub={Plugin:class{},Modal:class{},Notice:class{},MarkdownRenderer:{},MarkdownView:class{},renderMath:tex=>MathJax.tex2chtml(tex)};function require(n){return n==='obsidian'?stub:{}};`;
-const expose = '\nglobalThis.qa={handoutPlan,mwbHandoutQuestionPlan,mwbApplyHandoutQuestions,exportHtml,paginatePreviewDocument,PreviewModal};';
+const expose = '\nglobalThis.qa={handoutPlan,mwbHandoutQuestionPlan,mwbApplyHandoutQuestions,withEmbeddedCardTitles:mwbAssemblyMarkdown.withEmbeddedCardTitles,exportHtml,paginatePreviewDocument,PreviewModal};';
 
 async function browserCases(realMath, fonts) {
   const results = [];
@@ -120,6 +120,39 @@ async function browserCases(realMath, fonts) {
       }
       root.remove();preview.remove();
       ok(plan.groups[0].title===fixture.title,'original source plan was changed');
+    });
+  }
+  for (const showTitle of [true,false]) for (const mode of ['student','teacher']) {
+    await check('embedded title and fields reach only the chosen edition: '+mode+' visibility '+showTitle,async()=>{
+      const numbered = n => '##### <span class="mwb-auto-question-number">'+n+'.</span>';
+      const markdown = [numbered(1),'','共同题干。','',numbered(2),'','第二题干。','','##### 知识总结','知识正文。'].join('\n');
+      const cards = [{line:1,title:'函数 $\\frac{7}{?{951737}}$',path:'private/A.md',metadata:{source:'例题同类变式（自编/改编）',difficulty:'培优'}},
+        {line:5,title:'带条件的题名',path:'private/B.md',metadata:{source:'file:///private/ORIGIN_SECRET.pdf',difficulty:'基础'}}];
+      const plan = qa.mwbHandoutQuestionPlan(markdown);
+      const projection = qa.withEmbeddedCardTitles(plan.markdown,cards,showTitle);
+      const root = await render(qa.handoutPlan(projection,mode).markdown);
+      const embedded = {byLine:new Map(cards.map(card=>[card.line,card])),showTitle,
+        fields:mode==='student'?['source']:['difficulty']};
+      qa.mwbApplyHandoutQuestions(root,plan,'private/lesson.md',false,embedded);
+      const preview = root.cloneNode(true);document.body.appendChild(preview);
+      const report = qa.paginatePreviewDocument(preview,false,true,false);
+      const html = await qa.exportHtml(root,'课堂讲义','',document);
+      const pdfInput = new DOMParser().parseFromString(html,'text/html').body;
+      for (const view of [root,preview,pdfInput]) {
+        ok(view.querySelectorAll('.mwb-question-index').length===2,'duplicated or missing ordinal');
+        ok(view.querySelectorAll('h5.mwb-embedded-card-title').length===(showTitle?2:0),'wrong title count');
+        ok((view.textContent.match(/共同题干。/g)||[]).length===1 && (view.textContent.match(/第二题干。/g)||[]).length===1,'stem duplicated or removed');
+        ok(view.textContent.includes('知识总结') && !view.querySelectorAll('.mwb-handout-question')[2].querySelector('.mwb-print-meta'),'metadata on unrelated H5');
+        ok(!view.textContent.includes('ORIGIN_SECRET'),'private source path printed');
+        const fields = [...view.querySelectorAll('.mwb-print-meta')].map(node=>node.textContent).join('/');
+        ok(fields===(mode==='student'?'来源：例题同类变式（自编/改编）':'难度：培优/难度：基础'),fields);
+        if (showTitle && realMath) ok(view.querySelector('h5 mjx-container'),'heading lost typeset math');
+        if (mode==='student' || !showTitle) ok(!view.outerHTML.includes('951737'),'private title slot leaked');
+        else ok(view.textContent.includes('951737'),'teacher lost title answer');
+      }
+      ok(report.strictQuestionPages.length===3 && !JSON.stringify(report).includes('951737'),'unexpected report or source leak');
+      ok(!html.includes('private/lesson.md') && !html.includes('private/A.md'),'source file path leaked into HTML');
+      root.remove();preview.remove();
     });
   }
   await check('export strips stale diagnostics but preserves structural identity',async()=>{

@@ -4,14 +4,25 @@ const fragments = typeof MWB_ASSEMBLY_FRAGMENTS !== 'undefined' ? MWB_ASSEMBLY_F
 
 // Pure, host-independent assembly logic. The source notes are never mutated.
 const MAX_ENTRIES = 1000;
+const questionTypeLabels = Object.freeze({
+  __proto__:null,
+  choice:'单选', multiple_choice:'多选', fill_blank:'填空', true_false:'判断',
+  short_answer:'解答', calculation:'计算', proof:'证明', comprehensive:'综合',
+  thought:'思考', concept_discrimination:'概念辨析', condition_conversion:'条件转化'
+});
 const FORBIDDEN = new Set(['__proto__', 'prototype', 'constructor']);
 const ROLES = Object.freeze({example:'例题', '例题':'例题', variant:'变式', '变式':'变式',
   practice:'训练', problem:'训练', '训练':'训练', '练习':'训练'});
 const TIERS = ['核心','基础','培优','扩展'];
+const TEACHING_STAGES = Object.freeze(['高一上','高一下','高二上','高二下','总复习']);
 const text = value => typeof value === 'string' ? value.trim() : '';
 const fold = value => String(value ?? '').normalize('NFKC').toLocaleLowerCase().trim();
 const list = value => [...new Set((Array.isArray(value) ? value : typeof value === 'string' ? [value] : [])
   .map(text).filter(Boolean))];
+function normalizeTeachingStages(value) {
+  const stages = list(value);
+  return TEACHING_STAGES.filter(stage => stages.includes(stage));
+}
 const normalizeRole = value => Object.hasOwn(ROLES,fold(value)) ? ROLES[fold(value)] : text(value);
 const basename = path => path.split('/').pop().replace(/\.md$/i, '');
 
@@ -198,7 +209,7 @@ function questionScope(path, metadata, questionRoots) {
     text(metadata.chapter_id) || folderLabel(chapterFolder);
   const section = text(metadata.section) || text(metadata.section_name) || text(metadata.小节) ||
     text(metadata.section_id) || (folderLabel(chapterFolder) && folderLabel(sectionFolder));
-  return {chapter, section};
+  return {chapter, section, teachingStages:normalizeTeachingStages(metadata.教学阶段)};
 }
 
 function buildIndex(records, {questionRoots = []} = {}) {
@@ -289,10 +300,11 @@ function filterItems(index, filters = {}) {
   const familyIds=(Array.isArray(filters.familyId)?filters.familyId:[filters.familyId]).filter(value=>value!=null&&!(typeof value==='string'&&!value.trim()));
   const familyStates=options(filters.familyState);
   const methodTargets=new Set(options(filters.method).map(value=>fold(parseKnowledgeRef(value).target)));
-  const chapters = list(filters.chapter), sections = list(filters.section);
+  const chapters = list(filters.chapter), sections = list(filters.section), stages = list(filters.teachingStage);
   return items.filter(item => {
     if (filters.kind !== 'knowledge' &&
       ((chapters.length && !chapters.includes(item.chapter)) || (sections.length && !sections.includes(item.section)))) return false;
+    if (filters.kind !== 'knowledge' && stages.length && !item.teachingStages?.some(stage => stages.includes(stage))) return false;
     if (familyIds.length && (item.kind!=='question' || item.familyState!=='classified' ||
       !familyIds.some(value=>typeof value==='string'&&value.trim()===item.familyId))) return false;
     if (familyStates.length && (item.kind!=='question' || !familyStates.includes(item.familyState))) return false;
@@ -512,7 +524,8 @@ function addSection(plan,title) {
 function removeEntry(plan,entryId) {
   const next=validatePlan(plan);
   if (!next.entries.some(entry => entry.entryId === entryId)) throw new Error('编排项不存在');
-  next.entries=next.entries.filter(entry => entry.entryId !== entryId); return next;
+  next.entries=next.entries.filter(entry => entry.entryId !== entryId);
+  return validatePlan(next);
 }
 function moveEntry(plan,entryId,targetIndex) {
   const next=validatePlan(plan), sourceIndex=next.entries.findIndex(entry => entry.entryId === entryId);
@@ -586,9 +599,9 @@ function resolvePlan(plan,index) {
   return {entries,issues};
 }
 
-module.exports={buildIndex,filterItems,selectQuestions,addSelectedQuestions,createPlan,addItem,addSection,removeEntry,moveEntry,getSections,moveSection,updateEntry,
+module.exports={questionTypeLabels,buildIndex,filterItems,selectQuestions,addSelectedQuestions,createPlan,addItem,addSection,removeEntry,moveEntry,getSections,moveSection,updateEntry,
   resolvePlan,validatePlan,defaultCourse,defaultOutputSettings,validateCourse,validateOutputSettings,
-  normalizeRole,normalizeFamilyMetadata,familyGroups,parseKnowledgeRef,fingerprint,
+  TEACHING_STAGES,normalizeTeachingStages,normalizeRole,normalizeFamilyMetadata,familyGroups,parseKnowledgeRef,fingerprint,
   splitFrontmatter:fragments.splitFrontmatter,
   validateScore:fragments.validateScore,validateFragmentRef:fragments.validateFragmentRef,
   listFragments:fragments.listFragments,resolveFragment:fragments.resolveFragment};

@@ -37,6 +37,7 @@ async function scenario(name,config={}) {
       sources:[{path:sourceFile.path,markdown:sourceFile.content}],declaredDependencies:[]})};
   }
   modal.status={setText(value){this.value=value;}};modal.ready=true;modal.archiveRequested=config.archive!==false;
+  if(config.questionMinimums)modal.questionSpaceMinimums=context.qa.clone(config.questionMinimums);
   modal.ensureMediaSession=()=>session;modal.setExportBusy=()=>{};
   modal.assertSourceCurrent=async()=>true;modal.showDualExportReport=()=>{};
   modal.exportDiagnosticItems=()=>[];modal.updateDiagnostics=()=>{};modal.selectDiagnosticsTab=()=>{};
@@ -51,6 +52,11 @@ async function scenario(name,config={}) {
   const record=result.record.state==='saved'?JSON.parse(nodes.get(result.record.path).content):null;
   const manifest=result.archive.manifestPath?JSON.parse(nodes.get(result.archive.manifestPath).content):null;
   assert.equal(modal.exportJob,null,'export mutex not released');
+  if(config.questionMinimums) {
+    assert.deepEqual(record.settings.questionSpaceMinimums,config.questionMinimums);
+    const archivedInput=JSON.parse(nodes.get(result.archive.path+'/input.json').content);
+    assert.deepEqual(archivedInput.settings.questionSpaceMinimums,config.questionMinimums);
+  }
   if(config.v4) {
     assert.equal(record.origin,'assembly');assert.equal(record.inputs.planSnapshot.schemaVersion,4);
     assert.equal(manifest.inputs.planSnapshot.schemaVersion,4);assert.equal(manifest.inputs.planSnapshot.archivePath,'plan.v4.json');
@@ -80,6 +86,7 @@ async function scenario(name,config={}) {
 }
 for(const [name,options] of [
   ['dual success with undefined print report',{}],
+  ['per-question minimum retained in dual record and archive',{questionMinimums:{'mwb-single':7.5}}],
   ['dual second write uncertain',{rejectSecond:true}],
   ['dual cancellation after first write',{cancelAfterFirst:true}],
   ['record failure preserves saved outputs',{failRecord:true}],

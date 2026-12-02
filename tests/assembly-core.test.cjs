@@ -17,6 +17,24 @@ test('index reads existing fields without mutating source, inventing IDs or requ
   assert.equal(Object.hasOwn(index.items[1].metadata,'chapter_id'),false);
 });
 
+test('teaching stages are exact question metadata and intersect with other filters',()=>{
+  const index=core.buildIndex(frozen([
+    question('题库/A.md','A',{教学阶段:'高一上',chapter:'集合'}),
+    question('题库/B.md','B',{教学阶段:['总复习',' 高一上 ','高一上','高三',null],chapter:'集合'}),
+    question('题库/C.md','C',{教学阶段:'总复习',chapter:'函数'}),
+    question('题库/高一上/D.md','D',{grade:'高一上',chapter:'集合'}),
+    question('题库/E.md','E',{教学阶段:'高一',chapter:'集合'}),knowledge()
+  ]));
+  const ids=filters=>core.filterItems(index,{kind:'question',...filters}).map(item=>item.id);
+  assert.deepEqual(index.items[1].teachingStages,['高一上','总复习']);
+  assert.deepEqual(ids({teachingStage:'高一上'}),['A','B']);
+  assert.deepEqual(ids({teachingStage:['高一上','总复习']}),['A','B','C']);
+  assert.deepEqual(ids({teachingStage:['总复习'],chapter:'集合',tier:'核心'}),['B']);
+  assert.deepEqual(ids({teachingStage:['高一下']}),[]);
+  assert.deepEqual(ids({teachingStage:[]}),['A','B','C','D','E']);
+  assert.deepEqual(ids({kind:'knowledge',teachingStage:'高一上'}),['K1']);
+});
+
 test('duplicate IDs remain visible separately and cannot enter a plan',()=>{
   const index=core.buildIndex([question(),question('题库/另一题.md')]);
   assert.equal(index.items.length,2); assert.equal(index.issues[0].code,'duplicate-id');

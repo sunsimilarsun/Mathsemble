@@ -3,7 +3,7 @@
 module.exports = function createSimilarityModal({Modal,Component,core,service,renderMarkdown}) {
   const clone=value=>JSON.parse(JSON.stringify(value));
   const modes={family:'同族',knowledge:'同考点',method:'同方法'};
-  const types={choice:'单选',multiple_choice:'多选',fill_blank:'填空',true_false:'判断',short_answer:'解答',calculation:'计算',proof:'证明',comprehensive:'综合'};
+  const types=core.questionTypeLabels;
   const body=value=>String(value||'').replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)\s*(?:\r?\n|$)/,'');
   return class SimilarityModal extends Modal {
     constructor(app,plugin,view,{sourceKey,entryId}={}) {
@@ -116,7 +116,7 @@ module.exports = function createSimilarityModal({Modal,Component,core,service,re
         const isCurrent=()=>options.isCurrent()&&this.candidate===candidate&&this.current(this.candidateSnapshot);
         const result=await service.applySimilarityReplacement(clone(this.view.plan),candidate,key,{...options,isCurrent});
         if(!isCurrent())throw new Error('编排已变化，本次替换未应用');
-        this.view.index=result.index;this.view.indexState='ready';this.view.populateFilters();this.view.renderTree();this.view.setPlan(result.plan);this.view.pendingBlueprintRun=result.run||null;
+        this.view.index=result.index;this.view.indexState='ready';this.view.populateFilters();this.view.renderTree();this.view.setPlan(result.plan,'相似换题',result.run||null);
         this.view.setStatus('已选用候选题。请核对题意与卷内设置。'+(result.run?'保存方案时会同时保存新的配额记录。':'请保存方案。'));this.close();
       });
     }

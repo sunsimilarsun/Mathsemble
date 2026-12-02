@@ -3,7 +3,7 @@
 module.exports = function createBlueprintModal({Modal,Component,Notice,core,engine,service,renderMarkdown}) {
   const clone = value => JSON.parse(JSON.stringify(value));
   const uid = () => globalThis.crypto?.randomUUID?.() || 'b_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2);
-  const types = {choice:'单选',multiple_choice:'多选',fill_blank:'填空',true_false:'判断',short_answer:'解答',calculation:'计算',proof:'证明',comprehensive:'综合'};
+  const types = core.questionTypeLabels;
   const text = error => error?.message || String(error);
   const body = value => value.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)\s*(?:\r?\n|$)/,'');
   const row = n => ({rowId:uid(),label:'配额 '+n,count:1,filters:{}});
@@ -213,7 +213,7 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
           this.candidate===candidate&&JSON.stringify(this.view.plan)===beforePlan&&JSON.stringify(this.view.settings)===beforeSettings;
         const result=await service.applyBlueprintCandidate(clone(this.view.plan),candidate,{...options,isCurrent});
         if(!isCurrent())throw new Error('编排或目录设置已变化，旧候选未应用；请重新生成');
-        this.view.index=result.index;this.view.indexState='ready';this.view.populateFilters();this.view.renderTree();this.view.setPlan(result.plan);this.view.pendingBlueprintRun=result.run;
+        this.view.index=result.index;this.view.indexState='ready';this.view.populateFilters();this.view.renderTree();this.view.setPlan(result.plan,'按配额组卷',result.run||null);
         this.view.setStatus('已应用完整配额；保存方案时将同时保存配额归属与锁定记录。');this.close();
       });
     }

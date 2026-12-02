@@ -52,15 +52,19 @@ function fixture(initial={},saved={}) {
 const roots={questionRoots:['题库'],knowledgeRoots:['知识'],recursive:true};
 test('restored browsing reconciles edits, moves and deletions, while compiling still verifies original text',async t=>{
   const a='题库/A.md',b='题库/B.md',c='题库/C.md',d='题库/D.md';
-  const f=fixture({[a]:q('A','甲题'),[b]:q('B','乙题'),[c]:q('C'),[d]:q('D')},{assemblySettings:roots});
+  const f=fixture({[a]:q('A','甲题'),[b]:source({id:'B',question_type:'choice',教学阶段:['高二下','总复习']},'乙题'),[c]:q('C'),[d]:q('D')},{assemblySettings:roots});
   let saved;
   const store={load:async()=>structuredClone(saved),save:async value=>{saved=structuredClone(value);}};
   const start=()=>{const service=createService(f.plugin,{...f.deps,browseStore:store});t.after(()=>service.disposeBrowseIndex());return service;};
   const first=start(),initial=await first.browseIndex(roots);
   await first.flushBrowseStore();first.disposeBrowseIndex();
+  assert.equal(saved.version,2);
+  saved.version=1; // Restore a cache written by the original 0.6.0 release.
   const next=start();f.reads.length=0;
   const restored=await next.browseIndex(roots);
   assert.deepEqual(restored.items.map(i=>i.key),initial.items.map(i=>i.key));
+  assert.equal(Object.hasOwn(saved.entries.find(row=>row.path===b).record,'teachingStages'),false);
+  assert.deepEqual(core.filterItems(restored,{kind:'question',teachingStage:'高二下'}).map(i=>i.id),['B']);
   assert.deepEqual(f.reads,[]);
   next.disposeBrowseIndex();
 
@@ -358,6 +362,17 @@ test('settings reject traversal and non-folders, preserving unrelated plugin dat
   assert.deepEqual(f.getStored().unrelated,{keep:true});
   assert.deepEqual(await f.service.loadSettings(),roots);
   assert.equal(f.writes.length,0);
+});
+
+test('concurrent embedded-card and assembly preferences survive each other and preserve other settings',async()=>{
+  const f=fixture({'题库/题.md':q(),'知识/集合.md':k()},{unrelated:{keep:true}});
+  const prefs={showTitle:false,metaSelections:{reading:['source'],student:[],teacher:['difficulty']}};
+  await Promise.all([f.service.saveSettings(roots),f.service.saveEmbeddedCardDisplay(prefs)]);
+  assert.deepEqual(f.getStored(),{unrelated:{keep:true},assemblySettings:roots,embeddedCardDisplay:prefs});
+  const changed={...prefs,showFilename:false};
+  await Promise.all([f.service.saveEmbeddedCardDisplay(changed),f.service.saveSettings({...roots,recursive:false})]);
+  assert.deepEqual(f.getStored(),{unrelated:{keep:true},assemblySettings:{...roots,recursive:false},embeddedCardDisplay:changed});
+  assert.deepEqual(f.writes,[]);
 });
 
 test('plans save and reload under their dedicated folder with no source writes',async()=>{
@@ -877,4 +892,45 @@ test('candidate source watchers are released on success, scan error and close',a
     assert.equal(JSON.stringify(f.view.plan),planBefore);assert.equal(f.view.index,indexBefore);
     assert.equal(f.listenerCount(),0);assert.equal(f.view.actionBusy,false);
   });
+});
+
+test('v1 skips are reread for new teaching types, while recognized v1 rows remain reusable',async t=>{
+  const values = ['choice','thought','concept_discrimination','condition_conversion'];
+  const contents = Object.fromEntries(values.map(type=>['题库/'+type+'.md',source({id:type,question_type:type},'正文')]));
+  const f=fixture(contents,{assemblySettings:roots});
+  const entries=Object.entries(contents).map(([path,markdown])=>({
+    path,...f.nodes.get(path).stat,
+    record:path==='题库/choice.md'?{path,markdown,kind:'question',metadata:{id:'choice',question_type:'choice'}}:null
+  }));
+  let persisted = {version:1,config:roots,entries};
+  const store = {load:async()=>persisted,save:async value=>{persisted=value;}};
+  const read = async () => {
+    const service=createService(f.plugin,{...f.deps,browseStore:store});
+    try {
+      const index=await service.browseIndex(roots);
+      await service.flushBrowseStore();
+      assert.deepEqual(index.items.map(item=>item.questionType).sort(),values.slice().sort());
+    } finally {service.disposeBrowseIndex();}
+  };
+  await read();
+  assert.deepEqual(f.reads.sort(),Object.keys(contents).filter(path=>path!=='题库/choice.md').sort());
+  assert.equal(persisted.version,2);
+  f.reads.length=0;
+  await read();
+  assert.deepEqual(f.reads,[]);
+});
+
+test('temporary A4 captures the real card title and immutable metadata at the compiled question line',async()=>{
+  const metadata={id:'Q1',question_type:'fill_blank',source:{title:'单元卷'},methods:['配方']};
+  const f=await temporaryPreview({}, {'题库/题.md':source(metadata,'# 文件\n\n##### 配方与最值\n求最小值。')});
+  const cards=f.preview.embeddedCards;
+  assert.equal(cards.length,1);
+  const [card]=cards,line=f.preview.sourceMap.find(row=>row.kind==='question').startLine;
+  assert.equal(card.line,line);assert.equal(card.path,'题库/题.md');assert.equal(card.title,'配方与最值');
+  assert.deepEqual(card.metadata,metadata);
+  assert.match(f.preview.markdown.split('\n')[line-1],/^##### .*1\./);
+  assert(Object.isFrozen(cards)&&Object.isFrozen(card)&&Object.isFrozen(card.metadata.source)&&Object.isFrozen(card.metadata.methods));
+  f.nodes.get(card.path).content=source({...metadata,source:'新卷'},'##### 新题名\n新题干。');
+  assert.equal(card.metadata.source.title,'单元卷');assert.equal(card.title,'配方与最值');
+  assert.equal(f.writes.length,0);
 });

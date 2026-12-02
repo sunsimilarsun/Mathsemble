@@ -17,13 +17,40 @@ const context = {
   require: name => name === 'obsidian' ? obsidian : require(name),
   console, Buffer,
 };
-vm.runInNewContext(source + '\n;globalThis.metadataReview = { metadataOf, metadataAudit, teachingRoleMetadata, MODE_DEFAULTS };', context);
-const { metadataOf, metadataAudit, teachingRoleMetadata, MODE_DEFAULTS } = context.metadataReview;
+vm.runInNewContext(source + '\n;globalThis.metadataReview = { metadataOf, metadataAudit, teachingRoleMetadata, MODE_DEFAULTS, formatMeta };', context);
+const { metadataOf, metadataAudit, teachingRoleMetadata, MODE_DEFAULTS, formatMeta } = context.metadataReview;
 const fromFields = fields => metadataOf({ markdown: `---\n${fields}\n---\nQuestion text` });
 
 test('both paper editions start with no optional card metadata selected', () => {
   assert.deepEqual(Array.from(MODE_DEFAULTS.student), []);
   assert.deepEqual(Array.from(MODE_DEFAULTS.teacher), []);
+});
+
+test('printed question type accepts genuine legacy aliases and omits document kinds', () => {
+  const printed = meta => Array.from(formatMeta(meta,['question_type']),row=>row.value);
+  for (const type of ['题卡','question','知识页','']) assert.deepEqual(printed({type}),[]);
+  assert.deepEqual(printed({type:'choice'}),['单选']);
+  assert.deepEqual(printed({type:'多选题'}),['多选题']);
+  assert.deepEqual(printed({type:'choice',question_type:'proof'}),['证明']);
+});
+
+test('public authorship note keeps its slash while private source paths remain hidden', () => {
+  const display = source => Array.from(formatMeta({source},['source']),row=>row.value);
+  const label = '例题同类变式（自编/改编）';
+  for (const value of [label,'自编/改编','题库变式 (自编/改编)']) {
+    assert.deepEqual(display(value),[value]);
+    assert.deepEqual(display({title:value}),[value]);
+  }
+  for (const value of [
+    '自编/改编原稿','教师自编/改编','(自编/改编稿)','选编/改编',
+    '自编/改编/原稿','../题库/素材','/Users/sun/题库','C:\\材料\\来源',
+    '正文（自编/改编）取自 题库/内部资料 修订','见 ../卷/试题（自编/改编）',
+    '（自编/改编）来自 https://example.org/a','参考 file:///private/卷（自编/改编）',
+    '来源试卷.pdf（自编/改编）','（自编/改编）详见原稿.md 第三题','题单.tex',
+  ]) {
+    assert.deepEqual(display(value),[],value);
+    assert.deepEqual(display({title:value}),[],value);
+  }
 });
 
 test('fallback distinguishes absent keys, empty values and explicit YAML nulls', () => {

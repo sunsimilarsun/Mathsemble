@@ -13,7 +13,7 @@ const obsidian = {Plugin:class {}, Modal:class {}, Notice:class {}, ItemView:cla
   resolveSubpath:(cache, subpath) => cache[subpath]};
 const context = {module:{exports:{}}, require:name => name === 'obsidian' ? obsidian : require(name),
   performance, setTimeout, clearTimeout, console};
-const api = vm.runInNewContext(plugin + '\n({mwbHandoutScope,mwbReadSourceSnapshot,mwbSameSourceSnapshot,mwbWatchSource,mwbHandoutQuestionPlan,handoutPlan})',context);
+const api = vm.runInNewContext(plugin + '\n({mwbHandoutScope,mwbReadSourceSnapshot,mwbSameSourceSnapshot,mwbWatchSource,mwbHandoutQuestionPlan,handoutPlan,withTitles:mwbAssemblyMarkdown.withEmbeddedCardTitles})',context);
 
 function fixture() {
   const file = {path:'lecture/M02.md',extension:'md',body:'##### Example\n\n![[Card]]\n\n##### More\n\nText'};
@@ -110,4 +110,29 @@ test('a method section directly before a card retains its title without an empty
   assert.deepEqual(Array.from(plan.headings,h=>h.level),[4,5]);
   assert.equal(plan.groups.length,1);
   assert.match(snapshot.expandedMarkdown,/^#### 方法总结$/m);
+});
+
+test('saved handout maps each embedded H5 to frozen source metadata and projects the prompt once per edition',async()=>{
+  const {vault,file,card,scope}=fixture();
+  file.body='---\ntitle: 引用卷\n---\n![[Card]]\n\n##### 例题2 外层标记\n![[Card]]';
+  card.body='---\ntype: 题卡\nsource: 来源甲\nmethods: [方法甲, 方法乙]\n---\n# 非题标\n\n##### 例3 填入 ?{独有答案}。\n\n> [!answer]-\n> 独有解析。';
+  const snap=await api.mwbReadSourceSnapshot(vault,scope),cards=snap.embeddedCards,strict=api.mwbHandoutQuestionPlan(snap.expandedMarkdown);
+  assert.equal(cards.length,2);assert.equal(strict.groups.length,2);
+  assert.deepEqual(Array.from(cards,c=>c.line),Array.from(strict.groups,g=>g.start+1));
+  assert.strictEqual(cards[0].metadata,snap.entries[1].record.metadata);
+  assert.strictEqual(cards[0].metadata,cards[1].metadata);assert(Object.isFrozen(cards[0].metadata.methods));
+  assert.equal(cards[0].metadata.source,'来源甲');assert.equal(snap.entries.length,2);
+  for(const show of [true,false]) {
+    const markdown=api.withTitles(strict.markdown,cards,show);
+    for(const mode of ['student','teacher']) {
+      const output=api.handoutPlan(markdown,mode).markdown;
+      assert.equal(output.split('填入').length-1,2);
+      assert.equal(output.includes('独有答案'),mode==='teacher');
+      assert.equal(output.includes('独有解析'),mode==='teacher');
+      assert(!output.includes('方法甲')&&!output.includes('来源甲'));
+    }
+  }
+  card.body=card.body.replace('来源甲','来源乙');
+  assert.equal(api.mwbSameSourceSnapshot(snap,await api.mwbReadSourceSnapshot(vault,scope)),false);
+  assert.equal(cards[1].metadata.source,'来源甲');
 });

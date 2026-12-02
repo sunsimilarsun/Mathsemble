@@ -421,7 +421,7 @@ test('answer-slot syntax and fenced literal solution callouts stay intact',()=>{
 
 test('preview UI passes solution preferences to student and teacher rendering and export rechecks',()=>{
   assert.match(js,/this\.solutionOptions = \{ studentBlankCallouts: \[\], teacherVisibleCallouts: \[\] \}/);
-  assert.match(js,/handoutPlan\(this\.questionPlan\.markdown, mode, this\.solutionOptions\)/);
+  assert.match(js,/handoutPlan\(withTitles\(this\.questionPlan\.markdown\), mode, this\.solutionOptions\)/);
   assert.match(js,/studentSpacePlan\(item\.printSource, this\.solutionOptions\)/);
   assert.match(js,/transformQuestion\(item\.printSource, 'teacher', this\.solutionOptions\)/);
   assert.match(js,/mwbTeacherMeasurementPlan\(markdown, this\.solutionOptions\)/);
