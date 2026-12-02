@@ -17,7 +17,7 @@ function loadPreview(finishRenderMath = async () => {}) {
   const obsidian = {Plugin:class {}, Modal, Notice:class {}, finishRenderMath};
   const context = {module:{exports:{}}, require:name => name==='obsidian' ? obsidian : require(name),
     Buffer, console, performance, setTimeout, clearTimeout};
-  return vm.runInNewContext(source + '\n;({waitForStableRender,issuesInRenderedNode,metadataAudit,RolePickerModal,paginatePreviewDocument})', context);
+  return vm.runInNewContext(source + '\n;({waitForStableRender,issuesInRenderedNode,metadataAudit,RolePickerModal,paginatePreviewDocument,openDeclaredChapterIndex,classifyQuestionType})', context);
 }
 
 test('preview deadlines identify a stalled native MathJax or font operation before observing layout', {timeout:5000}, async () => {
@@ -111,4 +111,34 @@ test('paginating a single long answer list item preserves Unicode, its anchor an
     assert(result.numbers.every(number => number===7));
     assert.equal(result.continuation, true);
   } finally { fs.rmSync(folder, {recursive:true,force:true,maxRetries:5,retryDelay:100}); }
+});
+
+test('export groups and metadata diagnostics recognize all three teaching types',()=>{
+  const {classifyQuestionType,metadataAudit}=loadPreview();
+  for (const [type,group] of [['thought','solution'],['condition_conversion','fill'],['concept_discrimination','judgment']]) {
+    assert.equal(classifyQuestionType(type),group);
+    assert.ok(!metadataAudit({question_type:type}).warnings.some(text=>text.includes('枚举')));
+  }
+});
+
+test('oversize handouts open an explicit chapter index relative to their own file',async()=>{
+  const {openDeclaredChapterIndex}=loadPreview();
+  const file={path:'book/全书.md'}, link='./chapters/README.md#PDF 导出',opened=[];
+  const app={
+    metadataCache:{getFirstLinkpathDest:(target,from)=>{
+      assert.equal(from,file.path);
+      return target==='./chapters/README.md'?{path:'book/chapters/README.md',extension:'md'}:null;
+    }},
+    workspace:{openLinkText:async(...args)=>opened.push(args)}
+  };
+  const snapshot={expandedMarkdown:'x'.repeat(1000000),entries:[{record:{metadata:{mathsemble_export_index:link}}}]};
+  assert.equal(await openDeclaredChapterIndex(app,file,snapshot),false);
+  snapshot.expandedMarkdown+='x';
+  assert.equal(await openDeclaredChapterIndex(app,file,snapshot),true);
+  assert.deepEqual(opened,[[link,file.path,true]]);
+  snapshot.entries[0].record.metadata.mathsemble_export_index='./missing.md';
+  await assert.rejects(openDeclaredChapterIndex(app,file,snapshot),/无法定位分章导出入口/);
+  delete snapshot.entries[0].record.metadata.mathsemble_export_index;
+  assert.equal(await openDeclaredChapterIndex(app,file,snapshot),false);
+  assert.equal(opened.length,1);
 });

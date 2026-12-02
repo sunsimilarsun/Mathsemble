@@ -196,3 +196,21 @@ test('a discarded card title cannot introduce a broken dependency into rendered 
   assert.deepEqual(options.reads,['bank/Q.md']);
   assert.equal(result.dependencies[0].markdown,original);
 });
+
+test('a named course view supplies the outer question body and keeps card-relative assets',async () => {
+  const body = '## 课程视图 7\n\n##### 题目\n\n画出图中的直线。\n![[fig.png]]\n\n> [!answer]- 解答\n> 作图略。\n\n##### 子问\n观察斜率。';
+  const original = '---\nobject_type: item\n---\n# 原题\n\n'+body;
+  const options = host({'bank/Q.md':original,'bank/fig.png':''});
+  options.isQuestionNote = text=>text.startsWith('---\nobject_type: item');
+  options.isQuestionTitle = label=>label.startsWith('例题1');
+  options.selectSubpath = (_file,_text,heading)=>heading==='#课程视图 7'?body:null;
+  const result = await expandHandoutEmbeds('##### 例题1 作图\n\n![[bank/Q.md#课程视图 7]]',entry,options);
+  assert.equal(result.markdown.match(/^##### /gm)?.length,1);
+  assert.doesNotMatch(result.markdown,/课程视图|^##### 题目/m);
+  assert.match(result.markdown,/画出图中的直线。/);
+  assert.match(result.markdown,/bank\/fig.png/);
+  assert.match(result.markdown,/> \[!answer\]- 解答/);
+  assert.match(result.markdown,/^###### 子问/m);
+  assert.deepEqual(result.dependencies.map(d=>d.markdown),[original]);
+  await assert.rejects(expandHandoutEmbeds('##### 例题1 作图\n![[bank/Q.md#课程视图 8]]',entry,options),/无法定位/);
+});

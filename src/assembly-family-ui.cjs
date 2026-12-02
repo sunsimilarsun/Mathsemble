@@ -2,7 +2,7 @@
 
 module.exports = function createFamilyModal({Modal,Component,core,service,renderMarkdown}) {
   const clone=value=>JSON.parse(JSON.stringify(value));
-  const types={choice:'单选',multiple_choice:'多选',fill_blank:'填空',true_false:'判断',short_answer:'解答',calculation:'计算',proof:'证明',comprehensive:'综合'};
+  const types=core.questionTypeLabels;
   const body=value=>String(value||'').replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)\s*(?:\r?\n|$)/,'');
   return class FamilyModal extends Modal {
     constructor(app,plugin,view,entryId) {

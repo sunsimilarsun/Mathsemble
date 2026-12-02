@@ -122,7 +122,8 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
         (inside(file.path,config.questionRoots) || inside(file.path,config.knowledgeRoots))),
       kind(path,name,metadata) {
         const type = String(metadata.question_type || metadata.type || '').toLowerCase();
-        const question = /^(choice|single_choice|multiple_choice|fill_blank|true_false|short_answer|calculation|proof|comprehensive|单选题?|多选题?|填空题?|判断题?|解答题?)$/.test(type);
+        const question = Object.hasOwn(core.questionTypeLabels,type) ||
+          /^(?:single_choice|单选题?|多选题?|填空题?|判断题?|解答题?|思考|概念辨析|条件转化)$/.test(type);
         if (question && inside(path,config.questionRoots)) return 'question';
         if (inside(path,config.knowledgeRoots) && !/^(README|章节导航|待补清单)\.md$/i.test(name)) return 'knowledge';
         return null;
@@ -211,18 +212,20 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
 
   // Only plain source records go to the per-vault store. TFiles, derived IDs
   // and links belong to the current session; rebuild them from the live scope.
-  const browseStoreVersion = 1;
+  const browseStoreVersion = 2;
   let storeQueue = Promise.resolve(), writeFailed = false;
   async function restoreBrowse(key,io) {
     if (!browseStore?.load) return null;
     try {
       const snapshot = await io.run(()=>browseStore.load(),'读取本机选材索引');
-      if (snapshot?.version !== browseStoreVersion || JSON.stringify(snapshot.config) !== key ||
+      if (![1,browseStoreVersion].includes(snapshot?.version) || JSON.stringify(snapshot.config) !== key ||
           !Array.isArray(snapshot.entries)) return null;
       const rows = new Map();
       for (const row of snapshot.entries) {
         if (!row || typeof row.path !== 'string' || !validStoredStamp(row)) continue;
-        rows.set(row.path,rows.has(row.path) ? null : row);
+        // An older scan could skip one of the newly supported question types.
+        const needsClassification = snapshot.version === 1 && row.record === null;
+        rows.set(row.path,rows.has(row.path) || needsClassification ? null : row);
       }
       return rows;
     } catch (error) {

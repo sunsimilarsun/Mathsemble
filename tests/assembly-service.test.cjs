@@ -878,3 +878,29 @@ test('candidate source watchers are released on success, scan error and close',a
     assert.equal(f.listenerCount(),0);assert.equal(f.view.actionBusy,false);
   });
 });
+
+test('v1 skips are reread for new teaching types, while recognized v1 rows remain reusable',async t=>{
+  const values = ['choice','thought','concept_discrimination','condition_conversion'];
+  const contents = Object.fromEntries(values.map(type=>['题库/'+type+'.md',source({id:type,question_type:type},'正文')]));
+  const f=fixture(contents,{assemblySettings:roots});
+  const entries=Object.entries(contents).map(([path,markdown])=>({
+    path,...f.nodes.get(path).stat,
+    record:path==='题库/choice.md'?{path,markdown,kind:'question',metadata:{id:'choice',question_type:'choice'}}:null
+  }));
+  let persisted = {version:1,config:roots,entries};
+  const store = {load:async()=>persisted,save:async value=>{persisted=value;}};
+  const read = async () => {
+    const service=createService(f.plugin,{...f.deps,browseStore:store});
+    try {
+      const index=await service.browseIndex(roots);
+      await service.flushBrowseStore();
+      assert.deepEqual(index.items.map(item=>item.questionType).sort(),values.slice().sort());
+    } finally {service.disposeBrowseIndex();}
+  };
+  await read();
+  assert.deepEqual(f.reads.sort(),Object.keys(contents).filter(path=>path!=='题库/choice.md').sort());
+  assert.equal(persisted.version,2);
+  f.reads.length=0;
+  await read();
+  assert.deepEqual(f.reads,[]);
+});

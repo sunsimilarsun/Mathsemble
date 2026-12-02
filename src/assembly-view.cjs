@@ -7,7 +7,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
   const VIEW_TYPE = 'mathsemble-assembly';
   const roles = ['例题', '变式', '训练'];
   const calloutTypes = ['solution','scaffold','thinking','method','conclusion','attention','definition','theorem','success'];
-  const typeNames = {choice:'单选',multiple_choice:'多选',fill_blank:'填空',true_false:'判断',short_answer:'解答',calculation:'计算',proof:'证明',comprehensive:'综合'};
+  const typeNames = core.questionTypeLabels;
   const labelOf = value => String(value ?? '').replace(/^\[\[|\]\]$/g, '').split('|').at(-1);
   const sortLabels = new Intl.Collator('zh-CN',{numeric:true}).compare;
   const errorText = error => String(error?.message || error);

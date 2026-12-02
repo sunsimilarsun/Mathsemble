@@ -4,6 +4,12 @@ const fragments = typeof MWB_ASSEMBLY_FRAGMENTS !== 'undefined' ? MWB_ASSEMBLY_F
 
 // Pure, host-independent assembly logic. The source notes are never mutated.
 const MAX_ENTRIES = 1000;
+const questionTypeLabels = Object.freeze({
+  __proto__:null,
+  choice:'单选', multiple_choice:'多选', fill_blank:'填空', true_false:'判断',
+  short_answer:'解答', calculation:'计算', proof:'证明', comprehensive:'综合',
+  thought:'思考', concept_discrimination:'概念辨析', condition_conversion:'条件转化'
+});
 const FORBIDDEN = new Set(['__proto__', 'prototype', 'constructor']);
 const ROLES = Object.freeze({example:'例题', '例题':'例题', variant:'变式', '变式':'变式',
   practice:'训练', problem:'训练', '训练':'训练', '练习':'训练'});
@@ -586,7 +592,7 @@ function resolvePlan(plan,index) {
   return {entries,issues};
 }
 
-module.exports={buildIndex,filterItems,selectQuestions,addSelectedQuestions,createPlan,addItem,addSection,removeEntry,moveEntry,getSections,moveSection,updateEntry,
+module.exports={questionTypeLabels,buildIndex,filterItems,selectQuestions,addSelectedQuestions,createPlan,addItem,addSection,removeEntry,moveEntry,getSections,moveSection,updateEntry,
   resolvePlan,validatePlan,defaultCourse,defaultOutputSettings,validateCourse,validateOutputSettings,
   normalizeRole,normalizeFamilyMetadata,familyGroups,parseKnowledgeRef,fingerprint,
   splitFrontmatter:fragments.splitFrontmatter,

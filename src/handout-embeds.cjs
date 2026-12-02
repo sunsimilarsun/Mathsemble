@@ -124,19 +124,30 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
           }
           contents = snapshots.get(target.path).markdown;
         }
+        const adjacent = lastHeading?.index === previous ? lastHeading : null;
+        const standalone = isRoot && !prefix.trim() && !listIndent;
+        const viewName = adjacent?.counted && /^#课程视图[ \t]+\d+$/.test(subpath) ? subpath.slice(1) : '';
+        const fromCard = standalone && (!subpath || viewName) && isQuestionNote?.(contents);
+        let useView = false;
         if (subpath) {
           contents = await selectSubpath?.(target, contents, subpath);
           if (typeof contents !== 'string' || !contents.trim())
             throw new Error('无法定位嵌入的标题或块：' + where);
+          if (fromCard && viewName) {
+            const firstLine = /^(#{1,6})[ \t]+([^\n]+)(?:\n|$)/.exec(contents);
+            if (firstLine?.[2].trim() === viewName) {
+              contents = contents.slice(firstLine[0].length);
+              useView = true;
+            }
+          }
         }
         embeddedLinks.push({sourcePath:path, target:link+rawSubpath, ...(wiki ? {} : {syntax:match.syntax})});
-        const wholeQuestion = isRoot && !prefix.trim() && !listIndent && !subpath && isQuestionNote?.(contents);
+        const wholeQuestion = fromCard && (!subpath || useView);
         const visibleSource = wholeQuestion ? questionOutputSource(contents) : contents;
         const linkCount = embeddedLinks.length;
         let expanded = await visit(visibleSource,target.path,target,[...chain,key],false,!!subpath || !!wholeQuestion);
         let title = '', closeQuestion = false;
         if (wholeQuestion) {
-          const adjacent = lastHeading?.index === previous ? lastHeading : null;
           const section = adjacent && !adjacent.counted && materialSection(adjacent.label);
           // This header introduces the following card. Use a section level in
           // the projection so two adjacent H5s do not create an empty strict block.
@@ -144,7 +155,7 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
           const outer = section ? null : adjacent;
           if (!outer?.counted) questionNumber++;
           if (!outer) title = numberedQuestionHeading(questionNumber);
-          else setNumber(outer.index);
+          else if (!useView) setNumber(outer.index);
           if (linkCount !== embeddedLinks.length) expanded=questionOutputSource(expanded);
           // Explicit hand-written H5 blocks can include teaching notes after the
           // embed. Preserve their existing scope; generated blocks end with the card.
