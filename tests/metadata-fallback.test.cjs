@@ -53,6 +53,15 @@ test('public authorship note keeps its slash while private source paths remain h
   }
 });
 
+test('difficulty prints one star per difficulty level without inferring a missing rating', () => {
+  const stars = difficulty => Array.from(formatMeta({difficulty},['difficulty']),row=>row.value);
+  for (let level = 1; level <= 5; level++) {
+    for (const value of [level, ' '+level+' ']) assert.deepEqual(stars(value), ['★'.repeat(level)]);
+  }
+  for (const value of [null, undefined, '', '?', '基础', 0, 6, 2.5, true, [3], {level:3}])
+    assert.deepEqual(stars(value), []);
+});
+
 test('fallback distinguishes absent keys, empty values and explicit YAML nulls', () => {
   const absent = fromFields('object_type: question');
   assert.equal(Object.hasOwn(absent, 'parent_id'), false);

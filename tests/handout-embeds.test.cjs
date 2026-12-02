@@ -261,19 +261,24 @@ test('repeated cards resolve title links and footnotes against each declaring fi
 });
 
 test('heading-only prompts remain once with title visibility on or off, including typed answers, subquestions and a plain sole instruction',async()=>{
-  for(const [heading,body,stem] of [
-    ['例1 求 $x=?{42}$。','\n\n> [!answer]-\n> 解答。','求 $x=?{42}$。'],
-    ['（1）计算该量。','\n\n###### 第二问\n绘图。','（1）计算该量。'],
-    ['描述图中的变化','\n\n> [!solution]-\n> 说明。','描述图中的变化']]) {
+  for(const [heading,body,stem,title] of [
+    ['例1 求 $x=?{42}$。','\n\n> [!answer]-\n> 解答。','求 $x=?{42}$。','例1'],
+    ['【行内题标】已知 $a=3$，计算 $a+2$。','\n\n> [!answer]-\n> 解答。','已知 $a=3$，计算 $a+2$。','【行内题标】'],
+    ['【已知 x>0】求函数的值。','\n\n条件另见图一。','【已知 x>0】求函数的值。',''],
+    ['【∠A=30°】求BC。','\n\n结合图二说明。','【∠A=30°】求BC。',''],
+    ['（1）计算该量。','\n\n###### 第二问\n绘图。','（1）计算该量。',''],
+    ['描述图中的变化','\n\n> [!solution]-\n> 说明。','描述图中的变化','']]) {
     const options=host({'Q.md':'# 文件标题\n\n##### '+heading+body});options.isQuestionNote=()=>true;
-    const result=await expandHandoutEmbeds('![[Q]]\n\n##### 例2 另题\n![[Q]]',entry,options);
+    const result=await expandHandoutEmbeds('![[Q]]\n\n![[Q]]',entry,options);
     for(const show of [true,false]) {
       const out=withEmbeddedCardTitles(result.markdown,result.embeddedCards,show),lines=out.split('\n');
       assert.equal(out.split(stem).length-1,2);
       assert.equal(lines.length,result.markdown.split('\n').length);
       for(const card of result.embeddedCards) {
-        assert.equal(lines[card.line-1].includes(heading),show);
-        assert.equal(lines[card.stemLine-1].includes(stem),!show);
+        assert.equal(card.title,title);
+        assert(!lines[card.line-1].includes(stem));
+        assert.equal(lines[card.line-1].split('</span>')[1].trim(),show ? title : '');
+        assert.equal(lines.slice(card.line).find(line=>line.trim()),stem);
       }
     }
   }

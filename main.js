@@ -1066,16 +1066,13 @@ function mwbApplyHandoutQuestions(root,plan,sourcePath='',validateOnly=false,emb
     if(end&&item!==end)throw new Error('题目结束边界不在同一渲染层级');
     const card = embedded?.byLine.get(group.start + 1);
     if (autoNumber && label === autoNumber) {
+      const meta = card && embedded.fields.length ? mwbQuestionMeta(root.ownerDocument,card.metadata,embedded.fields) : null;
       if (card?.title && embedded.showTitle) {
-        // Keep the projected heading DOM, including MathJax and edition-specific slots.
+        // Keep the rendered title intact: it may contain MathJax or answer slots.
+        numberNode.remove();
         heading.classList.add('mwb-embedded-card-title');
-        numberNode.classList.add('mwb-question-index');
-      } else mwbInlineQuestionNumber(start,autoNumber);
-    }
-    if (card && embedded.fields.length) {
-      const meta = addMetaBlock(root.ownerDocument,content,card.metadata,embedded.fields);
-      // The host can wrap paragraphs; keep the title first in that case too.
-      if (meta?.nextElementSibling === start) start.after(meta);
+        mwbPutOrdinal(content,start.nextElementSibling,autoNumber,meta);
+      } else mwbInlineQuestionNumber(start,autoNumber,meta);
     }
   }
   for(const end of embedEnds)nodes.get(end.token).remove();
@@ -1083,26 +1080,28 @@ function mwbApplyHandoutQuestions(root,plan,sourcePath='',validateOnly=false,emb
   root.setAttribute('data-mwb-question-count',String(plan.groups.length));
   return plan.groups.length;
 }
-function mwbPutOrdinal(parent, first, numberText) {
+function mwbPutOrdinal(parent, first, numberText, meta=null) {
   if (!/^[1-9]\d*\.$/.test(numberText)) throw new Error('无效题号');
   const number = parent.ownerDocument.createElement('span');
   number.className = 'mwb-question-index';
   number.textContent = numberText;
   const stem = first?.tagName === 'DIV' && first.childElementCount === 1 ? first.firstElementChild : first;
   if (stem?.tagName === 'P' && !stem.querySelector('.math-block, mjx-container[display="true"]')) {
-    stem.prepend(number,' ');
+    if (meta) stem.prepend(number,meta,' ');
+    else stem.prepend(number,' ');
   } else {
     const paragraph = parent.ownerDocument.createElement('p');
     paragraph.className = 'mwb-number-only';
     paragraph.appendChild(number);
+    if (meta) paragraph.appendChild(meta);
     parent.insertBefore(paragraph,first);
   }
   return number;
 }
-function mwbInlineQuestionNumber(headingRoot, numberText) {
+function mwbInlineQuestionNumber(headingRoot, numberText, meta=null) {
   const parent = headingRoot.parentElement, first = headingRoot.nextElementSibling;
   headingRoot.remove();
-  return mwbPutOrdinal(parent,first,numberText);
+  return mwbPutOrdinal(parent,first,numberText,meta);
 }
 function mwbQuestionOutputSource(markdown) {
   return MWB_HANDOUT_EMBEDS.questionOutputSource(markdown);
@@ -3190,7 +3189,7 @@ async function pdfBufferFromHtml(html, BrowserWindow, options = {}) {
 module.exports = { pdfBufferFromHtml, paginatePreviewDocument: paginatePrintDocument };
 
 return module.exports; })();
-const { META_FIELDS, MODE_DEFAULTS, addMetaBlock, formatMeta } = (() => { const module = {exports:{}};
+const { META_FIELDS, MODE_DEFAULTS, mwbQuestionMeta, formatMeta } = (() => { const module = {exports:{}};
 'use strict';
 // Presentation-only projection of EXISTING YAML. No inference, source rewriting,
 // implicit source paths or raw audit metadata in public handouts.
@@ -3230,33 +3229,25 @@ function formatMeta(meta, chosen = []) {
     const raw = f.key==='role' ? (meta?.role ?? meta?.teaching_role)
       : f.key==='question_type' ? (meta?.question_type ?? (classifyQuestionType(meta?.type) !== 'other' ? meta.type : '')) : meta?.[f.key];
     let value=f.key==='source'?sourceLabel(raw):textValue(raw);
+    if (f.key==='difficulty') {
+      const rating = typeof raw === 'number' || typeof raw === 'string' ? String(raw).trim() : '';
+      value = /^[1-5]$/.test(rating) ? '★'.repeat(Number(rating)) : '';
+    }
     if (f.key==='role') value=teachingRoleMetadata('', meta).label || value;
     if (f.key==='question_type') value=QUESTION_TYPE_LABEL[value] || value;
     return value ? {key:f.key,label:f.label,value} : null;
   }).filter(Boolean);
 }
-function addMetaBlock(document, parent, meta, fields, position='below') {
+function mwbQuestionMeta(document, meta, fields) {
   const rows=formatMeta(meta,fields);
   if (!rows.length) return null;
-  const box=document.createElement('div');
-  box.className='mwb-print-meta';
+  const box=document.createElement('span');
+  box.className='mwb-question-meta';
   box.setAttribute('data-mwb-presentation-only','true');
-  for (const row of rows) {
-    const node=document.createElement('span');
-    node.className='mwb-print-meta-item';
-    node.textContent=`${row.label}：${row.value}`;
-    box.appendChild(node);
-  }
-  if (position==='above') parent.prepend(box);
-  else if (position==='end') parent.appendChild(box);
-  else {
-    const paragraph=parent.querySelector(':scope > p');
-    if (paragraph) paragraph.after(box);
-    else parent.prepend(box);
-  }
+  box.textContent='（'+rows.map(row => row.label+'：'+row.value).join('，')+'）';
   return box;
 }
-module.exports={META_FIELDS,FIELD_KEYS,MODE_DEFAULTS,formatMeta,sourceLabel,addMetaBlock};
+module.exports={META_FIELDS,FIELD_KEYS,MODE_DEFAULTS,formatMeta,sourceLabel,mwbQuestionMeta};
 
 return module.exports; })();
 const { documentChunks, MAX_DOCUMENT_CHARS: documentPreviewLimit } = (() => { const module = {exports:{}};
@@ -4065,7 +4056,7 @@ async function mwbPaginateSavedHtml(html, doc, options = {}) {
   }
 }
 const { typographyCss } = (() => { const module = {exports:{}};
-module.exports = {typographyCss:"/* Mathsemble style boundaries: modal UI uses .mwb-modal; teaching material\n * uses .mwb-typography; PDF uses .mwb-print-document in isolated HTML.\n * The named teaching callout palette intentionally also works in ordinary notes.\n */\n/* One mathematical typography contract, shared verbatim by reading, A4 preview and PDF.\n * IMPORTANT: MathJax owns <mjx-container> and its descendant SVG dimensions, baseline,\n * viewBox, overflow and font metrics. Never apply generic svg{height:auto} here.\n */\n.mwb-typography {\n  font-family: \"Noto Serif CJK SC\", \"Songti SC\", \"SimSun\", serif;\n  font-size: 11pt;\n  line-height: 1.65;\n  letter-spacing: normal;\n  font-kerning: normal;\n  overflow: visible;\n}\n.mwb-typography p,\n.mwb-typography ul,\n.mwb-typography ol {\n  margin-block: 0.55em;\n  line-height: inherit;\n}\n.mwb-typography li { margin-block: 0.24em; line-height: inherit; }\n/* Host themes give HRs rem-based gaps while isolated PDF uses browser defaults.\n * Fix the paper geometry in both contexts; ordinary note styling is untouched. */\n.mwb-typography.mwb-print-document hr {\n  box-sizing: border-box;\n  height: 0;\n  margin: 0.5em 0;\n  padding: 0;\n  border: 0;\n  border-top: 1px solid #999;\n}\n.mwb-typography h1,\n.mwb-typography h2,\n.mwb-typography h3,\n.mwb-typography h4,\n.mwb-typography h5,\n.mwb-typography h6 {\n  line-height: 1.45;\n  margin-block: 0.85em 0.4em;\n  break-after: avoid;\n}\n.mwb-typography h1 { font-size: 1.42em; }\n.mwb-typography h2 { font-size: 1.27em; }\n.mwb-typography h3 { font-size: 1.13em; }\n.mwb-typography h4 { font-size: 1.03em; }\n.mwb-typography h5 { font-size: 1.03em; font-weight: 700; }\n.mwb-typography h6 { font-size: 1em; font-weight: 600; }\n.mwb-typography img {\n  max-width: 100%; height: auto; filter: none;\n  object-fit: contain;\n}\n/* Only known TikZ wrappers are scaled. Never select arbitrary SVG descendants. */\n.mwb-typography :is(.tikzjax, .tikzjax-output, .mwb-tikz, .tikz) > svg,\n.mwb-typography .block-language-tikz svg,\n.mwb-typography .block-language-tikzjax svg {\n  max-width: 100%; height: auto; filter: none;\n}\n.mwb-typography .mwb-answer-slot {\n  display: inline-block;\n  box-sizing: border-box;\n  min-width: 3em;\n  min-height: 1.35em;\n  padding-inline: 0.18em;\n  /* Answer text is intentionally transparent. A currentColor underline would\n     therefore be transparent too; the writing line needs its own ink color. */\n  --mwb-answer-underline-color: var(--text-normal, #141414);\n  border-bottom: 1px solid var(--mwb-answer-underline-color);\n  vertical-align: baseline;\n  color: transparent;\n  white-space: nowrap;\n}\n/* Teacher-mode fill answers: red text centered on a persistent black line.\n * Choice letters use mwb-answer-revealed instead and are never underlined.\n * Math answers use TeX \\underline{\\color{red}{...}} for correct MathJax baselines. */\n.mwb-typography .mwb-teacher-fill-slot {\n  display: inline-block;\n  box-sizing: border-box;\n  min-width: 3em;\n  min-height: 1.35em;\n  padding-inline: 0.18em;\n  border: 0;\n  border-bottom: 1px solid var(--mwb-answer-underline-color, #141414);\n  color: #ad2323;\n  font-weight: 600;\n  text-align: center;\n  white-space: nowrap;\n  vertical-align: baseline;\n  print-color-adjust: exact;\n  -webkit-print-color-adjust: exact;\n}\n.mwb-print-document .mwb-teacher-fill-slot {\n  border-bottom-color: #141414;\n}\n/* Choice slots reserve a little inline space in parentheses, NEVER a writing line. */\n.mwb-typography .mwb-choice-slot,\n.mwb-typography.mwb-print-document .mwb-choice-slot {\n  display: inline-block;\n  min-width: 1.4em;\n  min-height: 0;\n  padding: 0;\n  border: 0;\n  border-bottom: none;\n  box-shadow: none;\n  background: transparent;\n  vertical-align: baseline;\n  text-decoration: none;\n  white-space: nowrap;\n}\n.mwb-typography .mwb-answer-revealed { color: #ad2323; font-weight: 600; }\n.mwb-typography blockquote { margin-block: 0.8em; padding: 0.3em 0.85em; border-left: 3px solid #999; }\n.mwb-typography .callout { border: 1px solid #bbb; border-radius: 4px; padding: 0.4em 0.75em; margin-block: 0.7em; }\n.mwb-print-document .callout-icon,\n.mwb-print-document .callout-fold { display: none; }\n.mwb-typography table { border-collapse: collapse; max-width: 100%; }\n.mwb-typography td, .mwb-typography th { border: 1px solid #999; padding: 0.25em 0.45em; }\n/* A unified print-mode font/color, distinct from dark-theme reading foreground. */\n.mwb-print-document { color: #141414; background: white; }\n/* Keep explicit Markdown page breaks when saved HTML is printed directly.\n * The A4 paginator consumes these markers before placing content on paper. */\n.mwb-print-document .mwb-page-break {\n  display: block;\n  height: 0;\n  margin: 0;\n  padding: 0;\n  border: 0;\n  break-before: page;\n  page-break-before: always;\n}\n/* Keep ink black even when the original Obsidian theme is dark or inherited\n   text fill is transparent. This is separate from the hidden answer content. */\n.mwb-print-document .mwb-answer-slot {\n  --mwb-answer-underline-color: #141414;\n  border-bottom-color: #141414;\n  print-color-adjust: exact;\n  -webkit-print-color-adjust: exact;\n}\n/* White print background; unthemed callouts retain a gray fallback border. */\n.mwb-typography.mwb-print-document .callout { background: #fff; border-color: #c4c4c4; border-left: 2px solid #999; }\n/* Teacher solutions must occupy the same geometry in preview and isolated PDF. */\n.mwb-print-document .callout-title { display: block; font-weight: 600; line-height: 1.5; padding: 0; margin: 0 0 0.35em; }\n.mwb-print-document .callout-content { display: block; padding: 0; margin: 0; }\n/* Export-only callout expansion: Obsidian themes can make folded content\n   display:none with higher specificity. Do not change the reading view. */\n.mwb-typography.mwb-print-document .callout > .callout-content,\n.mwb-typography.mwb-print-document .callout.is-collapsed > .callout-content {\n  display: block;\n  visibility: visible;\n}\n.mwb-print-document .callout-content > :first-child { margin-top: 0; }\n.mwb-print-document .callout-content > :last-child { margin-bottom: 0; }\n/* TikZJax can invert drawings in dark themes; the paper output stays unfiltered. */\n/* stylelint-disable-next-line selector-type-no-unknown -- MathJax creates mjx-container DOM elements. */\n.mwb-print-document mjx-container svg { filter: none; }\n.mwb-print-document pre,\n.mwb-print-document figure,\n.mwb-print-document table,\n.mwb-print-document blockquote { break-inside: avoid; }\n.mwb-print-document p,\n.mwb-print-document li { orphans: 2; widows: 2; }\n/* Do not force height, overflow, vertical-align or display on MathJax containers. */\n\n/* Student response space measured from the fully rendered teacher solution.\n * Short questions with a response space are permitted to split on these chunks;\n * the first prompt paragraph remains protected by the rule below. */\n.mwb-print-document .mwb-answer-space {\n  display: block;\n  box-sizing: border-box;\n  width: 100%;\n  margin: 0;\n  padding: 0;\n  border: 0;\n  background: transparent;\n  overflow: visible;\n  break-inside: auto;\n  page-break-inside: auto;\n}\n.mwb-print-document .mwb-answer-space-chunk {\n  box-sizing: border-box;\n  display: block;\n  width: 100%;\n  margin: 0;\n  padding: 0;\n  border: 0;\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\n/* v0.1.4: options use the SAME responsive grid after live measurement. */\n.mwb-typography :is(ul,ol).mwb-options {\n  display: grid;\n  gap: 0.3em 12px;\n  margin: 0.3em 0 0.7em;\n  padding: 0;\n  list-style: none;\n  break-inside: avoid;\n}\n.mwb-typography .mwb-options li { list-style: none; margin:0; min-width:0; }\n.mwb-typography .mwb-options-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }\n.mwb-typography .mwb-options-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.mwb-typography .mwb-options-1 { grid-template-columns: minmax(0, 1fr); }\n/* Measure natural, unwrapped MathJax and text widths without retaining these rules in PDF. */\n.mwb-typography :is(ul,ol).mwb-options.mwb-options-measuring { display: block; padding: 0; margin: 0; }\n.mwb-typography :is(ul,ol).mwb-options.mwb-options-measuring > li {\n  display: block;\n  width: max-content;\n  max-width: none;\n  white-space: nowrap;\n  margin:0;\n  padding:0;\n  list-style:none;\n}\n.mwb-typography .mwb-options-1 > li { overflow-wrap: anywhere; }\n/* Q numbering and sectional headers are print content, not Obsidian file metadata. */\n.mwb-print-document .mwb-exam-title { font-size: 18pt; text-align:center; margin: 0 0 0.85em; line-height:1.4; }\n.mwb-print-document .mwb-exam-section {\n  font-weight:700; font-size: 12pt; margin: 1.15em 0 0.65em;\n  break-after:avoid; page-break-after:avoid;\n}\n.mwb-print-document .mwb-exam-question { margin: 0 0 1.05em; break-inside: auto; }\n.mwb-print-document .mwb-exam-question.mwb-question-keep { break-inside: avoid; page-break-inside: avoid; }\n.mwb-print-document .mwb-number-only { break-after: avoid; page-break-after: avoid; }\n.mwb-print-document .mwb-question-index { font-weight:700; display:inline-block; margin-right:0.42em; white-space:nowrap; vertical-align:baseline; }\n.mwb-print-document .mwb-exam-question-content > p:first-child { break-after: avoid; page-break-after:avoid; }\n/* stylelint-disable-next-line selector-type-no-unknown -- MathJax creates mjx-container DOM elements. */\n.mwb-print-document mjx-container[display=\"true\"],\n.mwb-print-document .math.math-block,\n.mwb-print-document .block-language-tikz,\n.mwb-print-document .block-language-tikzjax { break-inside: avoid; page-break-inside: avoid; }\n/* No forced no-break for a *long* question; a long answer space can split. */\n\n/* v0.1.4.1: MathJax-based answers have a stable underlined inline slot. */\n.mwb-typography .mwb-answer-slot-math { min-width: 3em; height: 1.65em; line-height: 1.65em; }\n.mwb-print-document .mwb-exam-edition {\n  text-align: right; font-size: 9pt; font-weight: 600; color:#444;\n  margin: -0.85em 0 0.85em;\n}\n\n/* Mathsemble mathematics teaching palette — reading-view reach fix (2026-10-23).\n * Read/Live Preview: match native Obsidian .callout markup DIRECTLY, even for\n * notes lacking YAML or Mathsemble class annotations. The previous version\n * required .mwb-math-material/.mwb-answer-note and could miss regular notes.\n * Keep colors independent of edition-specific - Callout projection.\n * Example questions remain ordinary Markdown; [!example] gets no special look.\n * Do not globally style mark, strong, body fonts, or MathJax containers.\n */\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout:is(\n  [data-callout=\"definition\"],\n  [data-callout=\"theorem\"],\n  [data-callout=\"method\"],\n  [data-callout=\"conclusion\"],\n  [data-callout=\"attention\"],\n  [data-callout=\"thinking\"],\n  [data-callout=\"answer\"],\n  [data-callout=\"scaffold\"],\n  [data-callout=\"solution\"]\n) {\n  background-color: transparent;\n  /* Match all four edge colors without changing the existing border widths. */\n  border-color: var(--mwb-callout-accent, #999);\n}\n/* Default Obsidian callouts have zero-width borders. Draw a matching inner\n * outline as well as the left accent so all four edges are visible without\n * changing their box geometry. Paper retains its physical 2px left border. */\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6) .callout:is(\n  [data-callout=\"definition\"],\n  [data-callout=\"theorem\"],\n  [data-callout=\"method\"],\n  [data-callout=\"conclusion\"],\n  [data-callout=\"attention\"],\n  [data-callout=\"thinking\"],\n  [data-callout=\"answer\"],\n  [data-callout=\"scaffold\"],\n  [data-callout=\"solution\"]\n) {\n  box-shadow: inset 3px 0 0 var(--mwb-callout-accent, #999),\n    inset 0 0 0 1px var(--mwb-callout-accent, #999);\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout:is(\n  [data-callout=\"definition\"],\n  [data-callout=\"theorem\"],\n  [data-callout=\"method\"],\n  [data-callout=\"conclusion\"],\n  [data-callout=\"attention\"],\n  [data-callout=\"thinking\"],\n  [data-callout=\"answer\"],\n  [data-callout=\"scaffold\"],\n  [data-callout=\"solution\"]\n) > .callout-title {\n  color: var(--mwb-callout-title-ink, #444);\n  font-weight: 600;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"definition\"] {\n  --callout-color: 46, 164, 79;\n  --callout-icon: book-open;\n  --mwb-callout-accent: #2ea44f;\n  --mwb-callout-title-ink: #237b39;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"theorem\"] {\n  --callout-color: 47, 129, 247;\n  --callout-icon: sigma;\n  --mwb-callout-accent: #2f81f7;\n  --mwb-callout-title-ink: #1f64c2;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"method\"] {\n  --callout-color: 155, 89, 182;\n  --callout-icon: lightbulb;\n  --mwb-callout-accent: #9b59b6;\n  --mwb-callout-title-ink: #793a97;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"conclusion\"] {\n  --callout-color: 0, 168, 150;\n  --callout-icon: check-circle;\n  --mwb-callout-accent: #00a896;\n  --mwb-callout-title-ink: #007d70;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"attention\"] {\n  --callout-color: 241, 196, 15;\n  --callout-icon: alert-triangle;\n  --mwb-callout-accent: #f1c40f;\n  --mwb-callout-title-ink: #866600;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"thinking\"] {\n  --callout-color: 99, 110, 114;\n  --callout-icon: help-circle;\n  --mwb-callout-accent: #636e72;\n  --mwb-callout-title-ink: #525c60;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"answer\"] {\n  --callout-color: 230, 126, 34;\n  --callout-icon: list-ordered;\n  --mwb-callout-accent: #e67e22;\n  --mwb-callout-title-ink: #a44f06;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"scaffold\"] {\n  --callout-color: 143, 112, 181;\n  --callout-icon: list-checks;\n  --mwb-callout-accent: #8f70b5;\n  --mwb-callout-title-ink: #684b91;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"solution\"] {\n  --callout-color: 135, 148, 173;\n  --callout-icon: list-ordered;\n  --mwb-callout-accent: #8794ad;\n  --mwb-callout-title-ink: #53637e;\n}\n\n/* v0.2.1: optional metadata is always separate from math/answer DOM. */\n.mwb-typography .mwb-print-meta { color:#666; font-size:8.5pt; line-height:1.5;\n  display:flex; flex-wrap:wrap; gap:0.12em 1.1em; margin:0.2em 0 0.45em;\n  break-inside:avoid; }\n.mwb-typography .mwb-print-meta-item { white-space:normal; overflow-wrap:anywhere; }\n.mwb-typography .mwb-long-document { line-height:inherit; }\n\n/* v0.1.7: literal Markdown writing blanks, not LaTeX or answer reveal slots. */\n.mwb-typography .mwb-fixed-blank {\n  display:inline-block; box-sizing:border-box; min-height:1em;\n  border-bottom:1px solid #333; margin:0 0.22em; vertical-align:baseline;\n}\n/* Marker - controls student/teacher projection in JavaScript only; + is shared.\n * Do not apply visibility, fixed height, text recoloring or break-inside rules\n * based on callout names; long teacher solutions must remain fully measurable. */\n/* Headings must stay with following paragraphs. Do NOT break before all H2:\n   an automatic new page on every unit wastes sheets and disrupts space. */\n@media print {\n  .mwb-print-document h2,.mwb-print-document h3,.mwb-print-document h4 { break-after:avoid; page-break-after:avoid; }\n  .mwb-print-document .mwb-fixed-blank { border-bottom-color:#333; }\n}\n\n/* Source-mapped question containers add no padding or extra height. */\n.mwb-print-document .mwb-handout-question { display: flow-root; margin: 0; padding: 0; }\n.mwb-print-document .mwb-section-leaders { display: flow-root; margin: 0; padding: 0; }\n\n/* Physical layout is shared by the A4 preview, saved HTML and PDF. The\n * paginator fills explicit column bodies in reading order, not CSS columns. */\n.mwb-print-document[data-mwb-layout=\"two-column\"] .mwb-paper-two-column .mwb-paper-columns {\n  display: flex; height: 100%; gap: 8mm;\n}\n.mwb-print-document[data-mwb-layout=\"two-column\"] .mwb-paper-two-column .mwb-paper-body {\n  flex: 1; min-width: 0; width: 0; height: 100%;\n}\n.mwb-print-document[data-mwb-layout=\"trial\"] .mwb-paper.mwb-paper-trial {\n  display: flex; flex-direction: column; padding-top: 20mm;\n}\n.mwb-print-document .mwb-trial-header { flex: none; margin: 0; padding: 0; color: #141414; }\n.mwb-print-document table.mwb-trial-table {\n  table-layout: fixed; border-collapse: collapse; width: 100%; max-width: 100%;\n  margin: 0; font-size: 10.5pt; line-height: 1.55; background: #fff;\n}\n.mwb-print-document .mwb-trial-table :is(th, td) {\n  border: 1px solid #888; padding: 2mm; height: 10mm;\n  vertical-align: middle; color: #141414; background: #fff;\n  white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal;\n}\n.mwb-print-document .mwb-trial-table tr:nth-child(-n+2) > :is(th, td) {\n  height: 7.5mm; padding-block: 1.5mm; line-height: 1.15;\n  text-align: center;\n}\n.mwb-print-document .mwb-trial-table th { text-align: center; font-weight: 700; }\n.mwb-print-document .mwb-trial-table td { text-align: left; font-weight: 400; }\n.mwb-print-document .mwb-trial-content-label {\n  box-sizing: border-box; border: 1px solid #888; border-top: 0; border-bottom: 0;\n  padding: 1.5mm; margin: 0; text-align: center; font-weight: 700;\n  color: #141414; background: #ddd; line-height: 1.5;\n  print-color-adjust: exact; -webkit-print-color-adjust: exact;\n}\n.mwb-print-document .mwb-trial-frame {\n  box-sizing: border-box; flex: 1; min-height: 0;\n  border: 1px solid #888; padding: 4mm;\n}\n.mwb-print-document .mwb-trial-frame > .mwb-paper-body { height: 100%; width: 100%; }\n\n/* Modal-only UI rules below are excluded from export CSS. */\n"};
+module.exports = {typographyCss:"/* Mathsemble style boundaries: modal UI uses .mwb-modal; teaching material\n * uses .mwb-typography; PDF uses .mwb-print-document in isolated HTML.\n * The named teaching callout palette intentionally also works in ordinary notes.\n */\n/* One mathematical typography contract, shared verbatim by reading, A4 preview and PDF.\n * IMPORTANT: MathJax owns <mjx-container> and its descendant SVG dimensions, baseline,\n * viewBox, overflow and font metrics. Never apply generic svg{height:auto} here.\n */\n.mwb-typography {\n  font-family: \"Noto Serif CJK SC\", \"Songti SC\", \"SimSun\", serif;\n  font-size: 11pt;\n  line-height: 1.65;\n  letter-spacing: normal;\n  font-kerning: normal;\n  overflow: visible;\n}\n.mwb-typography p,\n.mwb-typography ul,\n.mwb-typography ol {\n  margin-block: 0.55em;\n  line-height: inherit;\n}\n.mwb-typography li { margin-block: 0.24em; line-height: inherit; }\n/* Host themes give HRs rem-based gaps while isolated PDF uses browser defaults.\n * Fix the paper geometry in both contexts; ordinary note styling is untouched. */\n.mwb-typography.mwb-print-document hr {\n  box-sizing: border-box;\n  height: 0;\n  margin: 0.5em 0;\n  padding: 0;\n  border: 0;\n  border-top: 1px solid #999;\n}\n.mwb-typography h1,\n.mwb-typography h2,\n.mwb-typography h3,\n.mwb-typography h4,\n.mwb-typography h5,\n.mwb-typography h6 {\n  line-height: 1.45;\n  margin-block: 0.85em 0.4em;\n  break-after: avoid;\n}\n.mwb-typography h1 { font-size: 1.42em; }\n.mwb-typography h2 { font-size: 1.27em; }\n.mwb-typography h3 { font-size: 1.13em; }\n.mwb-typography h4 { font-size: 1.03em; }\n.mwb-typography h5 { font-size: 1.03em; font-weight: 700; }\n.mwb-typography h6 { font-size: 1em; font-weight: 600; }\n.mwb-typography img {\n  max-width: 100%; height: auto; filter: none;\n  object-fit: contain;\n}\n/* Only known TikZ wrappers are scaled. Never select arbitrary SVG descendants. */\n.mwb-typography :is(.tikzjax, .tikzjax-output, .mwb-tikz, .tikz) > svg,\n.mwb-typography .block-language-tikz svg,\n.mwb-typography .block-language-tikzjax svg {\n  max-width: 100%; height: auto; filter: none;\n}\n.mwb-typography .mwb-answer-slot {\n  display: inline-block;\n  box-sizing: border-box;\n  min-width: 3em;\n  min-height: 1.35em;\n  padding-inline: 0.18em;\n  /* Answer text is intentionally transparent. A currentColor underline would\n     therefore be transparent too; the writing line needs its own ink color. */\n  --mwb-answer-underline-color: var(--text-normal, #141414);\n  border-bottom: 1px solid var(--mwb-answer-underline-color);\n  vertical-align: baseline;\n  color: transparent;\n  white-space: nowrap;\n}\n/* Teacher-mode fill answers: red text centered on a persistent black line.\n * Choice letters use mwb-answer-revealed instead and are never underlined.\n * Math answers use TeX \\underline{\\color{red}{...}} for correct MathJax baselines. */\n.mwb-typography .mwb-teacher-fill-slot {\n  display: inline-block;\n  box-sizing: border-box;\n  min-width: 3em;\n  min-height: 1.35em;\n  padding-inline: 0.18em;\n  border: 0;\n  border-bottom: 1px solid var(--mwb-answer-underline-color, #141414);\n  color: #ad2323;\n  font-weight: 600;\n  text-align: center;\n  white-space: nowrap;\n  vertical-align: baseline;\n  print-color-adjust: exact;\n  -webkit-print-color-adjust: exact;\n}\n.mwb-print-document .mwb-teacher-fill-slot {\n  border-bottom-color: #141414;\n}\n/* Choice slots reserve a little inline space in parentheses, NEVER a writing line. */\n.mwb-typography .mwb-choice-slot,\n.mwb-typography.mwb-print-document .mwb-choice-slot {\n  display: inline-block;\n  min-width: 1.4em;\n  min-height: 0;\n  padding: 0;\n  border: 0;\n  border-bottom: none;\n  box-shadow: none;\n  background: transparent;\n  vertical-align: baseline;\n  text-decoration: none;\n  white-space: nowrap;\n}\n.mwb-typography .mwb-answer-revealed { color: #ad2323; font-weight: 600; }\n.mwb-typography blockquote { margin-block: 0.8em; padding: 0.3em 0.85em; border-left: 3px solid #999; }\n.mwb-typography .callout { border: 1px solid #bbb; border-radius: 4px; padding: 0.4em 0.75em; margin-block: 0.7em; }\n.mwb-print-document .callout-icon,\n.mwb-print-document .callout-fold { display: none; }\n.mwb-typography table { border-collapse: collapse; max-width: 100%; }\n.mwb-typography td, .mwb-typography th { border: 1px solid #999; padding: 0.25em 0.45em; }\n/* A unified print-mode font/color, distinct from dark-theme reading foreground. */\n.mwb-print-document { color: #141414; background: white; }\n/* Keep explicit Markdown page breaks when saved HTML is printed directly.\n * The A4 paginator consumes these markers before placing content on paper. */\n.mwb-print-document .mwb-page-break {\n  display: block;\n  height: 0;\n  margin: 0;\n  padding: 0;\n  border: 0;\n  break-before: page;\n  page-break-before: always;\n}\n/* Keep ink black even when the original Obsidian theme is dark or inherited\n   text fill is transparent. This is separate from the hidden answer content. */\n.mwb-print-document .mwb-answer-slot {\n  --mwb-answer-underline-color: #141414;\n  border-bottom-color: #141414;\n  print-color-adjust: exact;\n  -webkit-print-color-adjust: exact;\n}\n/* White print background; unthemed callouts retain a gray fallback border. */\n.mwb-typography.mwb-print-document .callout { background: #fff; border-color: #c4c4c4; border-left: 2px solid #999; }\n/* Teacher solutions must occupy the same geometry in preview and isolated PDF. */\n.mwb-print-document .callout-title { display: block; font-weight: 600; line-height: 1.5; padding: 0; margin: 0 0 0.35em; }\n.mwb-print-document .callout-content { display: block; padding: 0; margin: 0; }\n/* Export-only callout expansion: Obsidian themes can make folded content\n   display:none with higher specificity. Do not change the reading view. */\n.mwb-typography.mwb-print-document .callout > .callout-content,\n.mwb-typography.mwb-print-document .callout.is-collapsed > .callout-content {\n  display: block;\n  visibility: visible;\n}\n.mwb-print-document .callout-content > :first-child { margin-top: 0; }\n.mwb-print-document .callout-content > :last-child { margin-bottom: 0; }\n/* TikZJax can invert drawings in dark themes; the paper output stays unfiltered. */\n/* stylelint-disable-next-line selector-type-no-unknown -- MathJax creates mjx-container DOM elements. */\n.mwb-print-document mjx-container svg { filter: none; }\n.mwb-print-document pre,\n.mwb-print-document figure,\n.mwb-print-document table,\n.mwb-print-document blockquote { break-inside: avoid; }\n.mwb-print-document p,\n.mwb-print-document li { orphans: 2; widows: 2; }\n/* Do not force height, overflow, vertical-align or display on MathJax containers. */\n\n/* Student response space measured from the fully rendered teacher solution.\n * Short questions with a response space are permitted to split on these chunks;\n * the first prompt paragraph remains protected by the rule below. */\n.mwb-print-document .mwb-answer-space {\n  display: block;\n  box-sizing: border-box;\n  width: 100%;\n  margin: 0;\n  padding: 0;\n  border: 0;\n  background: transparent;\n  overflow: visible;\n  break-inside: auto;\n  page-break-inside: auto;\n}\n.mwb-print-document .mwb-answer-space-chunk {\n  box-sizing: border-box;\n  display: block;\n  width: 100%;\n  margin: 0;\n  padding: 0;\n  border: 0;\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\n/* v0.1.4: options use the SAME responsive grid after live measurement. */\n.mwb-typography :is(ul,ol).mwb-options {\n  display: grid;\n  gap: 0.3em 12px;\n  margin: 0.3em 0 0.7em;\n  padding: 0;\n  list-style: none;\n  break-inside: avoid;\n}\n.mwb-typography .mwb-options li { list-style: none; margin:0; min-width:0; }\n.mwb-typography .mwb-options-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }\n.mwb-typography .mwb-options-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.mwb-typography .mwb-options-1 { grid-template-columns: minmax(0, 1fr); }\n/* Measure natural, unwrapped MathJax and text widths without retaining these rules in PDF. */\n.mwb-typography :is(ul,ol).mwb-options.mwb-options-measuring { display: block; padding: 0; margin: 0; }\n.mwb-typography :is(ul,ol).mwb-options.mwb-options-measuring > li {\n  display: block;\n  width: max-content;\n  max-width: none;\n  white-space: nowrap;\n  margin:0;\n  padding:0;\n  list-style:none;\n}\n.mwb-typography .mwb-options-1 > li { overflow-wrap: anywhere; }\n/* Q numbering and sectional headers are print content, not Obsidian file metadata. */\n.mwb-print-document .mwb-exam-title { font-size: 18pt; text-align:center; margin: 0 0 0.85em; line-height:1.4; }\n.mwb-print-document .mwb-exam-section {\n  font-weight:700; font-size: 12pt; margin: 1.15em 0 0.65em;\n  break-after:avoid; page-break-after:avoid;\n}\n.mwb-print-document .mwb-exam-question { margin: 0 0 1.05em; break-inside: auto; }\n.mwb-print-document .mwb-exam-question.mwb-question-keep { break-inside: avoid; page-break-inside: avoid; }\n.mwb-print-document .mwb-number-only { break-after: avoid; page-break-after: avoid; }\n.mwb-print-document .mwb-question-index { font-weight:700; display:inline-block; margin-right:0.42em; white-space:nowrap; vertical-align:baseline; }\n.mwb-print-document .mwb-exam-question-content > p:first-child { break-after: avoid; page-break-after:avoid; }\n/* stylelint-disable-next-line selector-type-no-unknown -- MathJax creates mjx-container DOM elements. */\n.mwb-print-document mjx-container[display=\"true\"],\n.mwb-print-document .math.math-block,\n.mwb-print-document .block-language-tikz,\n.mwb-print-document .block-language-tikzjax { break-inside: avoid; page-break-inside: avoid; }\n/* No forced no-break for a *long* question; a long answer space can split. */\n\n/* v0.1.4.1: MathJax-based answers have a stable underlined inline slot. */\n.mwb-typography .mwb-answer-slot-math { min-width: 3em; height: 1.65em; line-height: 1.65em; }\n.mwb-print-document .mwb-exam-edition {\n  text-align: right; font-size: 9pt; font-weight: 600; color:#444;\n  margin: -0.85em 0 0.85em;\n}\n\n/* Mathsemble mathematics teaching palette — reading-view reach fix (2026-10-23).\n * Read/Live Preview: match native Obsidian .callout markup DIRECTLY, even for\n * notes lacking YAML or Mathsemble class annotations. The previous version\n * required .mwb-math-material/.mwb-answer-note and could miss regular notes.\n * Keep colors independent of edition-specific - Callout projection.\n * Example questions remain ordinary Markdown; [!example] gets no special look.\n * Do not globally style mark, strong, body fonts, or MathJax containers.\n */\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout:is(\n  [data-callout=\"definition\"],\n  [data-callout=\"theorem\"],\n  [data-callout=\"method\"],\n  [data-callout=\"conclusion\"],\n  [data-callout=\"attention\"],\n  [data-callout=\"thinking\"],\n  [data-callout=\"answer\"],\n  [data-callout=\"scaffold\"],\n  [data-callout=\"solution\"]\n) {\n  background-color: transparent;\n  /* Match all four edge colors without changing the existing border widths. */\n  border-color: var(--mwb-callout-accent, #999);\n}\n/* Default Obsidian callouts have zero-width borders. Draw a matching inner\n * outline as well as the left accent so all four edges are visible without\n * changing their box geometry. Paper retains its physical 2px left border. */\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6) .callout:is(\n  [data-callout=\"definition\"],\n  [data-callout=\"theorem\"],\n  [data-callout=\"method\"],\n  [data-callout=\"conclusion\"],\n  [data-callout=\"attention\"],\n  [data-callout=\"thinking\"],\n  [data-callout=\"answer\"],\n  [data-callout=\"scaffold\"],\n  [data-callout=\"solution\"]\n) {\n  box-shadow: inset 3px 0 0 var(--mwb-callout-accent, #999),\n    inset 0 0 0 1px var(--mwb-callout-accent, #999);\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout:is(\n  [data-callout=\"definition\"],\n  [data-callout=\"theorem\"],\n  [data-callout=\"method\"],\n  [data-callout=\"conclusion\"],\n  [data-callout=\"attention\"],\n  [data-callout=\"thinking\"],\n  [data-callout=\"answer\"],\n  [data-callout=\"scaffold\"],\n  [data-callout=\"solution\"]\n) > .callout-title {\n  color: var(--mwb-callout-title-ink, #444);\n  font-weight: 600;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"definition\"] {\n  --callout-color: 46, 164, 79;\n  --callout-icon: book-open;\n  --mwb-callout-accent: #2ea44f;\n  --mwb-callout-title-ink: #237b39;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"theorem\"] {\n  --callout-color: 47, 129, 247;\n  --callout-icon: sigma;\n  --mwb-callout-accent: #2f81f7;\n  --mwb-callout-title-ink: #1f64c2;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"method\"] {\n  --callout-color: 155, 89, 182;\n  --callout-icon: lightbulb;\n  --mwb-callout-accent: #9b59b6;\n  --mwb-callout-title-ink: #793a97;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"conclusion\"] {\n  --callout-color: 0, 168, 150;\n  --callout-icon: check-circle;\n  --mwb-callout-accent: #00a896;\n  --mwb-callout-title-ink: #007d70;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"attention\"] {\n  --callout-color: 241, 196, 15;\n  --callout-icon: alert-triangle;\n  --mwb-callout-accent: #f1c40f;\n  --mwb-callout-title-ink: #866600;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"thinking\"] {\n  --callout-color: 99, 110, 114;\n  --callout-icon: help-circle;\n  --mwb-callout-accent: #636e72;\n  --mwb-callout-title-ink: #525c60;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"answer\"] {\n  --callout-color: 230, 126, 34;\n  --callout-icon: list-ordered;\n  --mwb-callout-accent: #e67e22;\n  --mwb-callout-title-ink: #a44f06;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"scaffold\"] {\n  --callout-color: 143, 112, 181;\n  --callout-icon: list-checks;\n  --mwb-callout-accent: #8f70b5;\n  --mwb-callout-title-ink: #684b91;\n}\n:is(.markdown-preview-view, .markdown-source-view.mod-cm6, .mwb-typography) .callout[data-callout=\"solution\"] {\n  --callout-color: 135, 148, 173;\n  --callout-icon: list-ordered;\n  --mwb-callout-accent: #8794ad;\n  --mwb-callout-title-ink: #53637e;\n}\n\n.mwb-typography .mwb-question-meta { color:#444; font-size:0.95em; overflow-wrap:anywhere; }\n.mwb-typography .mwb-long-document { line-height:inherit; }\n\n/* v0.1.7: literal Markdown writing blanks, not LaTeX or answer reveal slots. */\n.mwb-typography .mwb-fixed-blank {\n  display:inline-block; box-sizing:border-box; min-height:1em;\n  border-bottom:1px solid #333; margin:0 0.22em; vertical-align:baseline;\n}\n/* Marker - controls student/teacher projection in JavaScript only; + is shared.\n * Do not apply visibility, fixed height, text recoloring or break-inside rules\n * based on callout names; long teacher solutions must remain fully measurable. */\n/* Headings must stay with following paragraphs. Do NOT break before all H2:\n   an automatic new page on every unit wastes sheets and disrupts space. */\n@media print {\n  .mwb-print-document h2,.mwb-print-document h3,.mwb-print-document h4 { break-after:avoid; page-break-after:avoid; }\n  .mwb-print-document .mwb-fixed-blank { border-bottom-color:#333; }\n}\n\n/* Source-mapped question containers add no padding or extra height. */\n.mwb-print-document .mwb-handout-question { display: flow-root; margin: 0; padding: 0; }\n.mwb-print-document .mwb-section-leaders { display: flow-root; margin: 0; padding: 0; }\n\n/* Physical layout is shared by the A4 preview, saved HTML and PDF. The\n * paginator fills explicit column bodies in reading order, not CSS columns. */\n.mwb-print-document[data-mwb-layout=\"two-column\"] .mwb-paper-two-column .mwb-paper-columns {\n  display: flex; height: 100%; gap: 8mm;\n}\n.mwb-print-document[data-mwb-layout=\"two-column\"] .mwb-paper-two-column .mwb-paper-body {\n  flex: 1; min-width: 0; width: 0; height: 100%;\n}\n.mwb-print-document[data-mwb-layout=\"trial\"] .mwb-paper.mwb-paper-trial {\n  display: flex; flex-direction: column; padding-top: 20mm;\n}\n.mwb-print-document .mwb-trial-header { flex: none; margin: 0; padding: 0; color: #141414; }\n.mwb-print-document table.mwb-trial-table {\n  table-layout: fixed; border-collapse: collapse; width: 100%; max-width: 100%;\n  margin: 0; font-size: 10.5pt; line-height: 1.55; background: #fff;\n}\n.mwb-print-document .mwb-trial-table :is(th, td) {\n  border: 1px solid #888; padding: 2mm; height: 10mm;\n  vertical-align: middle; color: #141414; background: #fff;\n  white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal;\n}\n.mwb-print-document .mwb-trial-table tr:nth-child(-n+2) > :is(th, td) {\n  height: 7.5mm; padding-block: 1.5mm; line-height: 1.15;\n  text-align: center;\n}\n.mwb-print-document .mwb-trial-table th { text-align: center; font-weight: 700; }\n.mwb-print-document .mwb-trial-table td { text-align: left; font-weight: 400; }\n.mwb-print-document .mwb-trial-content-label {\n  box-sizing: border-box; border: 1px solid #888; border-top: 0; border-bottom: 0;\n  padding: 1.5mm; margin: 0; text-align: center; font-weight: 700;\n  color: #141414; background: #ddd; line-height: 1.5;\n  print-color-adjust: exact; -webkit-print-color-adjust: exact;\n}\n.mwb-print-document .mwb-trial-frame {\n  box-sizing: border-box; flex: 1; min-height: 0;\n  border: 1px solid #888; padding: 4mm;\n}\n.mwb-print-document .mwb-trial-frame > .mwb-paper-body { height: 100%; width: 100%; }\n\n/* Modal-only UI rules below are excluded from export CSS. */\n"};
 return module.exports; })();
 const { DEFAULT_SPACE_SETTINGS, CSS_PX_PER_CM, splitIntoChunks, studentSpacePlan, teacherOnlyCalloutIndices, teacherSolutionHeights, injectSpaceNodes, auditSpaceGeometry, assertMeasurementWidth } = (() => { const module = {exports:{}};
 'use strict';
@@ -4628,9 +4619,9 @@ function markShortQuestions(root, getStyle = (el) => el.ownerDocument?.defaultVi
 }
 // Put the number in the actual first question paragraph, never in a separate
 // block which creates an unwanted line break and orphaned number.
-function insertQuestionNumber(content, number) {
+function insertQuestionNumber(content, number, meta = null) {
   if (!Number.isInteger(number) || number < 1) throw new Error('无效题号');
-  return mwbPutOrdinal(content,content.firstElementChild,number + '.');
+  return mwbPutOrdinal(content,content.firstElementChild,number + '.',meta);
 }
 
 module.exports = { GROUPS, GROUPING_MODES, TEACHING_ROLES, normalizeTeachingRole, teachingRoleMetadata, teachingRoleSummary, frontmatterValue, frontmatterSubset, metadataOf, normalizedKnowledgeNodes, metadataAudit, classifyQuestionType, collectExamItems, insertQuestionNumber,
@@ -4920,6 +4911,7 @@ function mwbWatchEmbeddedCards(view, app, prefs) {
   const root = view.containerEl;
   const embedSelector = '.internal-embed.markdown-embed[src]';
   const decorations = new Map();
+  const splitText = new WeakMap();
   const browser = root.ownerDocument.defaultView;
   let frame = 0;
 
@@ -4935,19 +4927,82 @@ function mwbWatchEmbeddedCards(view, app, prefs) {
     return file ? {file,part} : null;
   }
 
+  function removeMeta(box) {
+    if (!box) return;
+    box.remove();
+    const split = splitText.get(box);
+    if (split && split.left.nextSibling === split.right) {
+      split.left.appendData(split.right.data);
+      split.right.remove();
+    }
+    splitText.delete(box);
+  }
+
   function clear(embed) {
     const old = decorations.get(embed);
     embed.classList.remove('mwb-embed-hide-filename');
-    old?.box?.remove();
+    removeMeta(old?.box);
     old?.heading?.classList.remove('mwb-embed-hide-heading','mwb-embed-stem');
     decorations.delete(embed);
+  }
+
+  // Obsidian mounts Markdown blocks in .el-* wrappers and virtualizes them
+  // on scroll. Insert into the prompt itself, outside any rendered math.
+  function placeMeta(box,sizer,promptHeading) {
+    let inline = promptHeading, block = null;
+    if (!inline && sizer) {
+      for (const section of sizer.children) {
+        const first = section.firstElementChild;
+        const body = [...section.classList].some(name => name.startsWith('el-'))
+          ? (first === box ? first.nextElementSibling : first) : section;
+        if (!body || body === box || section.matches('.mod-header,.mod-footer,.mod-ui') ||
+            body.matches('h1,h2,h3,h4,h5,h6,hr,.mwb-embedded-meta') ||
+            body.matches('.callout:is([data-callout="answer"],[data-callout="solution"])') ||
+            body.matches('blockquote:has(> .callout:is([data-callout="answer"],[data-callout="solution"]))')) continue;
+        if (body.matches('p')) inline = body;
+        else if (body.matches('ul,ol')) {
+          const item = body.querySelector(':scope > li');
+          inline = item?.querySelector(':scope > p:first-child') || item;
+        } else if (body.matches('blockquote,.callout,table,.table-wrapper,pre,figure,.math,img,svg,.internal-embed')) block = body;
+        if (inline || block) break;
+      }
+    }
+    const parent = inline || block?.parentElement;
+    if (box.parentElement !== parent) removeMeta(box);
+    if (!parent) return;
+    let before = block;
+    if (inline) {
+      before = [...inline.childNodes].find(node => node !== box &&
+        !node.matches?.('.heading-collapse-indicator,.list-bullet,.list-collapse-indicator') &&
+        (node.nodeType !== 3 || node.textContent.trim())) || null;
+      if (before?.matches?.('.mwb-auto-question-number,.mwb-question-index')) before = before.nextSibling;
+      else if (before && (before.nodeType === 3 || before.matches?.('strong,b,em,i,a'))) {
+        const source = before.textContent.trimStart();
+        const label = mwbAssemblyMarkdown.questionPrefix(source).trimEnd();
+        if (label) {
+          const cut = before.textContent.length - source.length + label.length;
+          // A card may put its original number and prompt in one text node.
+          // Preserve links, formula nodes and the exact original whitespace.
+          if (before.nodeType === 3 && cut < before.length) {
+            const right = before.splitText(cut);
+            splitText.set(box,{left:before,right});
+            before = right;
+          } else if (source.trimEnd() === label) before = before.nextSibling;
+        }
+      }
+    }
+    if (before !== box && (box.parentElement !== parent || box.nextSibling !== before))
+      parent.insertBefore(box,before);
   }
 
   function update(embed) {
     const target = resolveCard(embed);
     const cache = target && app.metadataCache.getFileCache(target.file);
     const meta = cache?.frontmatter;
-    const content = embed.querySelector(':scope > .markdown-embed-content');
+    // During a host rerender, a hidden previous copy may coexist with the
+    // mounted content. Only the active copy owns visible stems and headings.
+    const content = [...embed.children].find(el => el.classList.contains('markdown-embed-content') &&
+      !el.hidden && el.style.display !== 'none');
     if (!content || !target || !(isQuestion(meta) || meta?.type === '题卡')) {
       clear(embed);
       decorations.set(embed,{path:target?.file.path});
@@ -4955,23 +5010,24 @@ function mwbWatchEmbeddedCards(view, app, prefs) {
     }
 
     embed.classList.toggle('mwb-embed-hide-filename',prefs.showFilename === false);
+    const fields = !target.part || /^课程视图\s+\d+$/.test(target.part) ? prefs.metaSelections.reading : [];
+    const sizer = [...content.querySelectorAll('.markdown-preview-sizer')].find(el => el.closest(embedSelector) === embed);
     let heading = null, carriesPrompt = false;
-    if (!prefs.showTitle && !target.part) {
+    if ((!prefs.showTitle || fields.length) && !target.part) {
       const first = cache.headings?.[0];
       const title = first?.level === 1 ? cache.headings?.[1] : first;
       // An H5 partway through a note is a subsection, not the card's title.
       const start = title?.position.start.line;
       if (title?.level === 5 && !(cache.sections || []).some(section =>
         section.position.start.line < start && !['yaml','heading','comment'].includes(section.type))) {
-        heading = [...content.querySelectorAll('.markdown-preview-sizer > .el-h5 > h5[data-heading]')].find(el =>
-          el.closest(embedSelector) === embed && el.getAttribute('data-heading') === title.heading) || null;
+        heading = [...(sizer?.querySelectorAll(':scope > .el-h5 > h5[data-heading]') || [])].find(el =>
+          el.getAttribute('data-heading') === title.heading) || null;
         carriesPrompt = !!mwbAssemblyMarkdown.stemInHeading(title.heading);
         if (heading && !carriesPrompt) {
           // The cached section list covers unmounted blocks. An answer or
           // solution alone cannot replace the prompt in the opening H5.
           const following = (cache.sections || []).filter(section => section.position.start.line > start);
           const hasBody = following.some(section => !['callout','comment'].includes(section.type));
-          const sizer = heading.closest('.markdown-preview-sizer');
           const otherCallout = !hasBody && [...sizer.querySelectorAll('.callout[data-callout]')].some(node =>
             node.closest(embedSelector) === embed && !sizer.contains(node.parentElement?.closest('.callout')) &&
             !!(heading.compareDocumentPosition(node) & browser.Node.DOCUMENT_POSITION_FOLLOWING) &&
@@ -4983,18 +5039,17 @@ function mwbWatchEmbeddedCards(view, app, prefs) {
     const old = decorations.get(embed);
     if (old?.heading !== heading) old?.heading?.classList.remove('mwb-embed-hide-heading','mwb-embed-stem');
     if (heading) {
-      heading.classList.toggle('mwb-embed-hide-heading',!carriesPrompt);
-      heading.classList.toggle('mwb-embed-stem',carriesPrompt);
+      heading.classList.toggle('mwb-embed-hide-heading',!prefs.showTitle && !carriesPrompt);
+      heading.classList.toggle('mwb-embed-stem',!prefs.showTitle && carriesPrompt);
     }
-    const fields = !target.part || /^课程视图\s+\d+$/.test(target.part) ? prefs.metaSelections.reading : [];
-    const rows = formatMeta(meta,fields);
-    const signature = JSON.stringify(rows);
+    const signature = JSON.stringify(formatMeta(meta,fields));
     let box = old?.box;
-    if (old?.signature !== signature || (rows.length && box?.parentElement !== embed)) {
-      box?.remove();
-      box = rows.length ? addMetaBlock(root.ownerDocument,embed,meta,fields,'end') : null;
-      if (box) { box.classList.add('mwb-embedded-meta'); content.before(box); }
+    if (old?.signature !== signature) {
+      removeMeta(box);
+      box = mwbQuestionMeta(root.ownerDocument,meta,fields);
+      box?.classList.add('mwb-embedded-meta');
     }
+    if (box) placeMeta(box,sizer,carriesPrompt ? heading : null);
     decorations.set(embed,{path:target.file.path,signature,box,heading});
   }
 
@@ -6894,15 +6949,21 @@ async function rewriteLinks(source, path, prefix, options, protector) {
   return text;
 }
 
-function questionPrefix(label) {
+function questionPrefix(label, allowCardLabel = false) {
   const n = '[0-9０-９一二三四五六七八九十百零〇两]+(?:[-－–][0-9０-９]+)*';
   const named = '(?:(?:例题?|变式|练习题?|检测题?|训练题?|辨析|转化|问题|题)\\s*' + n + '|第\\s*' + n + '\\s*题)';
   const match = new RegExp('^(?:[【\\[]\\s*'+named+'\\s*[】\\]]|'+named+'(?=$|[\\s:：、.．—（(【［\\[-])|'+n+'[.．、](?![0-9０-９]))[ \\t:：、]*').exec(label);
-  return match ? match[0] : '';
+  if (match) return match[0];
+  // Brackets can enclose mathematical conditions. Only a named card label
+  // may be separated from the prompt when its heading is hidden.
+  return allowCardLabel ? /^【(?:行内|自设|自定|原卡)?(?:题标|题名|标题)】[ \t]*(?=\S)/.exec(label)?.[0] || '' : '';
 }
 
 function stemInHeading(label) {
-  const stem=label.slice(questionPrefix(label).length).trim();
+  const stem=label.slice(questionPrefix(label,true).length).trim();
+  const bracket = /^【([^【】\n]+)】[ \t]*(.*)$/.exec(stem);
+  if (bracket && (/^(?:已知|若|设|给定|当|如图)/.test(bracket[1]) || /[=<>≤≥≠]/.test(bracket[1]) ||
+      /^(?:求|计算|证明|判断|说明|试问|已知|设|若|[（(]\d+[）)])/.test(bracket[2]))) return stem;
   if (/[?!]\\?\{|[？?][”」）)]?$/.test(stem) ||
       /^(?:[（(]\s*[一二三四五六七八九十百\d]+\s*[）)]|第\s*[一二三四五六七八九十百\d]+\s*小?问)/.test(stem)) return stem;
   if (/^(?:(?:请|试)(?:计算|证明|判断|选择|化简|比较|画出|作出|写出|说明|求|解)|(?:判断|比较|写出|画出|选择|计算|化简|解答|证明|求出)(?:下列|下式|下图|各组|以下))/.test(stem)) return stem;
@@ -6938,7 +6999,7 @@ function normalizeHeadings(text, kind, takeQuestionHeading, restore = value => v
     // inside the opening heading. Preserve the prompt in the numbered paragraph.
     if (afterTitle && takeQuestionHeading && ['#','#####'].includes(atx?.[1]) && stemInHeading(restore(atx[2]))) {
       if (atx[1] === '#####') onHeadingPrompt?.(lines[i]);
-      lines[i]=atx[2].slice(questionPrefix(atx[2]).length).trim();
+      lines[i]=atx[2].slice(questionPrefix(atx[2],true).length).trim();
       firstContent=false; afterTitle=false; previousProse=true; continue;
     }
     if (firstContent && atx?.[1] === '#') { lines[i] = ''; firstContent = false; continue; }
@@ -6966,7 +7027,7 @@ function splitQuestionHeading(protectedSource,restore,onHeadingPrompt) {
     if (!visible) {
       onHeadingPrompt?.(heading);
       const label = heading.replace(/^#####[ \t]+/,'');
-      body = (label.slice(questionPrefix(label).length).trim() || label) + '\n\n' + body.trimStart();
+      body = (label.slice(questionPrefix(label,true).length).trim() || label) + '\n\n' + body.trimStart();
       heading = '';
     }
   }
@@ -6983,10 +7044,18 @@ function splitQuestionHeading(protectedSource,restore,onHeadingPrompt) {
   return {heading,body};
 }
 
+// When the opening H5 includes the prompt, only an explicit title (e.g.
+// “例2” or “【行内题标】”) belongs in the displayed H5. Keep the stem in the body.
+function promptHeadingTitle(label) {
+  const prefix = questionPrefix(label,true);
+  if (!label.slice(prefix.length).trim() || /^[0-9０-９]+[.．、]/.test(prefix)) return '';
+  return prefix.trim().replace(/[:：、]+$/,'').trimEnd();
+}
 function cardDisplayParts(source,restore) {
   let promptHeading = '';
   const parts = splitQuestionHeading(source,restore,heading => {promptHeading = heading;});
-  return {...parts,heading:parts.heading || promptHeading,headingContainsPrompt:!!promptHeading};
+  const title = promptHeadingTitle(promptHeading.replace(/^#####[ \t]+/,''));
+  return {...parts,heading:parts.heading || (title ? '##### ' + title : ''),headingContainsPrompt:!!promptHeading};
 }
 function numberedQuestionHeading(number) {
   return `##### <span class="mwb-auto-question-number">${number}.</span>`;
@@ -7029,7 +7098,6 @@ function withEmbeddedCardTitles(markdown, cards, show = true) {
     if (!/^#####[ \t]+.*<span class="mwb-auto-question-number">[1-9]\d*\.<\/span>[ \t]*$/.test(lines[index] || ''))
       throw new Error('题卡题名与讲义题号位置不一致：' + card.path);
     lines[index] += ' ' + card.title;
-    if (card.stemLine) lines[card.stemLine-1] = '';
   }
   return lines.join('\n');
 }
@@ -7082,7 +7150,7 @@ async function compileMarkdown(plan, resolved, options = {}) {
         body = parts.body;
         if (config.onEmbeddedCards) {
           const title = await embeddedCardTitle(projected ? '' : protector.restore(parts.heading),source,item.path,`mwb-${i+1}`,config);
-          cardTitles.set(blocks.length,{path:item.path,...title,headingContainsPrompt:!projected && parts.headingContainsPrompt,metadata:cardMetadataSnapshot(item.metadata || {})});
+          cardTitles.set(blocks.length,{path:item.path,...title,metadata:cardMetadataSnapshot(item.metadata || {})});
         }
       } else body = normalizeHeadings(body,entry.kind);
       body = protector.restore((await rewriteLinks(body,item.path,`mwb-${i+1}`,config,protector)).trim());
@@ -7114,8 +7182,7 @@ async function compileMarkdown(plan, resolved, options = {}) {
     for (let i=0;i<blocks.length;i++) {
       const lineCount = blocks[i].split('\n').length;
       if (cardTitles.has(i)) {
-        const {headingContainsPrompt,...card} = cardTitles.get(i);
-        embeddedCards.push(Object.freeze({line:startLine,...card,...(headingContainsPrompt ? {stemLine:startLine+2} : {})}));
+        embeddedCards.push(Object.freeze({line:startLine,...cardTitles.get(i)}));
       }
       if (origins[i]) sourceMap.push(Object.freeze({...origins[i],startLine,endLine:startLine+lineCount-1}));
       startLine += lineCount + 1;
@@ -7125,7 +7192,7 @@ async function compileMarkdown(plan, resolved, options = {}) {
   }
   return markdown;
 }
-module.exports = {compileMarkdown,collectMediaDependencies,stripFrontmatter,makeProtector,protectLiterals,rewriteLinks,escapedAt,markdownLinkBounds,splitQuestionHeading,numberedQuestionHeading,questionPrefix,stemInHeading,embeddedCardTitle,cardDisplayParts,withEmbeddedCardTitles};
+module.exports = {compileMarkdown,collectMediaDependencies,stripFrontmatter,makeProtector,protectLiterals,rewriteLinks,escapedAt,markdownLinkBounds,splitQuestionHeading,numberedQuestionHeading,questionPrefix,stemInHeading,promptHeadingTitle,embeddedCardTitle,cardDisplayParts,withEmbeddedCardTitles};
 
 return module.exports; })();
 const mwbAssemblyBlueprint = (() => { const module = {exports:{}};
@@ -13306,7 +13373,7 @@ const MWB_HANDOUT_EMBEDS = (() => { const module = {exports:{}};
 'use strict';
 
 const {stripFrontmatter, makeProtector, protectLiterals, rewriteLinks, escapedAt, markdownLinkBounds,
-  cardDisplayParts, numberedQuestionHeading, questionPrefix, stemInHeading, embeddedCardTitle} =
+  cardDisplayParts, numberedQuestionHeading, questionPrefix, stemInHeading, promptHeadingTitle, embeddedCardTitle} =
   typeof mwbAssemblyMarkdown !== 'undefined' ? mwbAssemblyMarkdown : require('./assembly-markdown.cjs');
 
 function destination(text) {
@@ -13325,8 +13392,8 @@ function questionParts(markdown) {
   const body = stripFrontmatter(markdown);
   const literal = makeProtector(body);
   const protectedBody = protectLiterals(body,literal).replace(/%%[\s\S]*?(?:%%|$)/g, value=>literal.save(value));
-  const {heading,body:prompt,headingContainsPrompt} = cardDisplayParts(protectedBody,literal.restore);
-  return {heading:literal.restore(heading),body:literal.restore(prompt),headingContainsPrompt};
+  const {heading,body:prompt} = cardDisplayParts(protectedBody,literal.restore);
+  return {heading:literal.restore(heading),body:literal.restore(prompt)};
 }
 function questionOutputSource(markdown) {
   return questionParts(markdown).body;
@@ -13354,7 +13421,7 @@ function* lineEmbeds(line, protect) {
 // heading/block boundaries. Expanded text exists only for this render.
 async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile, selectSubpath, isQuestionNote, isQuestionTitle}) {
   const snapshots = new Map(), embeddedLinks = [], embeddedCards = [];
-  const cardAtLine = new Map(), stemAtLine = new Map();
+  const cardAtLine = new Map();
   let occurrence = 0, questionNumber = 0, rootLines;
 
   async function visit(raw, path, file, chain, isRoot, excerpt = false) {
@@ -13472,16 +13539,13 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
           // A course-view link selects a section of the card. Its authored
           // outer H5 names that occurrence; an unselected card title cannot.
           const sourceHeading = !useView && parts.heading;
+          const outerTitle = outer && !outer.auto && !outer.compiled ? outer.label : '';
           const sourceTitle = sourceHeading
             ? await embeddedCardTitle(sourceHeading,contents,target.path,childNamespace,{outputPath:sourcePath,resolveLink})
-            : {title:outer && !outer.auto && !outer.compiled ? outer.label : ''};
+            : {title:outerStem ? promptHeadingTitle(outerTitle) : outerTitle};
           const card = {path:target.path,...sourceTitle};
           cardAtLine.set(outer ? outer.index : index,{offset:outer ? 0 : 1,card});
           if (linkCount !== embeddedLinks.length) expanded=questionOutputSource(expanded);
-          if (sourceHeading && parts.headingContainsPrompt) {
-            const first = expanded.split('\n').findIndex(row=>row.trim());
-            if (first>=0) stemAtLine.set(index,{card,offset:(title ? 3 : 1)+first});
-          } else if (!sourceHeading && outerStem) stemAtLine.set(outer.index,{card,offset:2});
           // Explicit hand-written H5 blocks can include teaching notes after the
           // embed. Preserve their existing scope; generated blocks end with the card.
           closeQuestion = !outer || outer.compiled || outer.auto;
@@ -13513,8 +13577,6 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
           occurrence.card.line = rootLines.length+1+occurrence.offset;
           embeddedCards.push(occurrence.card);
         }
-        const stem = stemAtLine.get(i);
-        if (stem) stem.card.stemLine = rootLines.length+1+stem.offset;
         for (const _ of value.split('\n')) {
           rootLines.push(original);
           if (!index && !changedHeadings.has(i)) original++;
@@ -13594,7 +13656,6 @@ class PreviewModal extends Modal {
     this.generatedHandout = !!opts.generatedHandout;
     this.metaSelections = {student:[...MODE_DEFAULTS.student], teacher:[...MODE_DEFAULTS.teacher]};
     this.embeddedCardDisplay = mwbEmbeddedCardPrintDisplay(plugin?.embeddedCardDisplay);
-    this.metaPosition = 'below';
     this.examTitle = exam?.title || file.basename;
     this.layout = 'default';
     this.trialDetails = mwbTrialDetailsFromMetadata(this.exam ? {} : this.sourceMetadata);
@@ -14166,7 +14227,7 @@ class PreviewModal extends Modal {
     if (this.documentMode) this.createEmbeddedCardControls(settingsControls);
     else {
       const selector = settingsControls.createDiv({cls:'mwb-meta-selector'});
-      selector.createEl('strong',{text:'导出元信息（仅所选字段；学生/教师独立）'});
+      selector.createEl('strong',{text:'题号后显示的字段'});
       const group = selector.createDiv({cls:'mwb-meta-fields'});
       this.metaCheckboxes = new Map();
       for (const field of META_FIELDS) {
@@ -14182,13 +14243,6 @@ class PreviewModal extends Modal {
         label.appendText(field.label);
         this.metaCheckboxes.set(field.key,checkbox);
       }
-      const placement = selector.createEl('label',{text:'显示位置 '});
-      const select = placement.createEl('select');
-      for (const choice of [{key:'above',label:'题干前'}, {key:'below',label:'首段题干后'}, {key:'end',label:'题末'}]) {
-        select.createEl('option',{value:choice.key,text:choice.label});
-      }
-      select.value = this.metaPosition;
-      select.addEventListener('change',()=>{this.metaPosition=select.value; void this.renderMode(this.mode);});
     }
     // Diagnose only on demand. The panel moves beside the A4 scroll area
     // after construction; it never becomes part of rendered/PDF source DOM.
@@ -14877,10 +14931,6 @@ class PreviewModal extends Modal {
           this.solutionHeights = heights.filter((_, index) => !plan.skipSpaces?.includes(index));
           await this.collectRenderWarnings('学生版预览', this.rendered, plan.markdown, signal);
           layoutOptionGrids(this.rendered);
-          insertQuestionNumber(this.rendered,1);
-          addMetaBlock(this.rendered.ownerDocument,this.rendered,
-            this.sourceMetadata || metadataOf({markdown:this.markdown}),
-            this.metaSelections.student,this.metaPosition);
         } else {
           const cardSource=mwbQuestionOutputSource(this.markdown);
           const content = mwbWithAnswerMeasurement(this.rendered, () => transformQuestion(cardSource, mode, this.solutionOptions));
@@ -14888,15 +14938,15 @@ class PreviewModal extends Modal {
           if (generation !== this.generation) return;
           await this.collectRenderWarnings('教师版预览', this.rendered, content, signal);
           layoutOptionGrids(this.rendered);
-          insertQuestionNumber(this.rendered,1);
-          addMetaBlock(this.rendered.ownerDocument,this.rendered,
-            this.sourceMetadata || metadataOf({markdown:this.markdown}),
-            this.metaSelections.teacher,this.metaPosition);
           this.solutionHeights = [];
         }
         if (generation !== this.generation) return;
         mwbThrowIfRenderAborted(signal);
-        if (!this.documentMode && !this.exam) mwbWrapSingleQuestion(this.rendered,this.file.path);
+        if (!this.documentMode && !this.exam) {
+          const meta = mwbQuestionMeta(this.rendered.ownerDocument,this.sourceMetadata || metadataOf({markdown:this.markdown}),this.metaSelections[mode]);
+          insertQuestionNumber(this.rendered,1,meta);
+          mwbWrapSingleQuestion(this.rendered,this.file.path);
+        }
         if (this.exam) this.rendered.setAttribute('data-mwb-question-policy','strict-h5');
         this.questionSpaceRows = mode === 'student'
           ? mwbApplyQuestionSpaceMinimums(this.rendered, this.questionSpaceMinimums, this.spaceSettings.chunkCm,
@@ -15147,8 +15197,7 @@ class PreviewModal extends Modal {
       }
       mwbThrowIfRenderAborted(signal);
       if (generation !== this.generation) return;
-      insertQuestionNumber(content, item.number);
-      addMetaBlock(content.ownerDocument,content,metadataOf(item),this.metaSelections[mode] || [],this.metaPosition);
+      insertQuestionNumber(content,item.number,mwbQuestionMeta(content.ownerDocument,metadataOf(item),this.metaSelections[mode]));
       contexts.push({content, source, path:item.file.path});
     }
     if (generation !== this.generation) return;
@@ -15594,7 +15643,7 @@ class PreviewModal extends Modal {
       questionSpaceMinimums:{...this.questionSpaceMinimums},
       layout:mwbNormalizeLayout(this.layout), trialDetails:{...this.trialDetails},
       metaSelections:{student:[...this.metaSelections.student], teacher:[...this.metaSelections.teacher]},
-      metaPosition:this.metaPosition, examTitle:this.examTitle};
+      examTitle:this.examTitle};
   }
 
   assertDualExport(job) {

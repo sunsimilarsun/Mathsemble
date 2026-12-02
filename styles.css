@@ -346,11 +346,7 @@
   --mwb-callout-title-ink: #53637e;
 }
 
-/* v0.2.1: optional metadata is always separate from math/answer DOM. */
-.mwb-typography .mwb-print-meta { color:#666; font-size:8.5pt; line-height:1.5;
-  display:flex; flex-wrap:wrap; gap:0.12em 1.1em; margin:0.2em 0 0.45em;
-  break-inside:avoid; }
-.mwb-typography .mwb-print-meta-item { white-space:normal; overflow-wrap:anywhere; }
+.mwb-typography .mwb-question-meta { color:#444; font-size:0.95em; overflow-wrap:anywhere; }
 .mwb-typography .mwb-long-document { line-height:inherit; }
 
 /* v0.1.7: literal Markdown writing blanks, not LaTeX or answer reveal slots. */
@@ -979,12 +975,10 @@ mark.mwb-hover-answer.mwb-reading-answer-math.mwb-choice-answer {
   line-height: var(--line-height-normal);
   color: var(--text-normal);
 }
-.markdown-embed > .mwb-embedded-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: .2em 1em;
+.markdown-embed .mwb-embedded-meta {
   color: var(--text-muted);
-  font-size: var(--font-ui-small);
+  font-size: .95em;
+  overflow-wrap: anywhere;
 }
 .mwb-embedded-preferences { padding: 0; border: 0; }
 .mwb-embedded-preferences > label { display: flex; align-items: center; width: fit-content; gap: .5em; margin-block: .25em; }

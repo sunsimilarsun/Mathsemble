@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {compileMarkdown,numberedQuestionHeading,splitQuestionHeading} = require('../src/assembly-markdown.cjs');
 const core = require('../src/assembly-core.cjs');
+const {questionOutputSource} = require('../src/handout-embeds.cjs');
 function fixture(contents) {
   const entries = contents.map((o,i)=>({entryId:'e'+i,kind:o.kind||'question',title:o.title||'测试 '+i,role:o.role||'例题',sourcePath:o.path||'题库/q'+i+'.md'}));
   const plan = {title:'集合讲义',entries};
@@ -22,6 +23,18 @@ test('v4 whole-question score stays on the plan and only its number precedes the
   const out=await compileMarkdown(data.plan,data.resolved);assert(out.includes(numberedQuestionHeading(1)+'\n\n题干'));
   assert(!out.includes('12.5 分'));assert(!out.includes('例题1'));assert(!out.includes('测试 0'));
   assert.equal(JSON.stringify(data),before);
+});
+
+test('bracketed mathematical conditions remain in the prompt of a card, folder, compiled handout or temporary assembly',async()=>{
+  for(const stem of ['【已知 x>0】求函数的值。','【∠A=30°】求BC。','【条件甲】判断下列结论。']){
+    const markdown='##### '+stem+'\n\n第二问：解释所得结果。';
+    assert(questionOutputSource(markdown).includes(stem));
+    assert((await run([{markdown}])).includes(stem));
+    let cards;
+    const temporary=await run([{markdown}],{onEmbeddedCards:value=>{cards=value;}});
+    assert.equal(cards[0].title,'');
+    assert(temporary.includes(stem));
+  }
 });
 test('selected parts retain resources, answers and scoring evidence without printing scores',async()=>{
   const block=(type,id,body)=>`<!-- mathsemble:${type}${id?' '+id:''} -->\n\n${body}\n\n<!-- mathsemble:end -->`;

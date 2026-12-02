@@ -1,7 +1,7 @@
 'use strict';
 
 const {stripFrontmatter, makeProtector, protectLiterals, rewriteLinks, escapedAt, markdownLinkBounds,
-  cardDisplayParts, numberedQuestionHeading, questionPrefix, stemInHeading, embeddedCardTitle} =
+  cardDisplayParts, numberedQuestionHeading, questionPrefix, stemInHeading, promptHeadingTitle, embeddedCardTitle} =
   typeof mwbAssemblyMarkdown !== 'undefined' ? mwbAssemblyMarkdown : require('./assembly-markdown.cjs');
 
 function destination(text) {
@@ -20,8 +20,8 @@ function questionParts(markdown) {
   const body = stripFrontmatter(markdown);
   const literal = makeProtector(body);
   const protectedBody = protectLiterals(body,literal).replace(/%%[\s\S]*?(?:%%|$)/g, value=>literal.save(value));
-  const {heading,body:prompt,headingContainsPrompt} = cardDisplayParts(protectedBody,literal.restore);
-  return {heading:literal.restore(heading),body:literal.restore(prompt),headingContainsPrompt};
+  const {heading,body:prompt} = cardDisplayParts(protectedBody,literal.restore);
+  return {heading:literal.restore(heading),body:literal.restore(prompt)};
 }
 function questionOutputSource(markdown) {
   return questionParts(markdown).body;
@@ -49,7 +49,7 @@ function* lineEmbeds(line, protect) {
 // heading/block boundaries. Expanded text exists only for this render.
 async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile, selectSubpath, isQuestionNote, isQuestionTitle}) {
   const snapshots = new Map(), embeddedLinks = [], embeddedCards = [];
-  const cardAtLine = new Map(), stemAtLine = new Map();
+  const cardAtLine = new Map();
   let occurrence = 0, questionNumber = 0, rootLines;
 
   async function visit(raw, path, file, chain, isRoot, excerpt = false) {
@@ -167,16 +167,13 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
           // A course-view link selects a section of the card. Its authored
           // outer H5 names that occurrence; an unselected card title cannot.
           const sourceHeading = !useView && parts.heading;
+          const outerTitle = outer && !outer.auto && !outer.compiled ? outer.label : '';
           const sourceTitle = sourceHeading
             ? await embeddedCardTitle(sourceHeading,contents,target.path,childNamespace,{outputPath:sourcePath,resolveLink})
-            : {title:outer && !outer.auto && !outer.compiled ? outer.label : ''};
+            : {title:outerStem ? promptHeadingTitle(outerTitle) : outerTitle};
           const card = {path:target.path,...sourceTitle};
           cardAtLine.set(outer ? outer.index : index,{offset:outer ? 0 : 1,card});
           if (linkCount !== embeddedLinks.length) expanded=questionOutputSource(expanded);
-          if (sourceHeading && parts.headingContainsPrompt) {
-            const first = expanded.split('\n').findIndex(row=>row.trim());
-            if (first>=0) stemAtLine.set(index,{card,offset:(title ? 3 : 1)+first});
-          } else if (!sourceHeading && outerStem) stemAtLine.set(outer.index,{card,offset:2});
           // Explicit hand-written H5 blocks can include teaching notes after the
           // embed. Preserve their existing scope; generated blocks end with the card.
           closeQuestion = !outer || outer.compiled || outer.auto;
@@ -208,8 +205,6 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
           occurrence.card.line = rootLines.length+1+occurrence.offset;
           embeddedCards.push(occurrence.card);
         }
-        const stem = stemAtLine.get(i);
-        if (stem) stem.card.stemLine = rootLines.length+1+stem.offset;
         for (const _ of value.split('\n')) {
           rootLines.push(original);
           if (!index && !changedHeadings.has(i)) original++;
