@@ -230,7 +230,7 @@ async function browserUiCases() {
       }
     };
     const lesson={path:'讲义.md',basename:'讲义',extension:'md',markdown:'![[题卡]]'};
-    const card={path:'题卡.md',basename:'题卡',extension:'md',markdown:'---\ntype: 题卡\nid: Q-17\nsource: 校本\ndifficulty: 基础\n---\n##### 独立题名\n\n写出推导。'};
+    const card={path:'题卡.md',basename:'题卡',extension:'md',markdown:'---\ntype: 题卡\nid: Q-17\nsource: 校本\ndifficulty: 3\n---\n##### 独立题名\n\n写出推导。'};
     const app={vault:{read:async item=>item.markdown,getAbstractFileByPath:path=>[lesson,card].find(item=>item.path===path)},
       metadataCache:{getFirstLinkpathDest:()=>card}};
     const scope=mwbHandoutScope(app,lesson),snapshot=await mwbReadSourceSnapshot(app.vault,scope);
@@ -243,22 +243,26 @@ async function browserUiCases() {
       modal.onOpen();await modal.renderQueue;
       const label = name => modal.contentEl.querySelector('[aria-label="'+name+'"]');
       const visible = () => modal.previewPages?.querySelector('.mwb-handout-question');
-      const metadata = node => node.querySelector('.mwb-print-meta')?.textContent || '';
-      ok(visible()?.querySelector('h5')?.textContent.includes('独立题名') && metadata(visible())==='题目 ID：Q-17',
+      const metadata = node => node.querySelector('.mwb-question-meta')?.textContent || '';
+      ok(visible()?.querySelector('h5')?.textContent.trim()==='独立题名' && metadata(visible())==='（Q-17）',
         modal.lastRenderError || 'original preview missed saved reading choices');
       modal.modeButtons.student.click();await modal.renderQueue;
       ok(!metadata(visible()) && label('显示嵌入题卡标题').checked,'student inherited original metadata or lost default title');
       label('学生版嵌入题卡显示来源').click();await modal.renderQueue;
-      ok(metadata(visible())==='来源：校本','student source not rendered');
+      ok(metadata(visible())==='（校本）','student source not rendered');
       modal.modeButtons.teacher.click();await modal.renderQueue;
       ok(!metadata(visible()) && !label('教师版嵌入题卡显示来源').checked,'student fields copied to teacher');
       label('教师版嵌入题卡显示难度').click();await modal.renderQueue;
+      label('教师版嵌入题卡显示来源').click();await modal.renderQueue;
+      const prefix = visible().querySelector('.mwb-question-index');
+      ok(prefix?.parentElement.tagName==='P' && prefix.nextElementSibling?.textContent==='（★★★，校本）' &&
+        prefix.parentElement.textContent.trim().endsWith('写出推导。'),'number and metadata must introduce the actual stem');
       ok(!Object.hasOwn(modal.dualExportSettings().embeddedCardDisplay,'showFilename'),'native filename preference entered PDF export settings');
       const input={file:modal.file,markdown:modal.markdown,documentMode:true,sourceScope:scope,sourceSnapshot:snapshot,
         settingsKey:JSON.stringify(modal.dualExportSettings())};
       label('显示嵌入题卡标题').click();await modal.renderQueue;
       ok(!visible().querySelector('h5') && visible().querySelectorAll('.mwb-question-index').length===1 &&
-        visible().textContent.includes('写出推导。') && metadata(visible())==='难度：基础','hidden title damaged numbering, stem or metadata');
+        visible().textContent.includes('写出推导。') && metadata(visible())==='（★★★，校本）','hidden title damaged numbering, stem or metadata');
       for (const mode of ['student','teacher']) {
         const hidden=modal.createDualExportWorker(input);
         try {
@@ -266,11 +270,37 @@ async function browserUiCases() {
           await hidden.worker.renderMode(mode);
           const question=hidden.worker.previewPages.querySelector('.mwb-handout-question');
           ok(question.querySelector('h5')?.textContent.includes('独立题名') &&
-            metadata(question)===(mode==='student'?'来源：校本':'难度：基础'),'dual worker did not honor frozen '+mode+' settings');
+            metadata(question)===(mode==='student'?'（校本）':'（★★★，校本）'),'dual worker did not honor frozen '+mode+' settings');
         } finally {hidden.dispose();}
       }
       ok(JSON.stringify(plugin.embeddedCardDisplay)===originalPreferences && lesson.markdown==='![[题卡]]','preview mutated persistent inputs');
     } finally {modal.onClose();modal.modalEl.remove();mockObsidian.MarkdownRenderer.render=previous;}
+  });
+  await check('single-card and folder previews put selected fields after the number on the stem', async () => {
+    const source = '高中同步讲义 M58 思考链 6：从对称性出发推导离散型随机变量的概率分布';
+    const records = [2,5].map((difficulty,index) => ({
+      file:{path:'题库/'+index+'.md',basename:String(index),extension:'md'},
+      markdown:'---\nquestion_type: choice\ndifficulty: '+difficulty+'\nsource: '+source+'\n---\n\n求值。'
+    }));
+    for (const exam of [null,collectExamItems(records)]) {
+      const modal = new PreviewModal({vault:{}},{manifest:{version:'test'}},records[0].file,records[0].markdown,exam);
+      modal.modalEl=document.body.createDiv();modal.contentEl=modal.modalEl.createDiv();
+      modal.collectRenderWarnings=async()=>{};modal.silentRender=true;
+      modal.metaSelections={student:['difficulty','source'],teacher:[]};
+      try {
+        modal.onOpen();await modal.renderQueue;
+        ok(modal.ready,modal.lastRenderError);
+        const numbers=[...modal.previewPages.querySelectorAll('.mwb-question-index')];
+        ok(numbers.length===(exam?2:1),'one automatic number per question');
+        numbers.forEach((number,index)=>{
+          const meta=number.nextElementSibling;
+          ok(meta?.matches('.mwb-question-meta') && meta.textContent==='（'+(index?'★★★★★':'★★')+'，同步M58·思考链6）','wrong inline fields');
+          ok(number.parentElement.tagName==='P' && number.parentElement.textContent.endsWith('求值。'),'prefix separated from question');
+        });
+        await modal.renderMode('teacher');
+        ok(!modal.previewPages.querySelector('.mwb-question-meta'),'unselected fields should not leave parentheses');
+      } finally {modal.onClose();modal.modalEl.remove();}
+    }
   });
   await check('dual-edition workers retain an independent appearance snapshot for both student and teacher', async () => {
     const modal = makeModal();

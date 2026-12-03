@@ -66,7 +66,7 @@ function checkFilenames(watch, preferences) {
   viewRoot.append(lessonHeading);
   document.body.append(viewRoot);
   const cache=type=>({
-    frontmatter:{type,source:'真题汇编'},
+    frontmatter:{type,source:'高中同步讲义 M58 思考链 6：从对称性出发推导离散型随机变量的概率分布',difficulty:3},
     headings:[{level:5,heading:'卡内题标',position:{start:{line:1}}}],
     sections:[{type:'paragraph',position:{start:{line:3}}}]
   });
@@ -89,7 +89,9 @@ function checkFilenames(watch, preferences) {
   const section=embed(viewRoot,'Q#解题方法'),block=embed(viewRoot,'Q#^片段');
   const visible=element=>element.getClientRects().length>0;
   const view={containerEl:viewRoot,file:{path:'讲义.md'}};
-  const old={showTitle:false,metaSelections:{reading:['source'],student:[],teacher:['difficulty']}};
+  const old={showTitle:false,metaSelections:{reading:['difficulty','source'],student:[],teacher:['difficulty']}};
+  const meta=e=>e.content.querySelector(':scope > .markdown-preview-sizer .mwb-embedded-meta');
+  const combined='（★★★，同步M58·思考链6）';
   const upgraded=preferences(old);
   results.push({name:'old preferences keep chosen headings and fields, with filenames shown',
     passed:preferences().showFilename===true && upgraded.showFilename===true && upgraded.showTitle===false &&
@@ -101,9 +103,10 @@ function checkFilenames(watch, preferences) {
     const filenameState=named.every(e=>visible(e.title)===showFilename && !!e.title.textContent && visible(e.link));
     const headingState=[whole,nestedCard,repeated].every(e=>visible(e.heading)===showTitle);
     const knowledgeState=visible(nestedKnowledge.title)&&visible(nestedKnowledge.heading)&&visible(lessonHeading);
-    const meta=e=>e.node.querySelector(':scope > .mwb-embedded-meta')?.textContent;
     const sectionState=[section,block].every(e=>visible(e.heading)&&!meta(e));
-    const metadataState=[whole,nestedCard,repeated,course].every(e=>meta(e)==='来源：真题汇编') &&
+    const metadataState=[whole,nestedCard,repeated,course].every(e=>
+      meta(e)?.textContent===combined && meta(e).parentElement.matches('p') &&
+      meta(e).parentElement.textContent === combined+'题干' && !e.heading.contains(meta(e))) &&
       !meta(noHeading) && !meta(nestedKnowledge);
     controller.dispose();
     results.push({name:`native filename ${showFilename}, card H5 ${showTitle} across whole, nested and excerpt embeds`,
@@ -121,6 +124,55 @@ function checkFilenames(watch, preferences) {
   controller.dispose();
   results.push({name:'recycling an embed for a knowledge note and unloading restore its filename',
     passed:initiallyHidden && restoredOnReuse && hiddenAgain && visible(whole.title)});
+  const prompt=whole.content.querySelector('p');
+  const number=document.createElement('span');number.className='mwb-question-index';number.textContent='2.';prompt.prepend(number);
+  const stale=whole.content.cloneNode(false);stale.append(whole.content.firstElementChild.cloneNode(true));
+  stale.style.display='none';whole.content.before(stale);
+  const live=watch(view,{metadataCache},preferences(old));
+  const afterNumber=number.nextSibling===meta(whole) && prompt.textContent==='2.'+combined+'题干' &&
+    !stale.querySelector('.mwb-embedded-meta');
+  const prior=meta(whole),replacement=document.createElement('p');replacement.textContent='更新后的题干';prompt.replaceWith(replacement);
+  live.refreshFile(files.Q);
+  const reattached=meta(whole)===prior && replacement.firstChild===prior && !prompt.contains(prior);
+  card.headings[0].heading='（1）解答 ?{2}';
+  whole.heading.dataset.heading=card.headings[0].heading;
+  const formula=document.createElement('span');formula.className='math';formula.textContent='x²';whole.heading.replaceChildren(formula);
+  live.refreshFile(files.Q);
+  const inlineHeading=whole.heading.contains(prior) && prior.nextSibling===formula && replacement.textContent==='更新后的题干';
+  live.dispose();
+  results.push({name:'one pair of inline fields follows an existing number and survives DOM replacement without duplicating the prompt',
+    passed:afterNumber && reattached && inlineHeading && whole.heading.firstChild===formula && !meta(whole)});
+  card.headings[0].heading='卡内题标';whole.heading.dataset.heading='卡内题标';whole.heading.textContent='卡内题标';
+  const sizer=whole.content.querySelector('.markdown-preview-sizer');
+  const drawing=document.createElement('div');drawing.className='el-div';drawing.innerHTML='<span class="math">图</span>';
+  const solution=document.createElement('div');solution.className='el-blockquote';solution.innerHTML='<blockquote><div class="callout" data-callout="solution">解析</div></blockquote>';
+  replacement.before(solution,drawing);
+  const blocks=watch(view,{metadataCache},preferences(old)),marker=meta(whole);
+  for(let i=0;i<3;i++) blocks.refreshFile(files.Q);
+  const diagram=marker.parentElement===drawing && marker.nextElementSibling?.matches('.math') && !solution.contains(marker);
+  const list=document.createElement('div');list.className='el-ol';list.innerHTML='<ol><li><p>第一问</p></li></ol>';
+  drawing.replaceWith(list);blocks.refreshFile(files.Q);
+  const inList=marker.parentElement===list.querySelector('li > p') && marker.nextSibling.textContent==='第一问';
+  replacement.remove();list.remove();blocks.refreshFile(files.Q);
+  const omitted=!sizer.contains(marker);
+  blocks.dispose();results.push({name:'block-first prompts and numbered lists get a single prefix outside formulas and never inside solutions',
+    passed:diagram && inList && omitted});
+  const numbered=document.createElement('p');sizer.append(numbered);
+  let restored=true,typed=true;
+  for(const [text,prefix] of [['2．求值','2．'],['12. 求证','12.'],['3.14 是近似值',''],['（1）第一问','']]) {
+    numbered.textContent=text;
+    const sourceNode=numbered.firstChild,controller=watch(view,{metadataCache},preferences(old));
+    for(let i=0;i<3;i++) controller.refreshFile(files.Q);
+    typed &&= numbered.textContent===prefix+combined+text.slice(prefix.length);
+    controller.dispose();
+    restored &&= numbered.childNodes.length===1 && numbered.firstChild===sourceNode && sourceNode.data===text;
+  }
+  const link=document.createElement('a'),equation=document.createElement('span');
+  link.href='#原文';link.textContent='3、';equation.className='math';equation.textContent='y²';numbered.replaceChildren(link,equation);
+  const linked=watch(view,{metadataCache},preferences(old)),ordered=link.nextSibling===meta(whole) && meta(whole).nextSibling===equation;
+  linked.dispose();
+  results.push({name:'explicit numbers precede metadata; decimals, subquestions, links and original text nodes survive toggling',
+    passed:typed && restored && ordered && numbered.firstChild===link && link.nextSibling===equation});
   viewRoot.remove();
   return results;
 }
@@ -131,12 +183,12 @@ test('native embed filenames, H5 visibility and sole prompts during host renderi
   const watcher=source.slice(source.indexOf('function mwbEmbeddedCardDisplay('),source.indexOf('function mwbEmbeddedSettingsTab('));
   const fields=source.slice(source.indexOf('const { META_FIELDS, MODE_DEFAULTS'),source.indexOf('const { documentChunks,'));
   const css=fs.readFileSync(path.join(__dirname,'../styles.css'),'utf8');
-  const script='const questionPrefix='+markdown.questionPrefix+';const mwbAssemblyMarkdown={stemInHeading:'+markdown.stemInHeading+'};const isQuestion=meta=>meta?.type==="题卡";'+fields+watcher+checkFilenames+';('+check+')(mwbWatchEmbeddedCards,mwbEmbeddedCardDisplay);';
+  const script='const questionPrefix='+markdown.questionPrefix+';const mwbAssemblyMarkdown={questionPrefix,stemInHeading:'+markdown.stemInHeading+'};const isQuestion=meta=>meta?.type==="题卡";'+fields+watcher+checkFilenames+';('+check+')(mwbWatchEmbeddedCards,mwbEmbeddedCardDisplay);';
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mathsemble-embed-reading-'));
   try{
     const file=path.join(dir,'index.html');fs.writeFileSync(file,'<meta charset="utf-8"><style>'+css+'</style><body><script>'+script.replace(/<\/script/gi,'<\\/script')+'</script>');
     const results=await runChromeDocument(chrome,file,path.join(dir,'profile'));
     for(const row of results)await t.test(row.name,()=>assert.equal(row.passed,true));
-    assert.equal(results.length,15);
+    assert.equal(results.length,18);
   }finally{fs.rmSync(dir,{recursive:true,force:true,maxRetries:10,retryDelay:100});}
 });

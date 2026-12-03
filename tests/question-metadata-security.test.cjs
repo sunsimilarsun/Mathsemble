@@ -126,13 +126,13 @@ async function browserCases(realMath, fonts) {
     await check('embedded title and fields reach only the chosen edition: '+mode+' visibility '+showTitle,async()=>{
       const numbered = n => '##### <span class="mwb-auto-question-number">'+n+'.</span>';
       const markdown = [numbered(1),'','共同题干。','',numbered(2),'','第二题干。','','##### 知识总结','知识正文。'].join('\n');
-      const cards = [{line:1,title:'函数 $\\frac{7}{?{951737}}$',path:'private/A.md',metadata:{source:'例题同类变式（自编/改编）',difficulty:'培优'}},
-        {line:5,title:'带条件的题名',path:'private/B.md',metadata:{source:'file:///private/ORIGIN_SECRET.pdf',difficulty:'基础'}}];
+      const cards = [{line:1,title:'函数 $\\frac{7}{?{951737}}$',path:'private/A.md',metadata:{source:'原题出自 SOURCE_DETAIL_90431 第二章变式集',source_short:'例题同类变式（自编/改编）',difficulty:'3',methods:['配方法','换元法']}},
+        {line:5,title:'带条件的题名',path:'private/B.md',metadata:{source:'file:///private/ORIGIN_SECRET.pdf',source_short:'无公开来源的简称',difficulty:1}}];
       const plan = qa.mwbHandoutQuestionPlan(markdown);
       const projection = qa.withEmbeddedCardTitles(plan.markdown,cards,showTitle);
       const root = await render(qa.handoutPlan(projection,mode).markdown);
       const embedded = {byLine:new Map(cards.map(card=>[card.line,card])),showTitle,
-        fields:mode==='student'?['source']:['difficulty']};
+        fields:mode==='student'?['source']:['source','methods','difficulty']};
       qa.mwbApplyHandoutQuestions(root,plan,'private/lesson.md',false,embedded);
       const preview = root.cloneNode(true);document.body.appendChild(preview);
       const report = qa.paginatePreviewDocument(preview,false,true,false);
@@ -142,10 +142,20 @@ async function browserCases(realMath, fonts) {
         ok(view.querySelectorAll('.mwb-question-index').length===2,'duplicated or missing ordinal');
         ok(view.querySelectorAll('h5.mwb-embedded-card-title').length===(showTitle?2:0),'wrong title count');
         ok((view.textContent.match(/共同题干。/g)||[]).length===1 && (view.textContent.match(/第二题干。/g)||[]).length===1,'stem duplicated or removed');
-        ok(view.textContent.includes('知识总结') && !view.querySelectorAll('.mwb-handout-question')[2].querySelector('.mwb-print-meta'),'metadata on unrelated H5');
-        ok(!view.textContent.includes('ORIGIN_SECRET'),'private source path printed');
-        const fields = [...view.querySelectorAll('.mwb-print-meta')].map(node=>node.textContent).join('/');
-        ok(fields===(mode==='student'?'来源：例题同类变式（自编/改编）':'难度：培优/难度：基础'),fields);
+        ok(view.textContent.includes('知识总结') && !view.querySelectorAll('.mwb-handout-question')[2].querySelector('.mwb-question-meta'),'metadata on unrelated H5');
+        ok(!/ORIGIN_SECRET|SOURCE_DETAIL_90431|无公开来源的简称/.test(view.outerHTML),'source detail leaked into output');
+        ok(!view.querySelector('h5 .mwb-question-index, h5 .mwb-question-meta, .mwb-auto-question-number'),'prefix left inside H5');
+        const stems = [...view.querySelectorAll('p')].filter(p=>p.querySelector('.mwb-question-index'));
+        const firstMeta = mode==='student'?'（例题同类变式（自编/改编））':'（★★★，例题同类变式（自编/改编），配方法、换元法）';
+        const secondMeta = mode==='student'?'':'（★）';
+        ok(stems.length===2 && stems[0].textContent==='1.'+firstMeta+' 共同题干。' &&
+          stems[1].textContent==='2.'+secondMeta+' 第二题干。','prefix is not joined to the correct stem');
+        for (const [index,stem] of stems.entries()) {
+          const meta = index===0 ? firstMeta : secondMeta;
+          ok((stem.querySelector('.mwb-question-index + .mwb-question-meta')?.textContent || '')===meta,'metadata misplaced');
+          ok(stem.querySelectorAll('.mwb-question-meta').length===(meta?1:0),'wrong metadata group count');
+          if(showTitle) ok(stem.previousElementSibling?.matches('h5'),'title does not precede its question');
+        }
         if (showTitle && realMath) ok(view.querySelector('h5 mjx-container'),'heading lost typeset math');
         if (mode==='student' || !showTitle) ok(!view.outerHTML.includes('951737'),'private title slot leaked');
         else ok(view.textContent.includes('951737'),'teacher lost title answer');
@@ -155,6 +165,24 @@ async function browserCases(realMath, fonts) {
       root.remove();preview.remove();
     });
   }
+  await check('export shows the public handout locator and omits private editorial records',async()=>{
+    const plan = qa.mwbHandoutQuestionPlan('##### <span class="mwb-auto-question-number">1.</span>\n\n求值。');
+    const card = {line:1, path:'private/Card.md', metadata:{
+      source:'高中同步讲义 M38 条件转化：两定点重合；原讲义所载：ADAPTED C12-L01-F02 | 内部资料/卷.tex'
+    }};
+    const root = await render(qa.handoutPlan(plan.markdown,'student').markdown);
+    try {
+      qa.mwbApplyHandoutQuestions(root,plan,'private/lesson.md',false,
+        {byLine:new Map([[card.line,card]]),showTitle:false,fields:['source']});
+      const html = await qa.exportHtml(root,'课堂讲义','',document);
+      const final = new DOMParser().parseFromString(html,'text/html');
+      for (const view of [root,final]) {
+        const printed = view.querySelector('.mwb-question-index + .mwb-question-meta')?.textContent || '';
+        ok(printed.includes('同步M38') && printed.includes('两定点重合') && printed.includes('改编'),'public locator missing');
+      }
+      ok(!/内部资料|卷\.tex|ADAPTED|C12-L01-F02/.test(html+root.outerHTML),'private editorial records survived');
+    } finally {root.remove();}
+  });
   await check('export strips stale diagnostics but preserves structural identity',async()=>{
     const root=document.createElement('main');root.dataset.mwbQuestionPolicy='strict-h5';
     root.innerHTML='<section class="mwb-handout-question" data-mwb-question-id="q-1" data-mwb-question-label="STALE_ANSWER_67321" data-mwb-source-path="private/STALE_PATH_8821.md" data-mwb-source-start="7" data-mwb-source-end="9" title="STALE_TOOLTIP_9137"><h5>例1</h5><p>学生题干</p></section>';

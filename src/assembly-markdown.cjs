@@ -418,15 +418,21 @@ async function rewriteLinks(source, path, prefix, options, protector) {
   return text;
 }
 
-function questionPrefix(label) {
+function questionPrefix(label, allowCardLabel = false) {
   const n = '[0-9０-９一二三四五六七八九十百零〇两]+(?:[-－–][0-9０-９]+)*';
   const named = '(?:(?:例题?|变式|练习题?|检测题?|训练题?|辨析|转化|问题|题)\\s*' + n + '|第\\s*' + n + '\\s*题)';
   const match = new RegExp('^(?:[【\\[]\\s*'+named+'\\s*[】\\]]|'+named+'(?=$|[\\s:：、.．—（(【［\\[-])|'+n+'[.．、](?![0-9０-９]))[ \\t:：、]*').exec(label);
-  return match ? match[0] : '';
+  if (match) return match[0];
+  // Brackets can enclose mathematical conditions. Only a named card label
+  // may be separated from the prompt when its heading is hidden.
+  return allowCardLabel ? /^【(?:行内|自设|自定|原卡)?(?:题标|题名|标题)】[ \t]*(?=\S)/.exec(label)?.[0] || '' : '';
 }
 
 function stemInHeading(label) {
-  const stem=label.slice(questionPrefix(label).length).trim();
+  const stem=label.slice(questionPrefix(label,true).length).trim();
+  const bracket = /^【([^【】\n]+)】[ \t]*(.*)$/.exec(stem);
+  if (bracket && (/^(?:已知|若|设|给定|当|如图)/.test(bracket[1]) || /[=<>≤≥≠]/.test(bracket[1]) ||
+      /^(?:求|计算|证明|判断|说明|试问|已知|设|若|[（(]\d+[）)])/.test(bracket[2]))) return stem;
   if (/[?!]\\?\{|[？?][”」）)]?$/.test(stem) ||
       /^(?:[（(]\s*[一二三四五六七八九十百\d]+\s*[）)]|第\s*[一二三四五六七八九十百\d]+\s*小?问)/.test(stem)) return stem;
   if (/^(?:(?:请|试)(?:计算|证明|判断|选择|化简|比较|画出|作出|写出|说明|求|解)|(?:判断|比较|写出|画出|选择|计算|化简|解答|证明|求出)(?:下列|下式|下图|各组|以下))/.test(stem)) return stem;
@@ -462,7 +468,7 @@ function normalizeHeadings(text, kind, takeQuestionHeading, restore = value => v
     // inside the opening heading. Preserve the prompt in the numbered paragraph.
     if (afterTitle && takeQuestionHeading && ['#','#####'].includes(atx?.[1]) && stemInHeading(restore(atx[2]))) {
       if (atx[1] === '#####') onHeadingPrompt?.(lines[i]);
-      lines[i]=atx[2].slice(questionPrefix(atx[2]).length).trim();
+      lines[i]=atx[2].slice(questionPrefix(atx[2],true).length).trim();
       firstContent=false; afterTitle=false; previousProse=true; continue;
     }
     if (firstContent && atx?.[1] === '#') { lines[i] = ''; firstContent = false; continue; }
@@ -490,7 +496,7 @@ function splitQuestionHeading(protectedSource,restore,onHeadingPrompt) {
     if (!visible) {
       onHeadingPrompt?.(heading);
       const label = heading.replace(/^#####[ \t]+/,'');
-      body = (label.slice(questionPrefix(label).length).trim() || label) + '\n\n' + body.trimStart();
+      body = (label.slice(questionPrefix(label,true).length).trim() || label) + '\n\n' + body.trimStart();
       heading = '';
     }
   }
@@ -507,10 +513,18 @@ function splitQuestionHeading(protectedSource,restore,onHeadingPrompt) {
   return {heading,body};
 }
 
+// When the opening H5 includes the prompt, only an explicit title (e.g.
+// “例2” or “【行内题标】”) belongs in the displayed H5. Keep the stem in the body.
+function promptHeadingTitle(label) {
+  const prefix = questionPrefix(label,true);
+  if (!label.slice(prefix.length).trim() || /^[0-9０-９]+[.．、]/.test(prefix)) return '';
+  return prefix.trim().replace(/[:：、]+$/,'').trimEnd();
+}
 function cardDisplayParts(source,restore) {
   let promptHeading = '';
   const parts = splitQuestionHeading(source,restore,heading => {promptHeading = heading;});
-  return {...parts,heading:parts.heading || promptHeading,headingContainsPrompt:!!promptHeading};
+  const title = promptHeadingTitle(promptHeading.replace(/^#####[ \t]+/,''));
+  return {...parts,heading:parts.heading || (title ? '##### ' + title : ''),headingContainsPrompt:!!promptHeading};
 }
 function numberedQuestionHeading(number) {
   return `##### <span class="mwb-auto-question-number">${number}.</span>`;
@@ -553,7 +567,6 @@ function withEmbeddedCardTitles(markdown, cards, show = true) {
     if (!/^#####[ \t]+.*<span class="mwb-auto-question-number">[1-9]\d*\.<\/span>[ \t]*$/.test(lines[index] || ''))
       throw new Error('题卡题名与讲义题号位置不一致：' + card.path);
     lines[index] += ' ' + card.title;
-    if (card.stemLine) lines[card.stemLine-1] = '';
   }
   return lines.join('\n');
 }
@@ -606,7 +619,7 @@ async function compileMarkdown(plan, resolved, options = {}) {
         body = parts.body;
         if (config.onEmbeddedCards) {
           const title = await embeddedCardTitle(projected ? '' : protector.restore(parts.heading),source,item.path,`mwb-${i+1}`,config);
-          cardTitles.set(blocks.length,{path:item.path,...title,headingContainsPrompt:!projected && parts.headingContainsPrompt,metadata:cardMetadataSnapshot(item.metadata || {})});
+          cardTitles.set(blocks.length,{path:item.path,...title,metadata:cardMetadataSnapshot(item.metadata || {})});
         }
       } else body = normalizeHeadings(body,entry.kind);
       body = protector.restore((await rewriteLinks(body,item.path,`mwb-${i+1}`,config,protector)).trim());
@@ -638,8 +651,7 @@ async function compileMarkdown(plan, resolved, options = {}) {
     for (let i=0;i<blocks.length;i++) {
       const lineCount = blocks[i].split('\n').length;
       if (cardTitles.has(i)) {
-        const {headingContainsPrompt,...card} = cardTitles.get(i);
-        embeddedCards.push(Object.freeze({line:startLine,...card,...(headingContainsPrompt ? {stemLine:startLine+2} : {})}));
+        embeddedCards.push(Object.freeze({line:startLine,...cardTitles.get(i)}));
       }
       if (origins[i]) sourceMap.push(Object.freeze({...origins[i],startLine,endLine:startLine+lineCount-1}));
       startLine += lineCount + 1;
@@ -649,4 +661,4 @@ async function compileMarkdown(plan, resolved, options = {}) {
   }
   return markdown;
 }
-module.exports = {compileMarkdown,collectMediaDependencies,stripFrontmatter,makeProtector,protectLiterals,rewriteLinks,escapedAt,markdownLinkBounds,splitQuestionHeading,numberedQuestionHeading,questionPrefix,stemInHeading,embeddedCardTitle,cardDisplayParts,withEmbeddedCardTitles};
+module.exports = {compileMarkdown,collectMediaDependencies,stripFrontmatter,makeProtector,protectLiterals,rewriteLinks,escapedAt,markdownLinkBounds,splitQuestionHeading,numberedQuestionHeading,questionPrefix,stemInHeading,promptHeadingTitle,embeddedCardTitle,cardDisplayParts,withEmbeddedCardTitles};

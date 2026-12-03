@@ -53,6 +53,195 @@ test('public authorship note keeps its slash while private source paths remain h
   }
 });
 
+test('difficulty prints one star per difficulty level without inferring a missing rating', () => {
+  const stars = difficulty => Array.from(formatMeta({difficulty},['difficulty']),row=>row.value);
+  for (let level = 1; level <= 5; level++) {
+    for (const value of [level, ' '+level+' ']) assert.deepEqual(stars(value), ['★'.repeat(level)]);
+  }
+  for (const value of [null, undefined, '', '?', '基础', 0, 6, 2.5, true, [3], {level:3}])
+    assert.deepEqual(stars(value), []);
+});
+
+test('a source alias is used only for a selected, public source', () => {
+  const display = (meta, fields = ['source']) => Array.from(formatMeta(meta, fields), row => row.value);
+  const source = '2022年普通高等学校招生全国统一考试数学（新高考Ⅰ卷） 第2题';
+  const alias = '课堂卷·第2题';
+  const card = fromFields('source: "' + source + '"\nsource_short: "' + alias + '"');
+  assert.deepEqual(display(card), [alias]);
+  assert.deepEqual(display(card, []), []);
+  assert.deepEqual(display(card, ['source_short']), []);
+  assert.equal(card.source, source);
+  for (const short of [null, '', 18, ['简称'], {title:'简称'}, '../内部/别名', 'file:///private/卷', '材料.pdf',
+    '公开'.repeat(100) + ' file:///private/原卷.pdf']) {
+    assert.deepEqual(display({source, source_short:short}), ['2022 新高考Ⅰ卷 第2题']);
+  }
+  const privateSource = '上'.repeat(185) + ' file:///private/原卷.pdf';
+  for (const origin of [null, '', '../教案/原卷', privateSource, {title:privateSource}]) {
+    assert.deepEqual(display({source:origin, source_short:alias}), []);
+  }
+});
+
+test('compact exam names retain volume, question number and source qualifications', () => {
+  const display = source => Array.from(formatMeta({source}, ['source']), row => row.value);
+  const base = '2022年普通高等学校招生全国统一考试数学（新高考Ⅰ卷）';
+  assert.deepEqual(display(base + ' 第2题'), ['2022 新高考Ⅰ卷 第2题']);
+  assert.deepEqual(display({title:base + ' 第12题'}), ['2022 新高考Ⅰ卷 第12题']);
+  for (const qualifier of ['（节选）','（改编）']) {
+    assert.deepEqual(display(base + ' 第12题' + qualifier), ['2022 新高考Ⅰ卷 第12题' + qualifier]);
+  }
+  assert.deepEqual(display('新高考适应性训练 第2题'), ['新高考适应性训练 第2题']);
+  for (const [detail, qualifier] of [
+    ['（选录时只更换字号和公式字体，题干和选项没有改编）', /没有改编|未(?:经)?改编/],
+    ['（为方便学生阅读而重新排版，修订稿尚待核定是否改编）', /是否改编|改编待核/],
+  ]) {
+    const [value] = display(base + ' 第12题' + detail);
+    assert.ok(value.includes('第12题'), value);
+    assert.match(value, qualifier);
+    assert.doesNotMatch(value, /·改编(?:·|$)|（改编）/);
+  }
+});
+
+test('long textbook, handout and exercise sources retain their locator and revision', () => {
+  const compact = source => formatMeta({source}, ['source'])[0]?.value;
+  const cases = [
+    [
+      '人教A版 必修第一册 P110 习题4.1第9题（讲义同型改编）',
+      ['人教A','必修1','P110','4.1','9','同型改编'],
+    ],
+    [
+      '高中同步讲义 M17 条件转化：频率与周期；原讲义所载：C05_L02-fills-2 | 新增短诊断；据 B1C05-K11',
+      ['同步','M17','条件转化','频率与周期','新增'],
+    ],
+    [
+      '高中同步讲义 M58 思考链 6：从对称性出发推导离散型随机变量的概率分布',
+      ['同步','M58','思考链6'],
+    ],
+    [
+      '高中同步讲义 M02 条件转化：保持讨论范围并改写量词和条件；原讲义所载：本轮原创必要过渡任务；needs_review',
+      ['M02','原创'],
+    ],
+    [
+      '跨校数学教研组高中二年级上学期函数与方程专题练习教师研讨修订本附录二第十六题',
+      ['高二上','函数与方程','附录二','第十六题'],
+    ],
+  ];
+  for (const [source, tokens] of cases) {
+    const value = compact(source);
+    assert.ok(value && [...value].length <= 24, value);
+    for (const token of tokens) assert.ok(value.replace(/\s+/g, '').includes(token), value + ' lost ' + token);
+    assert.doesNotMatch(value, /原讲义所载|C05_L02|B1C05-K11/);
+    if (source.includes('needs_review')) {
+      assert.match(value, /待核|未核/);
+      assert.match(value, /讨论范围|量词/);
+    } else assert.doesNotMatch(value, /…/);
+    assert.equal(compact({title:source}), value);
+  }
+});
+
+test('local revisions retain uncertain attribution while other slash-delimited sources stay private', () => {
+  const compact = source => Array.from(formatMeta({source}, ['source']), row => row.value);
+  const provenance = '2026-11-17 本库修订/改编；原来源线索：原始题源未核实';
+  const [value] = compact(provenance);
+  assert.match(value, /本库修订\/改编/);
+  assert.match(value, /来源未核/);
+  assert.doesNotMatch(value, /…/);
+  assert.deepEqual(compact(provenance + '；另见私有教案/原稿'), []);
+  assert.deepEqual(compact({title:provenance + '；另见私有教案/原稿'}), []);
+  assert.deepEqual(compact('本库修订/改编资料/内部记录'), []);
+});
+
+test('mixed editorial records publish only a recognized handout header and public status', () => {
+  const display = source => Array.from(formatMeta({source}, ['source']), row => row.value);
+  const evidence = '；原讲义所载：ADAPTED C12-L01-F02 | 内部资料/卷.tex';
+  const [value] = display('高中同步讲义 M38 条件转化：两定点重合' + evidence);
+  assert.match(value, /同步M38/);
+  assert.match(value, /两定点重合/);
+  assert.match(value, /改编/);
+  assert.doesNotMatch(value, /ADAPTED|C12|内部资料|\.tex|\//);
+  for (const origin of [
+    '高中同步讲义 M38 条件转化：私有资料/题目' + evidence,
+    '本地讲义 条件转化：两定点重合' + evidence,
+    '高中同步讲义 M38 条件转化：见内部资料/卷.tex',
+  ]) assert.deepEqual(display(origin), [], origin);
+});
+
+test('typed textbook page separators and related variant IDs retain both locators', () => {
+  const display = source => formatMeta({source}, ['source'])[0]?.value;
+  const twoPages = '人教A版 选择性必修第一册 P48 图/p49题 复习参考题1第12题';
+  const book = display(twoPages);
+  assert.match(book, /48/);
+  assert.match(book, /49/);
+  assert.match(book, /12/);
+  assert.ok([...book].length <= 24);
+  assert.equal(display(twoPages + ' 附件/教案.tex'), undefined);
+  const related = display('变式题 MATH-CH01-008 MATH-CH01-009');
+  assert.match(related, /MATH-CH01-008.+009/);
+  assert.equal(related.split('MATH-CH01').length, 2);
+  assert.doesNotMatch(related, /…/);
+  assert.ok([...related].length <= 24);
+});
+
+test('long textbook notes cannot separate the exercise number from its section', () => {
+  for (const [source,page,locator] of [
+    ['人教A版 必修第二册 P189 习题9.1第12题（讲义补充资料缺失的作答规则）', 'P189', /9\.1(?:第|[-·])12/],
+    ['人教A版 必修第二册 P250 习题10.2第5题及正八面体原图（讲义改编）', 'P250', /10\.2(?:第|[-·])5/],
+    ['人教A版 必修第一册 P57 复习参考题2第1题；按整顶帐篷多余区分容量关系', 'P57', /2(?:第|[-·])1/],
+    ['人教A版 必修第二册 P54 习题6.4第18题，原题明确引用第10题', 'P54', /6\.4(?:第|[-·])18/],
+  ]) {
+    const [row] = formatMeta({source}, ['source']);
+    assert.ok(row.value.includes(page) && [...row.value].length <= 24, row.value);
+    assert.match(row.value.replace(/\s+/g, ''), locator);
+    if (source.includes('改编')) assert.match(row.value, /改编/);
+    if (source.includes('引用')) assert.match(row.value, /引[^0-9]*10/);
+  }
+});
+
+test('rewritten questions retain the complete linked card ID and an explicit new question type', () => {
+  for (const [id, change] of [
+    ['MWQL-Q-001545','改写两边的元素表达式，补入恰有三个元素的条件，改为判断'],
+    ['MWQL-Q-001584','第（2）问取空集分支，改为判断'],
+  ]) {
+    const source = '[[' + id + ']] ' + change;
+    const [row] = formatMeta({source}, ['source']);
+    assert.ok(row.value.includes(id), row.value);
+    assert.match(row.value, /判断/);
+    assert.ok([...row.value].length <= 24, row.value);
+  }
+});
+
+test('generic sources use 14 leading and 9 trailing graphemes only when longer than 24', () => {
+  const display = source => Array.from(formatMeta({source}, ['source']), row => row.value);
+  const first14 = '𠮷'.repeat(12) + 'e\u0301' + '🇨🇳';
+  const last9 = '甲'.repeat(7) + 'e\u0301' + '🌟';
+  const limit = first14 + '中' + last9;
+  assert.deepEqual(display(limit), [limit]);
+  for (const middle of ['中间', '长'.repeat(200)]) {
+    const expected = first14 + '…' + last9;
+    assert.deepEqual(display(first14 + middle + last9), [expected]);
+    assert.deepEqual(display({title:first14 + middle + last9}), [expected]);
+  }
+});
+
+test('long authored aliases and exam annotations fit the same 24-grapheme limit as plain sources', () => {
+  const count = value => Array.from(new Intl.Segmenter('zh', {granularity:'grapheme'}).segment(value)).length;
+  const source = '2022年普通高等学校招生全国统一考试数学（新高考Ⅰ卷） 第12题';
+  const alias = '校际模拟·' + '𠮷e\u0301'.repeat(15) + '·第12题';
+  const annotated = source + '（依据课堂讲授需要选取前两问，调整条件与数据后改编）';
+  const excerpt = '2024年普通高等学校招生全国统一考试数学（新课标Ⅰ卷）第19题第（1）（2）问（节选）';
+  for (const [metadata, tokens] of [
+    [{source, source_short:alias}, ['校际模拟','12']],
+    [{source:annotated}, ['2022', '新高考Ⅰ卷', '12', '改编']],
+    [{source:{title:annotated}}, ['2022', '新高考Ⅰ卷', '12', '改编']],
+    [{source:excerpt}, ['2024','新课标Ⅰ卷','19','(1)','(2)','节选']],
+  ]) {
+    const before = JSON.stringify(metadata);
+    const [row] = formatMeta(metadata, ['source']);
+    assert.ok(row && count(row.value) <= 24, row?.value);
+    for (const token of tokens) assert.ok(row.value.normalize('NFKC').includes(token.normalize('NFKC')), row.value + ' lost ' + token);
+    assert.equal(JSON.stringify(metadata), before);
+  }
+});
+
 test('fallback distinguishes absent keys, empty values and explicit YAML nulls', () => {
   const absent = fromFields('object_type: question');
   assert.equal(Object.hasOwn(absent, 'parent_id'), false);
