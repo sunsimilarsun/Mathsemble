@@ -2,7 +2,7 @@
 
 Mathsemble 是 Obsidian 桌面端数学教学插件，用一份 Markdown 制作讲义、题卡和试卷，预览并导出 A4 学生版／教师版 PDF、打印稿及 HTML。
 
-**当前版本为 0.7.0。** 讲义可分别显示题卡文件名和卡内题名，师生卷可各自选用来源、难度等字段。编排可撤销最近一步，学生版 A4 可定位并调整单题作答区。[下载 0.7.0](https://github.com/sunsimilarsun/Mathsemble/releases/tag/0.7.0) · [发布与升级说明](docs/RELEASE_NOTES_0.7.0.md)
+**当前版本为 0.7.1。** 修复 TikZ 渐变图在 A4 预览和 PDF 导出中的越界误报，调整讲义题号与所选字段的位置，支持自动简写较长的题目来源。[下载 0.7.1](https://github.com/sunsimilarsun/Mathsemble/releases/tag/0.7.1) · [发布与升级说明](docs/RELEASE_NOTES_0.7.1.md)
 
 ## 选材与编排
 
@@ -169,11 +169,11 @@ A4 讲义的五级题名单独占一行，题号放在下一行的题干开头�
 
 ## 安装
 
-从发布页下载同一版本的 `main.js`、`manifest.json` 和 `styles.css`。升级前备份原插件文件、组题方案、使用账本、入库批次与导出归档。[下载 0.7.0](https://github.com/sunsimilarsun/Mathsemble/releases/tag/0.7.0)
+从发布页下载同一版本的 `main.js`、`manifest.json` 和 `styles.css`。升级前备份原插件文件、组题方案、使用账本、入库批次与导出归档。[下载 0.7.1](https://github.com/sunsimilarsun/Mathsemble/releases/tag/0.7.1)
 
 1. 将三个同版本文件放入 `<vault>/.obsidian/plugins/mathsemble/`。
 2. 重启 Obsidian，在社区插件设置中启用 Mathsemble。
-3. 打开“选材与编排”，选一个熟悉的小节，核对可选知识点和题目。[升级与回退说明](docs/RELEASE_NOTES_0.7.0.md)
+3. 打开“选材与编排”，选一个熟悉的小节，核对可选知识点和题目。[升级与回退说明](docs/RELEASE_NOTES_0.7.1.md)
 
 插件 ID 为 `mathsemble`，要求桌面版 Obsidian 1.5.0 及以上。社区目录审核／上架状态以实际审核结果为准。
 

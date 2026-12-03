@@ -1795,11 +1795,48 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
       return {left, right, top: rect.top, bottom: rect.bottom,
         width: Math.max(0, right - left), height: rect.height};
     };
-    const outside = (rawRect, node) => {
+    // A TikZ SVG can use a large shading or group behind a clipped viewport.
+    // The outer SVG is itself audited in full. For its descendants, that
+    // viewport is an upper bound on the ink, including for nested SVGs.
+    const tikzClips = new Map();
+    const tikzViewportClip = svg => {
+      if (!svg.matches('.block-language-tikz svg, .block-language-tikzjax svg, :is(.tikzjax, .tikzjax-output, .mwb-tikz, .tikz) > svg') ||
+          svg.closest('mjx-container, .MathJax, .katex')) return null;
+      const style = doc.defaultView.getComputedStyle(svg);
+      const clipsAxis = overflow => overflow === 'hidden' ||
+        (overflow === 'clip' && (!style.overflowClipMargin || /(?:^|\s)0px$/.test(style.overflowClipMargin)));
+      const x = clipsAxis(style.overflowX), y = clipsAxis(style.overflowY);
+      if (!x && !y) return null;
+      // A transformed border box still bounds a two-axis viewport. A single
+      // local clipping axis only bounds the same screen axis without skew or rotation.
+      if (x !== y) {
+        const matrix = svg.getScreenCTM?.();
+        if (!matrix?.is2D || matrix.b !== 0 || matrix.c !== 0 || !matrix.a || !matrix.d) return null;
+      }
+      const box = svg.getBoundingClientRect();
+      return box.width > 0 && box.height > 0 ? {box, x, y} : null;
+    };
+    const outside = rect => rect && rect.width > 0 && rect.height > 0 && (
+      rect.top < region.top - tolerance || rect.bottom > region.bottom + tolerance ||
+      rect.left < region.left - tolerance || rect.right > region.right + tolerance);
+    const spillRect = (rawRect, node) => {
       const rect = paintedHorizontalRect(rawRect, node);
-      return rect && rect.width > 0 && rect.height > 0 && (
-        rect.top < region.top - tolerance || rect.bottom > region.bottom + tolerance ||
-        rect.left < region.left - tolerance || rect.right > region.right + tolerance);
+      if (!outside(rect)) return null;
+      const element = node.nodeType === 3 ? node.parentElement : node;
+      let svg = element?.ownerSVGElement;
+      if (!svg) return rect;
+      // Nested SVG bounding boxes can describe their children rather than
+      // their viewport. Use the outer CSS layout box for the intersection.
+      while (svg.ownerSVGElement) svg = svg.ownerSVGElement;
+      if (!tikzClips.has(svg)) tikzClips.set(svg, tikzViewportClip(svg));
+      const clip = tikzClips.get(svg);
+      if (!clip) return rect;
+      const left = clip.x ? Math.max(rect.left, clip.box.left) : rect.left;
+      const right = clip.x ? Math.min(rect.right, clip.box.right) : rect.right;
+      const top = clip.y ? Math.max(rect.top, clip.box.top) : rect.top;
+      const bottom = clip.y ? Math.min(rect.bottom, clip.box.bottom) : rect.bottom;
+      const painted = {left, right, top, bottom, width:right-left, height:bottom-top};
+      return outside(painted) ? painted : null;
     };
     const stack = Array.isArray(candidate) ? [...candidate] : [candidate];
     while (stack.length) {
@@ -1810,8 +1847,9 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
         try {
           const range = doc.createRange();
           range.selectNodeContents(current);
-          for (const rect of range.getClientRects()) {
-            if (outside(rect, current)) {
+          for (const rawRect of range.getClientRects()) {
+            const rect = spillRect(rawRect, current);
+            if (rect) {
               const fmt = x => [x.left,x.top,x.right,x.bottom].map(v => Number(v).toFixed(1)).join(',');
               const direction = [rect.top < region.top - tolerance && 'top', rect.bottom > region.bottom + tolerance && 'bottom', rect.left < region.left - tolerance && 'left', rect.right > region.right + tolerance && 'right'].filter(Boolean).join(',');
               lastSpillTarget = current.parentElement?.closest?.('[data-mwb-diagnostic-id]')?.getAttribute('data-mwb-diagnostic-id') || null;
@@ -1837,7 +1875,8 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
         const fmt = x => [x.left,x.top,x.right,x.bottom].map(v => Number(v).toFixed(1)).join(',');
         lastSpillDetail = `${kind} ns=${String(current.namespaceURI || 'none').slice(0,80)} tag=${String(current.localName || current.tagName || 'element').slice(0,32)} defs=false direction=${directions}; rect=[${fmt(r || rect)}]; page=[${fmt(region)}]; scroll=${current.scrollWidth || 0},${current.scrollHeight || 0}; client=${current.clientWidth || 0},${current.clientHeight || 0}; clip=${style.overflowX || 'visible'},${style.overflowY || 'visible'}`;
       };
-      if (outside(rect, current)) { record('bounds', rect); return true; }
+      const spill = spillRect(rect, current);
+      if (spill) { record('bounds', spill); return true; }
       if ((/^(hidden|clip)$/.test(style.overflowX || '') &&
            current.clientWidth > 0 && current.scrollWidth > current.clientWidth + tolerance) ||
           (/^(hidden|clip)$/.test(style.overflowY || '') &&
