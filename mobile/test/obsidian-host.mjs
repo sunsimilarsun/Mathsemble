@@ -255,6 +255,12 @@ export async function runCases() {
     Object.defineProperty(document,'hidden',{configurable:true,value:true});
     try { document.dispatchEvent(new Event('visibilitychange'));ok(modal.closed,'presentation stayed open'); }
     finally {delete document.hidden;}
+    button(view.contentEl,'逐题投影').click();
+    await until(()=>view.presentationModal!==modal && view.presentationModal?.status.textContent.includes('答案已隐藏'),'reopened student slide');
+    const reopened=view.presentationModal;
+    await reopened.toggle();ok(reopened.body.textContent.includes('PRIVATE_SENTINEL_A'),'reopened teacher');
+    document.dispatchEvent(new Event('pause'));
+    ok(reopened.closed&&!reopened.contentEl.textContent.includes('PRIVATE'),'Android pause retained teacher content');
   });
   await run('source changes invalidate a current presentation and prevent compiling the stale plan',{},async h=>{
     const source=h.addCard('A',{},'OLD ?{PRIVATE_T}');const view=await h.open();view.add(view.index.items[0]);

@@ -73,10 +73,11 @@ export default class MathsembleMobile extends Plugin {
       view.presentationModal = presentation;
       presentation.open();
     };
-    this.registerDomEvent(document,'visibilitychange',() => {
-      if (document.hidden && presentation && !presentation.closed) presentation.close();
-    });
-    this.register(() => { if (presentation && !presentation.closed) presentation.close(); });
+    const closePresentation = () => { if (presentation && !presentation.closed) presentation.close(); };
+    // Android can pause the Activity while its WebView still reports visible.
+    this.registerDomEvent(document,'pause',closePresentation);
+    this.registerDomEvent(document,'visibilitychange',() => { if (document.hidden) closePresentation(); });
+    this.register(closePresentation);
     const Assembly = mwbAssemblyView({ItemView,Component,Notice,core,service,renderMarkdown,openPresentation});
     this.registerView(viewType,leaf => new Assembly(leaf,this));
     const openAssembly = async () => {
