@@ -2,6 +2,8 @@
 
 Android 试点包与桌面 Mathsemble 共用题卡、组题方案和讲义格式。移动插件 ID 为 `mathsemble-mobile`，桌面插件 ID 为 `mathsemble`。课堂逐题展示默认隐藏答案，点“揭示当前答案”显示教师内容，切题恢复学生态。正式 A4 和 PDF 由 Windows 桌面插件生成。
 
+关于两端如何共用题库、同步方案和生成师生卷，见[跨端设计说明](../docs/ANDROID_DESIGN.md)。
+
 ## 安装与使用
 
 1. 将试点 ZIP 中的 `mathsemble-mobile` 文件夹放在 Android 库的 `.obsidian/plugins/` 下。在 Obsidian 的第三方插件设置中启用 **Mathsemble Mobile**。保留已有的桌面 Mathsemble 目录。
