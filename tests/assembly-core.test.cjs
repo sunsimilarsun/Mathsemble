@@ -253,17 +253,18 @@ test('fingerprint is deterministic and notices content changes',()=>{
   assert.notEqual(core.fingerprint('x=1'),core.fingerprint('x=2'));
 });
 
-test('whole knowledge notes expose each declared tier, while questions retain a single tier',()=>{
+test('whole knowledge notes and merged questions expose every declared tier',()=>{
   const records=frozen([
     knowledge('知识/完整.md','K1',{subject:'高中数学',teaching_tier:['培优','基础','基础',null,'未知']}),
     knowledge('知识/旧单值.md','K2',{teaching_tier:'核心'}),
     knowledge('知识/旧level.md','K3',{level:'扩展'}),
     knowledge('知识/空值.md','K4',{teaching_tier:[],level:'核心'}),
-    question(),question('题库/错误列表.md','Q2',{teaching_tier:['核心','培优']})
+    question(),question('题库/多层次.md','Q2',{teaching_tier:['核心','培优']})
   ]);
   const index=core.buildIndex(records);
-  assert.deepEqual(index.items.map(item=>item.tiers),[['基础','培优'],['核心'],['扩展'],[],['核心'],[]]);
+  assert.deepEqual(index.items.map(item=>item.tiers),[['基础','培优'],['核心'],['扩展'],[],['核心'],['核心','培优']]);
   assert.equal(index.items[0].tier,'基础 / 培优');
+  assert.deepEqual(core.filterItems(index,{kind:'question',tier:'培优'}).map(item=>item.id),['Q2']);
   for(const tier of ['基础','培优'])assert.deepEqual(core.filterItems(index,{kind:'knowledge',tier}).map(item=>item.id),['K1']);
   assert.deepEqual(core.filterItems(index,{kind:'knowledge',tier:['培优','扩展']}).map(item=>item.id),['K1','K3']);
   assert.deepEqual(records[0].metadata.teaching_tier,['培优','基础','基础',null,'未知']);

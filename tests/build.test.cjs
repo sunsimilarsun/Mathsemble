@@ -53,12 +53,25 @@ test('publish prerequisite accepts LF and CRLF MIT grants but rejects a changed 
     mkdirSync(join(temp,'scripts'));
     copyFileSync(resolve(__dirname,'../scripts/prepublish.mjs'),join(temp,'scripts/prepublish.mjs'));
     for(const name of ['package.json','manifest.json','README.md']) copyFileSync(resolve(__dirname,'..',name),join(temp,name));
+    const setVersion = version => {
+      for (const name of ['manifest.json','package.json']) {
+        const file = join(temp,name);
+        const data = JSON.parse(readFileSync(file,'utf8'));
+        writeFileSync(file, JSON.stringify({...data,version}));
+      }
+    };
+    setVersion('0.7.1');
     const license=readFileSync(resolve(__dirname,'../LICENSE'),'utf8').replace(/\r\n?/g,'\n');
     const run=()=>spawnSync(process.execPath,[join(temp,'scripts/prepublish.mjs')],{encoding:'utf8'});
     for(const text of [license,license.replace(/\n/g,'\r\n')]) {
       writeFileSync(join(temp,'LICENSE'),text);
       const result=run();assert.equal(result.status,0,result.stderr);
     }
+    setVersion('0.7.1-sum002.3');
+    const localRelease = run();
+    assert.notEqual(localRelease.status,0);
+    assert.match(localRelease.stderr,/Public releases require a stable/);
+    setVersion('0.7.1');
     writeFileSync(join(temp,'LICENSE'),license.replace('MIT License','Different License'));
     const invalid=run();assert.notEqual(invalid.status,0);assert.match(invalid.stderr,/LICENSE does not match/);
   } finally {rmSync(temp,{recursive:true,force:true});}

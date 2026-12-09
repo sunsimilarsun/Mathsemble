@@ -10,7 +10,7 @@ const pkg = JSON.parse(read('package.json').toString('utf8'));
 const required = ['main.js','src/plugin.js','styles.css','manifest.json','README.md','tests/regression.test.cjs'];
 for (const name of required) if (!existsSync(resolve(root,name))) throw new Error('Missing: '+name);
 if (manifest.id !== 'mathsemble') throw new Error('Plugin ID mismatch');
-if (!/^\d+\.\d+\.\d+$/.test(manifest.version)) throw new Error('Non-semver manifest version');
+if (!/^\d+\.\d+\.\d+(?:-sum002\.(?:0|[1-9]\d*))?$/.test(manifest.version)) throw new Error('Expected a release version or local SUM002 revision');
 if (pkg.version !== manifest.version) throw new Error('Package/manifest versions differ');
 const lock = JSON.parse(read('package-lock.json').toString('utf8'));
 if (lock.version !== pkg.version || lock.packages?.['']?.version !== pkg.version)

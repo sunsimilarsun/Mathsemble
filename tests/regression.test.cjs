@@ -93,7 +93,7 @@ test('release has one unambiguous plugin identity',()=>{
   const manifest=JSON.parse(fs.readFileSync(path.resolve(__dirname,'../manifest.json'),'utf8'));
   assert.equal(manifest.id,'mathsemble');
   const pkg=JSON.parse(fs.readFileSync(path.resolve(__dirname,'../package.json'),'utf8'));
-  assert.match(manifest.version,/^\d+\.\d+\.\d+$/);
+  assert.match(manifest.version,/^\d+\.\d+\.\d+(?:-sum002\.(?:0|[1-9]\d*))?$/);
   assert.equal(manifest.version,pkg.version);
   assert.equal(manifest.isDesktopOnly,true);
 });
