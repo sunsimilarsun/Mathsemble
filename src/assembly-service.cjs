@@ -2,7 +2,7 @@
 
 // Host adapter: source notes are read-only. Only explicit plans and generated
 // handouts are written, under dedicated output folders.
-module.exports = function createAssemblyService(plugin, {core, compileMarkdown, collectMediaDependencies, blueprintEngine, familyEngine, similarityEngine, parseYaml, previewFile, browseStore}) {
+module.exports = function createAssemblyService(plugin, {core, compileMarkdown, collectMediaDependencies, blueprintEngine, familyEngine, similarityEngine, parseYaml, previewFile, browseStore, scanTimeoutMs = 60000}) {
   const app = plugin.app, vault = app.vault;
   const planFolder = 'Mathsemble/组题方案', outputFolder = 'Mathsemble/讲义';
   const blueprintFolder = 'Mathsemble/组卷蓝图', runFolder = 'Mathsemble/组卷记录';
@@ -57,7 +57,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
   const excluded = path => /(^|\/)(?:\.[^/]+|_高中知识登记|assets|node_modules|ExamExports|模板&规范|Mathsemble)(\/|$)/i.test(path) ||
     /(?:【模板】|【示例】|复测样例|Q-DEMO-|Q-CANONICAL-|整卷验收_)/i.test(path);
   const abortError = () => Object.assign(new Error('来源核对已取消'),{name:'AbortError'});
-  function readContext({signal,timeoutMs = 60000,resourceTimeoutMs = 15000} = {}) {
+  function readContext({signal,timeoutMs = scanTimeoutMs,resourceTimeoutMs = 15000} = {}) {
     if (!(Number.isFinite(timeoutMs) && timeoutMs > 0 && Number.isFinite(resourceTimeoutMs) && resourceTimeoutMs > 0))
       throw new Error('来源读取超时设置无效');
     const deadline = Date.now() + timeoutMs, pending = new Set();
@@ -162,15 +162,22 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     try {
       const config = normalizeSettings(raw || await io.run(loadSettings,'读取素材目录'));
       const scope = scanScope(config), files = scope.files(), entries = [];
+      let lastProgress = 0;
       for (let offset = 0; offset < files.length; offset += 20) {
         await Promise.all(files.slice(offset,offset + 20).map(async file => {
           const path = file.path;
           try {entries.push(await readScanEntry(file,path,scope,io));}
           catch (error) {
             if (error?.name === 'AbortError' || error?.code === 'MWB_ASSEMBLY_TIMEOUT') throw error;
+            if (options.verifyIdentities) throw new Error('无法核对来源身份，读取失败：' + path + '。请刷新并重试。' + (error?.message || ''));
             entries.push({issue:{code:'read-error',path,message:error.message}});
           }
         }));
+        const processed = Math.min(offset + 20,files.length);
+        if (options.onProgress && (processed === files.length || Date.now() - lastProgress >= 200)) {
+          options.onProgress({processed,total:files.length});
+          lastProgress = Date.now();
+        }
       }
       const index = indexEntries(entries,config);
       io.check(); return index;
@@ -422,11 +429,19 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
           const file = vault.getAbstractFileByPath(target), text = JSON.stringify(plan,null,2) + '\n';
           if (file) {
             if (!knownPlanContents.has(target)) throw new Error('请先打开该方案再保存，或另存为新方案');
-            if (await vault.read(file) !== knownPlanContents.get(target)) throw new Error('方案文件已被外部修改，请重新打开后再保存');
-            if(plan.schemaVersion===4&&JSON.parse(knownPlanContents.get(target)).schemaVersion<4)
-              throw Object.assign(new Error('分值或稳定片段需要方案 v4，请另存为新方案；原方案保留，旧插件不能读取 v4'),{code:'PLAN_V4_SAVE_AS_REQUIRED'});
-            await vault.modify(file,text);
-          } else await vault.create(target,text);
+            const replaceKnownContent = current => {
+              if (current !== knownPlanContents.get(target) || file.path !== target || vault.getAbstractFileByPath(target) !== file)
+                throw new Error('方案文件已被外部修改，请重新打开后再保存');
+              if (plan.schemaVersion === 4 && JSON.parse(current).schemaVersion < 4)
+                throw Object.assign(new Error('分值或稳定片段需要方案 v4，请另存为新方案；原方案保留，旧插件不能读取 v4'),{code:'PLAN_V4_SAVE_AS_REQUIRED'});
+              return text;
+            };
+            if (typeof vault.process === 'function') await vault.process(file,replaceKnownContent);
+            else await vault.modify(file,replaceKnownContent(await vault.read(file)));
+          } else {
+            if (requestedPath) throw new Error('方案文件已被删除或改名，请另存为新方案');
+            await vault.create(target,text);
+          }
           knownPlanContents.set(target,text);
           return target;
         });
@@ -444,6 +459,11 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     };
   }
   const {savePlan,loadPlan} = createPlanSession();
+  const basicService = {loadSettings,saveSettings,beginSourceCheck,scan,browseIndex,disposeBrowseIndex,
+    flushBrowseStore:()=>storeQueue,listPlans,createPlanSession,savePlan,loadPlan,compile,exportMarkdown,openSource};
+  // The Android entry links this surface only. Rollup removes the desktop
+  // operations and their Node dependencies from the installable mobile bundle.
+  if (typeof MWB_MOBILE_BUILD !== 'undefined' && MWB_MOBILE_BUILD) return basicService;
 
   // Sidecars have their own schema and I/O session. Neither loading an old
   // plan nor using the existing selection/preview routes needs this engine.
@@ -880,8 +900,8 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
   const applyFamilyReplacement=(plan,candidate,key,options={})=>applyQuestionReplacement('family',plan,candidate,key,options);
   const prepareSimilarityReplacement=(input,options={})=>prepareQuestionReplacement('similarity',input,options);
   const applySimilarityReplacement=(plan,candidate,key,options={})=>applyQuestionReplacement('similarity',plan,candidate,key,options);
-  async function readResolvedSources(plan,config,io) {
-    const fresh = await scan(config,{io});
+  async function readResolvedSources(plan,config,io,onProgress) {
+    const fresh = await scan(config,{io,onProgress,verifyIdentities:true});
     const result = core.resolvePlan(plan,fresh);
     const invalid = result.entries.filter(row=>row.status !== 'ok');
     if (invalid.length) throw new Error('来源已变化、缺失或存在身份冲突，请刷新素材并在“预览编排”核对，再接受来源更新：' +
@@ -912,7 +932,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       if (!plan.entries.some(entry=>entry.kind !== 'section')) throw new Error('请先加入知识或题目');
       const config = normalizeSettings(options.config || await io.run(loadSettings,'读取素材目录'));
       guard = beginSourceCheck(config);
-      const {result,sources} = await readResolvedSources(plan,config,io);
+      const {result,sources} = await readResolvedSources(plan,config,io,options.onProgress);
       let sourceMap = Object.freeze([]), embeddedCards = Object.freeze([]);
       const outputPath = options.outputPath || `${outputFolder}/讲义.md`;
       const markdown = await io.run(()=>compileMarkdown(plan,result.entries,{outputPath,questionFormat:options.questionFormat,
@@ -1042,7 +1062,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       return {plan:next,index,...(run?{run}:{})};
     } finally {guard?.dispose();io.close();}
   }
-  return {loadSettings,saveSettings,saveEmbeddedCardDisplay:value=>savePreference('embeddedCardDisplay',value),beginSourceCheck,scan,browseIndex,disposeBrowseIndex,flushBrowseStore:()=>storeQueue,listPlans,createPlanSession,savePlan,loadPlan,compile,exportMarkdown,preview,openSource,
+  return {...basicService,saveEmbeddedCardDisplay:value=>savePreference('embeddedCardDisplay',value),preview,
     listBlueprints,listBlueprintRuns,createBlueprintSession,saveBlueprint,loadBlueprint,generateBlueprintCandidate,applyBlueprintCandidate,
     replaceBlueprintCandidate,updateBlueprintLocks,validateBlueprintRun,saveBlueprintRun,loadBlueprintRun,verifyBlueprintRun,
     listMatchingBlueprintRuns,prepareFamilyReplacement,applyFamilyReplacement,findSimilarQuestions,

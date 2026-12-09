@@ -26,7 +26,7 @@ function slidesFromCompilation(plan, prepared, outputPath = 'Mathsemble/讲义/_
   return Object.freeze(slides);
 }
 
-function createPresentationModal({Modal,Component,core,service,projectMarkdown,renderMarkdown,inlineQuestionNumber}) {
+function createPresentationModal({Modal,Component,core,service,projectMarkdown,renderMarkdown,inlineQuestionNumber,navigationHint}) {
   return class PresentationModal extends Modal {
     constructor(app,plugin,view) {
       super(app); this.plugin=plugin; this.view=view; this.closed=true; this.position=0;
@@ -76,7 +76,7 @@ function createPresentationModal({Modal,Component,core,service,projectMarkdown,r
       this.previous=this.button(nav,'上一项',()=>this.move(-1));
       this.reveal=this.button(nav,'揭示当前答案',()=>this.toggle());
       this.next=this.button(nav,'下一项',()=>this.move(1));
-      this.el('p',this.contentEl,'mwb-assembly-muted','← / → 翻页，A 揭示或隐藏当前答案；每次换页恢复隐藏。教师内容按方案的教师版选项显示。');
+      this.el('p',this.contentEl,'mwb-assembly-muted',navigationHint ?? '← / → 翻页，A 揭示或隐藏当前答案；每次换页恢复隐藏。教师内容按方案的教师版选项显示。');
       this.status=this.el('p',this.contentEl,'mwb-presentation-status','正在核对来源…'); this.status.setAttribute('role','status');
       this.body=this.el('section',this.contentEl,'mwb-typography mwb-presentation-body'); this.body.tabIndex=0;
       this.body.setAttribute('aria-label','当前展示内容');
@@ -93,7 +93,10 @@ function createPresentationModal({Modal,Component,core,service,projectMarkdown,r
         this.guard=service.beginSourceCheck(this.view.settings,()=>this.fail(new Error('素材已变化，请返回编排刷新后重新投影。')));
         const outputPath='Mathsemble/讲义/__presentation__.md';
         this.prepareController=new AbortController();
-        const prepared=await service.compile(this.plan,this.view.index,{config:this.view.settings,outputPath,signal:this.prepareController.signal});
+        const prepared=await service.compile(this.plan,this.view.index,{config:this.view.settings,outputPath,signal:this.prepareController.signal,
+          onProgress:({processed,total})=>{
+            if(!this.closed&&!this.invalid)this.status.textContent='正在核对来源：'+processed+' / '+total;
+          }});
         if(this.closed)return;
         this.guard.assertCurrent();
         if(!this.samePlan())throw new Error('编排已变化，请重新打开逐题投影');

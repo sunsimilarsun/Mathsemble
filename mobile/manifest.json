@@ -1,0 +1,9 @@
+{
+  "id": "mathsemble-mobile",
+  "name": "Mathsemble Mobile",
+  "version": "0.1.0",
+  "minAppVersion": "1.15.1",
+  "description": "在 Android 上筛题、编排讲义和逐题展示，保存方案后可在桌面接续出卷。",
+  "author": "sunsimilarsun",
+  "isDesktopOnly": false
+}

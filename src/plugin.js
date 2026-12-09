@@ -8359,7 +8359,7 @@ const mwbAssemblyService = (() => { const module = {exports:{}};
 
 // Host adapter: source notes are read-only. Only explicit plans and generated
 // handouts are written, under dedicated output folders.
-module.exports = function createAssemblyService(plugin, {core, compileMarkdown, collectMediaDependencies, blueprintEngine, familyEngine, similarityEngine, parseYaml, previewFile, browseStore}) {
+module.exports = function createAssemblyService(plugin, {core, compileMarkdown, collectMediaDependencies, blueprintEngine, familyEngine, similarityEngine, parseYaml, previewFile, browseStore, scanTimeoutMs = 60000}) {
   const app = plugin.app, vault = app.vault;
   const planFolder = 'Mathsemble/组题方案', outputFolder = 'Mathsemble/讲义';
   const blueprintFolder = 'Mathsemble/组卷蓝图', runFolder = 'Mathsemble/组卷记录';
@@ -8414,7 +8414,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
   const excluded = path => /(^|\/)(?:\.[^/]+|_高中知识登记|assets|node_modules|ExamExports|模板&规范|Mathsemble)(\/|$)/i.test(path) ||
     /(?:【模板】|【示例】|复测样例|Q-DEMO-|Q-CANONICAL-|整卷验收_)/i.test(path);
   const abortError = () => Object.assign(new Error('来源核对已取消'),{name:'AbortError'});
-  function readContext({signal,timeoutMs = 60000,resourceTimeoutMs = 15000} = {}) {
+  function readContext({signal,timeoutMs = scanTimeoutMs,resourceTimeoutMs = 15000} = {}) {
     if (!(Number.isFinite(timeoutMs) && timeoutMs > 0 && Number.isFinite(resourceTimeoutMs) && resourceTimeoutMs > 0))
       throw new Error('来源读取超时设置无效');
     const deadline = Date.now() + timeoutMs, pending = new Set();
@@ -8519,15 +8519,22 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     try {
       const config = normalizeSettings(raw || await io.run(loadSettings,'读取素材目录'));
       const scope = scanScope(config), files = scope.files(), entries = [];
+      let lastProgress = 0;
       for (let offset = 0; offset < files.length; offset += 20) {
         await Promise.all(files.slice(offset,offset + 20).map(async file => {
           const path = file.path;
           try {entries.push(await readScanEntry(file,path,scope,io));}
           catch (error) {
             if (error?.name === 'AbortError' || error?.code === 'MWB_ASSEMBLY_TIMEOUT') throw error;
+            if (options.verifyIdentities) throw new Error('无法核对来源身份，读取失败：' + path + '。请刷新并重试。' + (error?.message || ''));
             entries.push({issue:{code:'read-error',path,message:error.message}});
           }
         }));
+        const processed = Math.min(offset + 20,files.length);
+        if (options.onProgress && (processed === files.length || Date.now() - lastProgress >= 200)) {
+          options.onProgress({processed,total:files.length});
+          lastProgress = Date.now();
+        }
       }
       const index = indexEntries(entries,config);
       io.check(); return index;
@@ -8779,11 +8786,19 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
           const file = vault.getAbstractFileByPath(target), text = JSON.stringify(plan,null,2) + '\n';
           if (file) {
             if (!knownPlanContents.has(target)) throw new Error('请先打开该方案再保存，或另存为新方案');
-            if (await vault.read(file) !== knownPlanContents.get(target)) throw new Error('方案文件已被外部修改，请重新打开后再保存');
-            if(plan.schemaVersion===4&&JSON.parse(knownPlanContents.get(target)).schemaVersion<4)
-              throw Object.assign(new Error('分值或稳定片段需要方案 v4，请另存为新方案；原方案保留，旧插件不能读取 v4'),{code:'PLAN_V4_SAVE_AS_REQUIRED'});
-            await vault.modify(file,text);
-          } else await vault.create(target,text);
+            const replaceKnownContent = current => {
+              if (current !== knownPlanContents.get(target) || file.path !== target || vault.getAbstractFileByPath(target) !== file)
+                throw new Error('方案文件已被外部修改，请重新打开后再保存');
+              if (plan.schemaVersion === 4 && JSON.parse(current).schemaVersion < 4)
+                throw Object.assign(new Error('分值或稳定片段需要方案 v4，请另存为新方案；原方案保留，旧插件不能读取 v4'),{code:'PLAN_V4_SAVE_AS_REQUIRED'});
+              return text;
+            };
+            if (typeof vault.process === 'function') await vault.process(file,replaceKnownContent);
+            else await vault.modify(file,replaceKnownContent(await vault.read(file)));
+          } else {
+            if (requestedPath) throw new Error('方案文件已被删除或改名，请另存为新方案');
+            await vault.create(target,text);
+          }
           knownPlanContents.set(target,text);
           return target;
         });
@@ -8801,6 +8816,11 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     };
   }
   const {savePlan,loadPlan} = createPlanSession();
+  const basicService = {loadSettings,saveSettings,beginSourceCheck,scan,browseIndex,disposeBrowseIndex,
+    flushBrowseStore:()=>storeQueue,listPlans,createPlanSession,savePlan,loadPlan,compile,exportMarkdown,openSource};
+  // The Android entry links this surface only. Rollup removes the desktop
+  // operations and their Node dependencies from the installable mobile bundle.
+  if (typeof MWB_MOBILE_BUILD !== 'undefined' && MWB_MOBILE_BUILD) return basicService;
 
   // Sidecars have their own schema and I/O session. Neither loading an old
   // plan nor using the existing selection/preview routes needs this engine.
@@ -9237,8 +9257,8 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
   const applyFamilyReplacement=(plan,candidate,key,options={})=>applyQuestionReplacement('family',plan,candidate,key,options);
   const prepareSimilarityReplacement=(input,options={})=>prepareQuestionReplacement('similarity',input,options);
   const applySimilarityReplacement=(plan,candidate,key,options={})=>applyQuestionReplacement('similarity',plan,candidate,key,options);
-  async function readResolvedSources(plan,config,io) {
-    const fresh = await scan(config,{io});
+  async function readResolvedSources(plan,config,io,onProgress) {
+    const fresh = await scan(config,{io,onProgress,verifyIdentities:true});
     const result = core.resolvePlan(plan,fresh);
     const invalid = result.entries.filter(row=>row.status !== 'ok');
     if (invalid.length) throw new Error('来源已变化、缺失或存在身份冲突，请刷新素材并在“预览编排”核对，再接受来源更新：' +
@@ -9269,7 +9289,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       if (!plan.entries.some(entry=>entry.kind !== 'section')) throw new Error('请先加入知识或题目');
       const config = normalizeSettings(options.config || await io.run(loadSettings,'读取素材目录'));
       guard = beginSourceCheck(config);
-      const {result,sources} = await readResolvedSources(plan,config,io);
+      const {result,sources} = await readResolvedSources(plan,config,io,options.onProgress);
       let sourceMap = Object.freeze([]), embeddedCards = Object.freeze([]);
       const outputPath = options.outputPath || `${outputFolder}/讲义.md`;
       const markdown = await io.run(()=>compileMarkdown(plan,result.entries,{outputPath,questionFormat:options.questionFormat,
@@ -9399,7 +9419,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       return {plan:next,index,...(run?{run}:{})};
     } finally {guard?.dispose();io.close();}
   }
-  return {loadSettings,saveSettings,saveEmbeddedCardDisplay:value=>savePreference('embeddedCardDisplay',value),beginSourceCheck,scan,browseIndex,disposeBrowseIndex,flushBrowseStore:()=>storeQueue,listPlans,createPlanSession,savePlan,loadPlan,compile,exportMarkdown,preview,openSource,
+  return {...basicService,saveEmbeddedCardDisplay:value=>savePreference('embeddedCardDisplay',value),preview,
     listBlueprints,listBlueprintRuns,createBlueprintSession,saveBlueprint,loadBlueprint,generateBlueprintCandidate,applyBlueprintCandidate,
     replaceBlueprintCandidate,updateBlueprintLocks,validateBlueprintRun,saveBlueprintRun,loadBlueprintRun,verifyBlueprintRun,
     listMatchingBlueprintRuns,prepareFamilyReplacement,applyFamilyReplacement,findSimilarQuestions,
@@ -10066,7 +10086,7 @@ function slidesFromCompilation(plan, prepared, outputPath = 'Mathsemble/讲义/_
   return Object.freeze(slides);
 }
 
-function createPresentationModal({Modal,Component,core,service,projectMarkdown,renderMarkdown,inlineQuestionNumber}) {
+function createPresentationModal({Modal,Component,core,service,projectMarkdown,renderMarkdown,inlineQuestionNumber,navigationHint}) {
   return class PresentationModal extends Modal {
     constructor(app,plugin,view) {
       super(app); this.plugin=plugin; this.view=view; this.closed=true; this.position=0;
@@ -10116,7 +10136,7 @@ function createPresentationModal({Modal,Component,core,service,projectMarkdown,r
       this.previous=this.button(nav,'上一项',()=>this.move(-1));
       this.reveal=this.button(nav,'揭示当前答案',()=>this.toggle());
       this.next=this.button(nav,'下一项',()=>this.move(1));
-      this.el('p',this.contentEl,'mwb-assembly-muted','← / → 翻页，A 揭示或隐藏当前答案；每次换页恢复隐藏。教师内容按方案的教师版选项显示。');
+      this.el('p',this.contentEl,'mwb-assembly-muted',navigationHint ?? '← / → 翻页，A 揭示或隐藏当前答案；每次换页恢复隐藏。教师内容按方案的教师版选项显示。');
       this.status=this.el('p',this.contentEl,'mwb-presentation-status','正在核对来源…'); this.status.setAttribute('role','status');
       this.body=this.el('section',this.contentEl,'mwb-typography mwb-presentation-body'); this.body.tabIndex=0;
       this.body.setAttribute('aria-label','当前展示内容');
@@ -10133,7 +10153,10 @@ function createPresentationModal({Modal,Component,core,service,projectMarkdown,r
         this.guard=service.beginSourceCheck(this.view.settings,()=>this.fail(new Error('素材已变化，请返回编排刷新后重新投影。')));
         const outputPath='Mathsemble/讲义/__presentation__.md';
         this.prepareController=new AbortController();
-        const prepared=await service.compile(this.plan,this.view.index,{config:this.view.settings,outputPath,signal:this.prepareController.signal});
+        const prepared=await service.compile(this.plan,this.view.index,{config:this.view.settings,outputPath,signal:this.prepareController.signal,
+          onProgress:({processed,total})=>{
+            if(!this.closed&&!this.invalid)this.status.textContent='正在核对来源：'+processed+' / '+total;
+          }});
         if(this.closed)return;
         this.guard.assertCurrent();
         if(!this.samePlan())throw new Error('编排已变化，请重新打开逐题投影');
@@ -10749,7 +10772,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         } catch (error) { this.notice('无法恢复旧编排：' + errorText(error)); }
       }
       if(['library','arrangement'].includes(state?.workspaceMode))this.workspaceMode=state.workspaceMode;
-      if(state?.usageFilter&&typeof state.usageFilter==='object'){
+      if(usageService&&state?.usageFilter&&typeof state.usageFilter==='object'){
         const raw=state.usageFilter;
         this.usageFilter={classId:typeof raw.classId==='string'?raw.classId.slice(0,200):'',courseId:typeof raw.courseId==='string'?raw.courseId.slice(0,200):'',
           mode:['all','unused','taught-not-assigned'].includes(raw.mode)?raw.mode:'all',days:Number.isSafeInteger(raw.days)&&raw.days>0&&raw.days<=36500?raw.days:30};
@@ -11079,6 +11102,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         this.sourceStateEl.classList.toggle('is-dirty',attention);
       }
       for(const button of this.primaryButtons||[])button.disabled=this.actionBusy||this.scanBusy;
+      if(this.cancelScanButton)this.cancelScanButton.hidden=!this.scanBusy;
       if (this.undoButton) {
         this.undoButton.disabled = !this.undoStep || this.actionBusy || this.scanBusy;
         this.undoButton.title = this.undoStep ? '撤销' + this.undoStep.label : '当前没有可撤销的编排编辑';
@@ -11298,11 +11322,12 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       save.title=planSaveHint;
       this.undoButton = this.button(primary,'撤销上一步',()=>this.undoLastEdit());
       this.undoButton.dataset.action = 'undo-arrangement';
-      const pdf=this.button(primary, '预览 A4', () => this.runAction('准备临时 A4 预览', async () => {
+      const pdf=service.preview ? this.button(primary, '预览 A4', () => this.runAction('准备临时 A4 预览', async () => {
         await service.preview(core.validatePlan(this.plan), this.index,this.bindPreviewContext());
         this.setStatus('临时 A4 预览已打开。需要 Markdown 时，请在方案操作中保存讲义。');
-      }),'mod-cta');
-      pdf.title='按当前编排预览并导出 PDF 或 HTML。';
+      }),'mod-cta') : null;
+      if(pdf)pdf.title='按当前编排预览并导出 PDF 或 HTML。';
+      const present=!pdf && openPresentation ? this.button(primary,'逐题投影',()=>openPresentation(this),'mod-cta') : null;
       const menu=this.el('details',primary,'mwb-assembly-plan-menu');
       this.planMenu=menu;
       this.el('summary',menu,'','方案操作');
@@ -11313,7 +11338,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const menuActions=this.el('div',menuBody,'mwb-assembly-menu-actions');
       if(openUsage)this.button(menuActions,'实际使用账本',()=>openUsage(this));
       if(openLibrary)this.button(menuActions,'题库诊断与入库',()=>openLibrary(this));
-      if(openPresentation)this.button(menuActions,'逐题投影',()=>openPresentation(this));
+      if(openPresentation&&!present)this.button(menuActions,'逐题投影',()=>openPresentation(this));
+      if(!pdf)this.el('p',menuBody,'mwb-assembly-muted','保存方案后，可在电脑上打开同一方案导出 A4 学生卷和教师卷。');
       this.button(menuActions, '新建', () => {
         if (this.actionBusy || !this.confirmDiscard('new','新建')) return;
         this.plan = core.createPlan(); this.planPath = null; this.dirty = false; this.pendingBlueprintRun=null;this.undoStep=null;
@@ -11337,7 +11363,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       menu.addEventListener('toggle',()=>this.resizePlanMenu());
       const MenuObserver=this.contentEl.ownerDocument.defaultView?.ResizeObserver;
       if(MenuObserver){this.planMenuObserver=new MenuObserver(()=>this.resizePlanMenu());this.planMenuObserver.observe(this.root);}
-      this.primaryButtons=[save,pdf];
+      this.primaryButtons=[save,pdf,present].filter(Boolean);
       const overview=this.el('div',this.root,'mwb-assembly-overview');
       this.summaryEl=this.button(overview,'',()=>this.switchWorkspaceMode('arrangement'),'mwb-assembly-selected-count');
       this.saveStateEl=this.el('span',overview,'mwb-assembly-save-state');
@@ -11345,6 +11371,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.sourceStateEl=this.el('span',overview,'mwb-assembly-save-state mwb-assembly-source-state');
       this.statusEl = this.el('div', overview, 'mwb-assembly-status', '请配置目录后刷新素材。');
       this.statusEl.setAttribute('role','status'); this.statusEl.setAttribute('aria-live','polite');
+      this.cancelScanButton=this.button(overview,'取消扫描',()=>this.scanController?.abort());
+      this.cancelScanButton.hidden=!this.scanBusy;
       this.paneNav=this.el('nav',this.root,'mwb-assembly-pane-nav');this.paneNav.setAttribute('aria-label','选材面板');
       for(const [pane,label] of [['filters','筛选'],['library','选材']]){
         const button=this.button(this.paneNav,label,()=>this.switchPane(pane));button.dataset.pane=pane;
@@ -12703,9 +12731,10 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       } catch(error){
         if(current()){
           const shownCache=this.indexState==='cached';
-          this.indexState='error';
+          const cancelled=controller.signal.aborted;
+          this.indexState=cancelled?'unread':'error';
           if(shownCache){this.index=baseline;this.refreshIndexDisplay();}
-          this.setStatus('素材核对未完成：'+errorText(error),true);
+          this.setStatus(cancelled?'已取消本次扫描，可点击“刷新素材”重试。':'素材核对未完成：'+errorText(error),!cancelled);
         }
       } finally{
         checking=false;

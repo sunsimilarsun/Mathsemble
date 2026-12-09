@@ -1,0 +1,30 @@
+body.mathsemble-mobile-active .mwb-assembly-arrangement-entry-header > button,
+body.mathsemble-mobile-active .mwb-assembly-order-close,
+body.mathsemble-mobile-active .mwb-presentation-nav button {
+  min-width: 44px;
+  min-height: 44px;
+}
+body.mathsemble-mobile-active .mwb-assembly-arrangement-entry-header {
+  display: flex;
+  flex-wrap: wrap;
+}
+body.mathsemble-mobile-active .mwb-presentation-body {
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+body.mathsemble-mobile-active .mwb-presentation-body img {
+  max-width: 100%;
+  height: auto;
+}
+body.mathsemble-mobile-active .mwb-presentation-header {
+  padding-inline-end: 36px;
+}
+@media (max-width: 600px) {
+  body.mathsemble-mobile-active .mwb-presentation-body {
+    padding: 12px 4px 24px;
+  }
+}
+body.mathsemble-mobile-active .mwb-assembly-toolbar {
+  flex-wrap: wrap;
+}
+

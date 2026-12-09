@@ -41,6 +41,11 @@ jobs:
           test ! -e main.js
           test -s src/plugin.js
       - run: npm run check
+      - name: Build and test the Android artifact without Node host APIs
+        run: |
+          npm --prefix mobile ci
+          npm --prefix mobile run build
+          npm --prefix mobile test
       - name: Ensure release code was committed from source
         run: git diff --exit-code -- src/plugin.js main.js
       - name: Attest JavaScript build provenance (main branch)

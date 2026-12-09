@@ -86,7 +86,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         } catch (error) { this.notice('无法恢复旧编排：' + errorText(error)); }
       }
       if(['library','arrangement'].includes(state?.workspaceMode))this.workspaceMode=state.workspaceMode;
-      if(state?.usageFilter&&typeof state.usageFilter==='object'){
+      if(usageService&&state?.usageFilter&&typeof state.usageFilter==='object'){
         const raw=state.usageFilter;
         this.usageFilter={classId:typeof raw.classId==='string'?raw.classId.slice(0,200):'',courseId:typeof raw.courseId==='string'?raw.courseId.slice(0,200):'',
           mode:['all','unused','taught-not-assigned'].includes(raw.mode)?raw.mode:'all',days:Number.isSafeInteger(raw.days)&&raw.days>0&&raw.days<=36500?raw.days:30};
@@ -416,6 +416,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         this.sourceStateEl.classList.toggle('is-dirty',attention);
       }
       for(const button of this.primaryButtons||[])button.disabled=this.actionBusy||this.scanBusy;
+      if(this.cancelScanButton)this.cancelScanButton.hidden=!this.scanBusy;
       if (this.undoButton) {
         this.undoButton.disabled = !this.undoStep || this.actionBusy || this.scanBusy;
         this.undoButton.title = this.undoStep ? '撤销' + this.undoStep.label : '当前没有可撤销的编排编辑';
@@ -635,11 +636,12 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       save.title=planSaveHint;
       this.undoButton = this.button(primary,'撤销上一步',()=>this.undoLastEdit());
       this.undoButton.dataset.action = 'undo-arrangement';
-      const pdf=this.button(primary, '预览 A4', () => this.runAction('准备临时 A4 预览', async () => {
+      const pdf=service.preview ? this.button(primary, '预览 A4', () => this.runAction('准备临时 A4 预览', async () => {
         await service.preview(core.validatePlan(this.plan), this.index,this.bindPreviewContext());
         this.setStatus('临时 A4 预览已打开。需要 Markdown 时，请在方案操作中保存讲义。');
-      }),'mod-cta');
-      pdf.title='按当前编排预览并导出 PDF 或 HTML。';
+      }),'mod-cta') : null;
+      if(pdf)pdf.title='按当前编排预览并导出 PDF 或 HTML。';
+      const present=!pdf && openPresentation ? this.button(primary,'逐题投影',()=>openPresentation(this),'mod-cta') : null;
       const menu=this.el('details',primary,'mwb-assembly-plan-menu');
       this.planMenu=menu;
       this.el('summary',menu,'','方案操作');
@@ -650,7 +652,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const menuActions=this.el('div',menuBody,'mwb-assembly-menu-actions');
       if(openUsage)this.button(menuActions,'实际使用账本',()=>openUsage(this));
       if(openLibrary)this.button(menuActions,'题库诊断与入库',()=>openLibrary(this));
-      if(openPresentation)this.button(menuActions,'逐题投影',()=>openPresentation(this));
+      if(openPresentation&&!present)this.button(menuActions,'逐题投影',()=>openPresentation(this));
+      if(!pdf)this.el('p',menuBody,'mwb-assembly-muted','保存方案后，可在电脑上打开同一方案导出 A4 学生卷和教师卷。');
       this.button(menuActions, '新建', () => {
         if (this.actionBusy || !this.confirmDiscard('new','新建')) return;
         this.plan = core.createPlan(); this.planPath = null; this.dirty = false; this.pendingBlueprintRun=null;this.undoStep=null;
@@ -674,7 +677,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       menu.addEventListener('toggle',()=>this.resizePlanMenu());
       const MenuObserver=this.contentEl.ownerDocument.defaultView?.ResizeObserver;
       if(MenuObserver){this.planMenuObserver=new MenuObserver(()=>this.resizePlanMenu());this.planMenuObserver.observe(this.root);}
-      this.primaryButtons=[save,pdf];
+      this.primaryButtons=[save,pdf,present].filter(Boolean);
       const overview=this.el('div',this.root,'mwb-assembly-overview');
       this.summaryEl=this.button(overview,'',()=>this.switchWorkspaceMode('arrangement'),'mwb-assembly-selected-count');
       this.saveStateEl=this.el('span',overview,'mwb-assembly-save-state');
@@ -682,6 +685,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.sourceStateEl=this.el('span',overview,'mwb-assembly-save-state mwb-assembly-source-state');
       this.statusEl = this.el('div', overview, 'mwb-assembly-status', '请配置目录后刷新素材。');
       this.statusEl.setAttribute('role','status'); this.statusEl.setAttribute('aria-live','polite');
+      this.cancelScanButton=this.button(overview,'取消扫描',()=>this.scanController?.abort());
+      this.cancelScanButton.hidden=!this.scanBusy;
       this.paneNav=this.el('nav',this.root,'mwb-assembly-pane-nav');this.paneNav.setAttribute('aria-label','选材面板');
       for(const [pane,label] of [['filters','筛选'],['library','选材']]){
         const button=this.button(this.paneNav,label,()=>this.switchPane(pane));button.dataset.pane=pane;
@@ -2040,9 +2045,10 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       } catch(error){
         if(current()){
           const shownCache=this.indexState==='cached';
-          this.indexState='error';
+          const cancelled=controller.signal.aborted;
+          this.indexState=cancelled?'unread':'error';
           if(shownCache){this.index=baseline;this.refreshIndexDisplay();}
-          this.setStatus('素材核对未完成：'+errorText(error),true);
+          this.setStatus(cancelled?'已取消本次扫描，可点击“刷新素材”重试。':'素材核对未完成：'+errorText(error),!cancelled);
         }
       } finally{
         checking=false;
