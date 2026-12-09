@@ -2,9 +2,9 @@
 
 Mathsemble 是 Obsidian 桌面端数学教学插件，用一份 Markdown 制作讲义、题卡和试卷，预览并导出 A4 学生版／教师版 PDF、打印稿及 HTML。
 
-此分支另含 **Mathsemble Mobile** Android 试点包。手机和平板可选题、编排、逐题展示和保存方案，Windows 可重开同一方案导出师生卷。两个插件使用独立安装目录。[Android 安装与使用](mobile/README.md)
+此分支基于教学库定制版 `0.7.1-sum002.3`，另含 **Mathsemble Mobile 0.1.0** Android 试点包。已在 TB321FU 平板完成选题、编排、逐题展示和保存，并在 Windows 接续导出学生卷与教师卷。手机真机验收待补。两个插件使用独立安装目录。[Android 安装与使用](mobile/README.md) · [试点验收记录](docs/ANDROID_M0_M3_ACCEPTANCE.md)
 
-**当前版本为 0.7.1。** 修复 TikZ 渐变图在 A4 预览和 PDF 导出中的越界误报，调整讲义题号与所选字段的位置，支持自动简写较长的题目来源。[下载 0.7.1](https://github.com/sunsimilarsun/Mathsemble/releases/tag/0.7.1) · [发布与升级说明](docs/RELEASE_NOTES_0.7.1.md)
+**桌面公开基线为 0.7.1。** 修复 TikZ 渐变图在 A4 预览和 PDF 导出中的越界误报，调整讲义题号与所选字段的位置，支持自动简写较长的题目来源。[下载 0.7.1](https://github.com/sunsimilarsun/Mathsemble/releases/tag/0.7.1) · [发布与升级说明](docs/RELEASE_NOTES_0.7.1.md)
 
 ## 选材与编排
 
