@@ -211,8 +211,36 @@ export async function runCases() {
     const service=h.instance.assemblyService,path=await service.savePlan(view.plan);
     const session=service.createPlanSession(),loaded=await session.loadPlan(path);
     h.remove(path);await rejects(()=>session.savePlan(loaded,path),/删除|另存|不存在/);
-    ok(!h.nodes.has(path),'deleted plan reappeared');loaded.title='Recovered';
+    ok(!h.nodes.has(path),'deleted plan reappeared');
+    const restored=service.createPlanSession();
+    await rejects(()=>restored.savePlan(loaded,path),/删除|另存|不存在/);
+    ok(!h.nodes.has(path),'fresh session recreated a deleted workspace path');
+    loaded.title='Recovered';
     const copy=await session.savePlan(loaded);ok(h.nodes.has(copy)&&copy!==path,'new plan copy');
+  });
+  await run('unknown identity from an unreadable neighboring card blocks formal output until resolved',{},async h=>{
+    h.addCard('A',{},'KNOWN_STEM');
+    const duplicate=h.addCard('B',{id:'A'},'OTHER_STEM');
+    const read=h.app.vault.read;
+    let unavailable=true;
+    h.app.vault.read=async node=>{
+      if(unavailable && node===duplicate) throw Error('device file temporarily unavailable');
+      return read(node);
+    };
+    const view=await h.open(),service=h.instance.assemblyService;
+    equal(view.index.items.map(item=>item.id),['A'],'healthy card can be browsed');
+    ok(view.index.issues.some(row=>row.code==='read-error' && row.path===duplicate.path),'missing read diagnostic');
+    view.add(view.index.items[0]);
+    await rejects(()=>service.compile(view.plan,view.index),/题库\/B\.md/);
+    await rejects(()=>service.exportMarkdown(view.plan,view.index),/题库\/B\.md/);
+    ok(![...h.nodes.keys()].some(path=>path.startsWith('Mathsemble/讲义/') && path.endsWith('.md')),'incomplete output was written');
+    unavailable=false;
+    await rejects(()=>service.compile(view.plan,view.index),/身份冲突|重复/);
+    h.remove(duplicate.path);
+    const prepared=await service.compile(view.plan,view.index);
+    ok(prepared.markdown.includes('KNOWN_STEM') && !prepared.markdown.includes('OTHER_STEM'),'recovered compilation');
+    const saved=await service.exportMarkdown(view.plan,view.index);
+    ok(h.nodes.get(saved).content.includes('![[题库/A.md]]'),'recovered Markdown');
   });
   await run('presentation clears private answers when advancing and closes on backgrounding',{},async h=>{
     h.addCard('A',{},'FIRST ?{PRIVATE_SENTINEL_A}。'); h.addCard('B',{},'SECOND ?{PRIVATE_SENTINEL_B}。');
