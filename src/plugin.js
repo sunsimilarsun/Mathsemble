@@ -6216,6 +6216,12 @@ function diagnoseParents(items,ids,issues) {
   }
 }
 
+
+function relatedFamilies(item) {
+  const extra=item.metadata?.related_family_ids;
+  if(!Array.isArray(extra))return [item.familyId];
+  return [...new Set([item.familyId,...extra.filter(v=>typeof v==='string'&&/^FAM-\d{4}-\d{2}$/.test(v))])];
+}
 function familyGroups(index) {
   const groups=new Map();let unclassifiedCount=0,invalidCount=0;
   for (const item of index?.items || []) {
@@ -6223,11 +6229,13 @@ function familyGroups(index) {
     const family=normalizeFamilyMetadata(item.metadata);
     if (!family.familyValid) {invalidCount++;continue;}
     if (!family.familyId) {unclassifiedCount++;continue;}
-    if (!groups.has(family.familyId)) groups.set(family.familyId,{familyId:family.familyId,count:0,memberKeys:[],tiers:{},roles:{},questionTypes:{}});
-    const group=groups.get(family.familyId);group.count++;group.memberKeys.push(item.key);
+    for (const familyId of relatedFamilies(item)) {
+    if (!groups.has(familyId)) groups.set(familyId,{familyId,count:0,memberKeys:[],tiers:{},roles:{},questionTypes:{}});
+    const group=groups.get(familyId);group.count++;group.memberKeys.push(item.key);
     const count=(values,key)=>{if(key)Object.defineProperty(values,key,{value:(Object.hasOwn(values,key)?values[key]:0)+1,enumerable:true,writable:true,configurable:true});};
     for (const tier of item.tiers || []) count(group.tiers,tier);
-    count(group.roles,item.role);count(group.questionTypes,item.questionType);
+    for (const role of item.roles || [item.role]) count(group.roles,role);count(group.questionTypes,item.questionType);
+    }
   }
   return {groups:[...groups.values()].sort((a,b)=>a.familyId<b.familyId?-1:a.familyId>b.familyId?1:0)
     .map(group=>({...group,memberKeys:group.memberKeys.sort()})),unclassifiedCount,invalidCount};
@@ -6272,7 +6280,7 @@ function normalizeTiers(metadata, kind) {
   // A question has one level; a whole knowledge note can cover several levels.
   // An explicitly empty field must not resurrect an obsolete `level` value.
   const raw = Object.hasOwn(metadata,'teaching_tier') ? metadata.teaching_tier : metadata.level;
-  const values = kind === 'knowledge' ? list(raw) : [text(raw)].filter(Boolean);
+  const values = kind === 'knowledge' ? list(raw) : [...list(raw),...list(metadata.teaching_tiers)];
   return TIERS.filter(tier => values.includes(tier));
 }
 
@@ -6326,6 +6334,22 @@ function knowledgeCandidates(reference, sourcePath, lookup, subject) {
 
 // Recognize numbered chapters even when the scan starts inside one. For a
 // custom, unnumbered bank, the two folders below its root are chapter/section.
+function normalizeStageTierContexts(metadata, stages) {
+  const entries = metadata.teaching_contexts;
+  if (!Array.isArray(entries) || !entries.length || entries.length > 32) return [];
+  const normalized = [];
+  const keys = new Set();
+  for (const row of entries) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return [];
+    const stage = text(row.stage), tier = text(row.tier);
+    if (!stages.includes(stage) || !TIERS.includes(tier)) return [];
+    const key = stage + '\x00' + tier;
+    if (!keys.has(key)) { keys.add(key); normalized.push({stage,tier}); }
+  }
+  if (stages.some(stage => !normalized.some(row => row.stage === stage))) return [];
+  return normalized;
+}
+
 function questionScope(path, metadata, questionRoots) {
   const folders = path.split('/').slice(0, -1);
   const explicitChapter = folders.findLastIndex(name =>
@@ -6345,7 +6369,8 @@ function questionScope(path, metadata, questionRoots) {
     text(metadata.chapter_id) || folderLabel(chapterFolder);
   const section = text(metadata.section) || text(metadata.section_name) || text(metadata.小节) ||
     text(metadata.section_id) || (folderLabel(chapterFolder) && folderLabel(sectionFolder));
-  return {chapter, section, teachingStages:normalizeTeachingStages(metadata.教学阶段)};
+  const teachingStages = normalizeTeachingStages(metadata.教学阶段);
+  return {chapter, section, teachingStages, stageTierContexts:normalizeStageTierContexts(metadata, teachingStages)};
 }
 
 function buildIndex(records, {questionRoots = []} = {}) {
@@ -6365,9 +6390,12 @@ function buildIndex(records, {questionRoots = []} = {}) {
     paths.add(path);
     const metadata = record.metadata && typeof record.metadata === 'object' && !Array.isArray(record.metadata)
       ? {...record.metadata} : {};
-    const id = text(metadata.id), tiers = normalizeTiers(metadata,record.kind);
+    const id = text(metadata.id);
+    const question = record.kind === 'question' ? questionScope(path,metadata,roots) : {};
+    const contexts = question.stageTierContexts;
+    const tiers = contexts?.length ? TIERS.filter(tier => contexts.some(row => row.tier === tier)) : normalizeTiers(metadata,record.kind);
     const item = {key:'path:' + path, id, path, kind:record.kind,...normalizeFamilyMetadata(metadata),
-      ...(record.kind === 'question' ? questionScope(path, metadata, roots) : {}),
+      ...question,
       title:text(metadata.title) || basename(path), markdown:record.markdown, metadata,
       aliases:labels(metadata.aliases), knowledgeNodes:labels(metadata.knowledge_nodes),
       subject:text(metadata.subject), questionType:text(metadata.question_type || metadata.type),
@@ -6375,6 +6403,7 @@ function buildIndex(records, {questionRoots = []} = {}) {
         Number.isInteger(Number(metadata.difficulty)) && Number(metadata.difficulty) >= 1 && Number(metadata.difficulty) <= 5
         ? Number(metadata.difficulty) : null,
       tiers, tier:tiers.join(' / '), role:normalizeRole(metadata.role || metadata.teaching_role),
+      roles:[...new Set([...list(metadata.roles),...list(metadata.role || metadata.teaching_role)].map(normalizeRole))],
       methods:labels(metadata.methods), source:text(metadata.source), fingerprint:fingerprint(record.markdown)};
     items.push(item);
     if (id) { if (!ids.has(id)) ids.set(id, []); ids.get(id).push(item); }
@@ -6439,14 +6468,18 @@ function filterItems(index, filters = {}) {
   const chapters = list(filters.chapter), sections = list(filters.section), stages = list(filters.teachingStage);
   return items.filter(item => {
     if (filters.kind !== 'knowledge' &&
-      ((chapters.length && !chapters.includes(item.chapter)) || (sections.length && !sections.includes(item.section)))) return false;
-    if (filters.kind !== 'knowledge' && stages.length && !item.teachingStages?.some(stage => stages.includes(stage))) return false;
+      ((chapters.length && !chapters.includes(item.chapter)) || (sections.length && !sections.some(section=>section===item.section || (item.kind==='question' && Array.isArray(item.metadata?.related_section_names) && item.metadata.related_section_names.includes(section)))))) return false;
+    const contextual = filters.kind !== 'knowledge' && item.kind === 'question' && !!item.stageTierContexts?.length;
+    if (contextual) {
+      if ((stages.length || tiers.size) && !item.stageTierContexts.some(row =>
+        (!stages.length || stages.includes(row.stage)) && (!tiers.size || tiers.has(fold(row.tier))))) return false;
+    } else if (filters.kind !== 'knowledge' && stages.length && !item.teachingStages?.some(stage => stages.includes(stage))) return false;
     if (familyIds.length && (item.kind!=='question' || item.familyState!=='classified' ||
-      !familyIds.some(value=>typeof value==='string'&&value.trim()===item.familyId))) return false;
+      !familyIds.some(value=>typeof value==='string'&&relatedFamilies(item).includes(value.trim())))) return false;
     if (familyStates.length && (item.kind!=='question' || !familyStates.includes(item.familyState))) return false;
     if ((kinds.size && !kinds.has(fold(item.kind))) || (subjects.size && !subjects.has(fold(item.subject))) ||
       (types.size && !types.has(fold(item.questionType))) || (difficulty.size && !difficulty.has(fold(item.difficulty))) ||
-      (tiers.size && !item.tiers.some(tier => tiers.has(fold(tier)))) || (roles.size && !roles.has(fold(item.role))) ||
+      (!contextual && tiers.size && !item.tiers.some(tier => tiers.has(fold(tier)))) || (roles.size && !item.roles.some(role => roles.has(fold(role)))) ||
       (methodTargets.size && !item.methods.some(value => methodTargets.has(fold(parseKnowledgeRef(value).target))))) return false;
     if (sources.length && !sources.some(value => fold(item.source).includes(value))) return false;
     if (matchesKnowledge && !matchesKnowledge(item)) return false;
@@ -6503,7 +6536,13 @@ function addSelectedQuestions(plan, index, filters, selected) {
       throw new Error('候选题来源或筛选条件已变化，请重新生成候选');
     return matches[0];
   });
-  for (const item of current) next = addItem(next,item);
+  const requestedRoles = list(filters.role).map(normalizeRole);
+  for (const item of current) {
+    next = addItem(next,item);
+    if ((item.roles || []).length > 1 && requestedRoles.length === 1 && item.roles.includes(requestedRoles[0])) {
+      next.entries[next.entries.length - 1].role = requestedRoles[0];
+    }
+  }
   return next;
 }
 
@@ -6737,7 +6776,7 @@ function resolvePlan(plan,index) {
 
 module.exports={questionTypeLabels,buildIndex,filterItems,selectQuestions,addSelectedQuestions,createPlan,addItem,addSection,removeEntry,moveEntry,getSections,moveSection,updateEntry,
   resolvePlan,validatePlan,defaultCourse,defaultOutputSettings,validateCourse,validateOutputSettings,
-  TEACHING_STAGES,normalizeTeachingStages,normalizeRole,normalizeFamilyMetadata,familyGroups,parseKnowledgeRef,fingerprint,
+  TEACHING_STAGES,normalizeTeachingStages,normalizeRole,normalizeFamilyMetadata,familyGroups,relatedFamilies,parseKnowledgeRef,fingerprint,
   splitFrontmatter:fragments.splitFrontmatter,
   validateScore:fragments.validateScore,validateFragmentRef:fragments.validateFragmentRef,
   listFragments:fragments.listFragments,resolveFragment:fragments.resolveFragment};
@@ -7418,7 +7457,7 @@ const mwbAssemblyBlueprint = (() => { const module = {exports:{}};
 const ALGORITHM = 'blueprint-maxflow-v1';
 const MAX_ENTRIES = 1000, MAX_ROWS = 64;
 const FORBIDDEN = new Set(['__proto__','prototype','constructor']);
-const FILTERS = ['query','subject','questionType','difficulty','tier','role','method','source','knowledge'];
+const FILTERS = ['query','subject','questionType','difficulty','tier','role','method','source','knowledge','familyId'];
 const compare = (a,b) => a < b ? -1 : a > b ? 1 : 0;
 const error = (code,message,issues) => Object.assign(new Error(message),{code,...(issues ? {issues} : {})});
 const issue = (code,message,extra={}) => ({code,message,...extra});
@@ -7460,6 +7499,7 @@ function normalizeFilters(raw) {
   fields(raw,[],FILTERS,'筛选条件');const result={query:''};
   for(const name of FILTERS) {
     if(name==='query'){if(Object.hasOwn(raw,name))result.query=string(raw.query,'搜索文字',2000,true).trim();continue;}
+    if(name==='familyId'&&!Object.hasOwn(raw,name))continue;
     const input=raw[name]===undefined?[]:Array.isArray(raw[name])?raw[name]:[raw[name]];
     if(input.length>128)throw error('BLUEPRINT_INVALID','同维度筛选最多 128 项');
     const values=[];
@@ -7520,7 +7560,7 @@ function validateAllocation(raw) {
 }
 function family(item,core) {
   const {familyId,familyValid}=core.normalizeFamilyMetadata(item.metadata);
-  return {familyId,familyValid};
+  return {familyId,familyValid,familyIds:core.relatedFamilies(item).filter(Boolean)};
 }
 const identity = item => item.id?'id:'+item.id:'path:'+item.path;
 const sameSource = (a,b) => a.sourceId===b.sourceId&&a.sourcePath===b.sourcePath&&a.sourceFingerprint===b.sourceFingerprint;
@@ -7567,7 +7607,7 @@ function createBlueprintEngine({core}={}) {
       if(value.status==='ok'&&value.item) {
         const item={...sourceOf(value.item),key:identity(value.item),...family(value.item,core)};planItems.set(value.entry.entryId,item);
         if(cap!==null&&!item.familyValid)conflicts.push(issue('PLAN_FAMILY_INVALID','已有题的题族字段无效',{entryId:value.entry.entryId}));
-        if(item.familyValid&&item.familyId)baseFamilies.set(item.familyId,(baseFamilies.get(item.familyId)||0)+1);
+        if(item.familyValid)for(const id of item.familyIds)baseFamilies.set(id,(baseFamilies.get(id)||0)+1);
       }
     }
     if(cap!==null)for(const [familyId,count]of baseFamilies)if(count>cap)conflicts.push(issue('PLAN_FAMILY_LIMIT','已有方案已超过题族上限',{familyId,count,limit:cap}));
@@ -7595,7 +7635,7 @@ function createBlueprintEngine({core}={}) {
     const added=slots.length-fixed.filter(lock=>lock.origin==='plan').length;
     if(current.entries.length+added>MAX_ENTRIES)conflicts.push(issue('PLAN_CAPACITY_EXCEEDED','完整配额超过方案剩余容量',{current:current.entries.length,added,limit:MAX_ENTRIES}));
     const fixedFamilies=new Map(baseFamilies);
-    if(cap!==null)for(const lock of fixed.filter(lock=>lock.origin==='candidate')){const item=candidateMap.get(lock.sourceId?'id:'+lock.sourceId:'path:'+lock.sourcePath);if(item?.familyId)fixedFamilies.set(item.familyId,(fixedFamilies.get(item.familyId)||0)+1);}
+    if(cap!==null)for(const lock of fixed.filter(lock=>lock.origin==='candidate')){const item=candidateMap.get(lock.sourceId?'id:'+lock.sourceId:'path:'+lock.sourcePath);for(const id of item?.familyIds||[])fixedFamilies.set(id,(fixedFamilies.get(id)||0)+1);}
     if(cap!==null)for(const [familyId,count]of fixedFamilies)if(count>cap)conflicts.push(issue('LOCK_FAMILY_LIMIT','锁定题与已有方案合计超过题族上限',{familyId,count,limit:cap}));
     if(conflicts.length)return {status:'conflict',issues:[...conflicts,...issues]};
     const context=JSON.stringify({algorithmVersion:ALGORITHM,plan:current,blueprint:bp,locks:fixed,excludedKeys:excludedList,
@@ -7619,7 +7659,7 @@ function createBlueprintEngine({core}={}) {
       } else {
         const item=state.candidateMap.get(value.sourceId?'id:'+value.sourceId:'path:'+value.sourcePath);
         if(!item||!sameSource(value,sourceOf(item))||!item.rowIds.includes(value.rowId))throw error('BLUEPRINT_STALE','候选来源或行条件已变化');
-        if(item.familyId)families.set(item.familyId,(families.get(item.familyId)||0)+1);
+        for(const id of item.familyIds)families.set(id,(families.get(id)||0)+1);
       }
     }
     if(state.blueprint.constraints.maxPerFamily!==null)for(const count of families.values())if(count>state.blueprint.constraints.maxPerFamily)throw error('BLUEPRINT_STALE','候选超过全局题族上限');
@@ -7633,7 +7673,7 @@ function createBlueprintEngine({core}={}) {
       const selected=status==='complete'?verifyAssignments(state,values):[];
       const stats=state.blueprint.rows.map(row=>{const assigned=status==='complete'?selected.filter(item=>item.rowId===row.rowId).length:(rowCounts.get(row.rowId)||0);return {rowId:row.rowId,requested:row.count,
         locked:state.locks.filter(item=>item.rowId===row.rowId).length,available:state.candidates.filter(item=>item.rowIds.includes(row.rowId)).length+state.locks.filter(item=>item.origin==='plan'&&item.rowId===row.rowId).length,assigned,missing:row.count-assigned};});
-      const counts=new Map(state.baseFamilies);for(const value of selected.filter(item=>item.origin==='candidate')){const item=state.candidateMap.get(value.sourceId?'id:'+value.sourceId:'path:'+value.sourcePath);if(item?.familyId)counts.set(item.familyId,(counts.get(item.familyId)||0)+1);}
+      const counts=new Map(state.baseFamilies);for(const value of selected.filter(item=>item.origin==='candidate')){const item=state.candidateMap.get(value.sourceId?'id:'+value.sourceId:'path:'+value.sourcePath);for(const id of item?.familyIds||[])counts.set(id,(counts.get(id)||0)+1);}
       return {schemaVersion:1,algorithmVersion:ALGORITHM,status,seed,context:state.context,locks:jsonData(state.locks),assignments:selected,rowStats:stats,
         familyStats:[...counts].sort((a,b)=>compare(a[0],b[0])).map(([familyId,count])=>({familyId,count,limit:state.blueprint.constraints.maxPerFamily})),diagnostics:[...state.issues,...diagnostics]};
     };
@@ -7643,8 +7683,35 @@ function createBlueprintEngine({core}={}) {
       const fixedCounts=new Map();for(const value of fixed)fixedCounts.set(value.rowId,(fixedCounts.get(value.rowId)||0)+1);
       if(!free.length)return result('complete',fixed);
       const cap=state.blueprint.constraints.maxPerFamily,families=new Map(state.baseFamilies);
-      for(const value of fixed.filter(value=>value.origin==='candidate')){const item=state.candidateMap.get(value.sourceId?'id:'+value.sourceId:'path:'+value.sourcePath);if(item?.familyId)families.set(item.familyId,(families.get(item.familyId)||0)+1);}
+      for(const value of fixed.filter(value=>value.origin==='candidate')){const item=state.candidateMap.get(value.sourceId?'id:'+value.sourceId:'path:'+value.sourcePath);for(const id of item?.familyIds||[])families.set(id,(families.get(id)||0)+1);}
       const available=shuffle(state.candidates.filter(item=>!used.has(item.key)&&(!state.allowedKeys||state.allowedKeys.has(item.key))),rng);
+      // The single-family max-flow graph cannot enforce two simultaneous caps.
+      // With a multi-family item and a cap, use exact search with the same budget.
+      if(cap!==null&&available.some(item=>item.familyIds.length>1)) {
+        const byRow=new Map();
+        for(const rowId of demand.keys())byRow.set(rowId,[]);
+        for(const item of available)for(const rowId of item.rowIds)if(byRow.has(rowId)){
+          tick(); if(++edges>maxEdges)throw error('BUDGET','多题族分配超出边预算');
+          byRow.get(rowId).push(item);
+        }
+        const ranked=free.slice().sort((a,b)=>byRow.get(a.rowId).length-byRow.get(b.rowId).length||compare(a.slotId,b.slotId));
+        const take=[],seen=new Set(used);
+        function search(k) {
+          tick(); if(k===ranked.length)return true;
+          const slot=ranked[k];
+          for(const item of byRow.get(slot.rowId)){
+            tick(); if(seen.has(item.key)||item.familyIds.some(id=>(families.get(id)||0)>=cap))continue;
+            seen.add(item.key); take.push(asAssignment(slot,item));
+            for(const id of item.familyIds)families.set(id,(families.get(id)||0)+1);
+            if(search(k+1))return true;
+            for(const id of item.familyIds)families.set(id,families.get(id)-1);
+            take.pop(); seen.delete(item.key);
+          }
+          return false;
+        }
+        if(search(0))return result('complete',fixed.concat(take));
+        return result('infeasible',[],[issue('GLOBAL_QUOTA_SHORTFALL','无法满足多题族配额；未放宽上限',{operations,edges})],fixedCounts);
+      }
       const graph=[[],[]],source=0,sink=1,newNode=()=>{graph.push([]);return graph.length-1;};
       const add=(from,to,capacity)=>{tick();if(++edges>maxEdges)throw error('BUDGET','分配网络超出边预算');const forward={to,reverse:graph[to].length,capacity},reverse={to:from,reverse:graph[from].length,capacity:0};graph[from].push(forward);graph[to].push(reverse);return forward;};
       const rowNodes=new Map(),familyNodes=new Map(),chosen=[];
@@ -7689,9 +7756,11 @@ function createBlueprintEngine({core}={}) {
     if(!['row','same-family'].includes(mode))throw error('BLUEPRINT_INVALID','换题模式无效');
     const old=state.candidateMap.get(target.sourceId?'id:'+target.sourceId:'path:'+target.sourcePath);
     if(mode==='same-family'&&(!old?.familyValid||!old.familyId))return conflict('REPLACEMENT_FAMILY_UNKNOWN','未分类或题族字段无效，不能进行同族换题');
+    const rowFamilies=(state.blueprint.rows.find(r=>r.rowId===target.rowId)?.filters.familyId||[]).filter(id=>old?.familyIds.includes(id));
+    const targetFamily=rowFamilies.length===1?rowFamilies[0]:old?.familyId;
     if(candidateKey!==undefined)string(candidateKey,'指定候选',4608);
     const allowedKeys=new Set(state.candidates.filter(item=>item.key!==old.key&&item.rowIds.includes(target.rowId)&&
-      (mode!=='same-family'||item.familyValid&&item.familyId===old.familyId)&&(candidateKey===undefined||item.key===candidateKey)).map(item=>item.key));
+      (mode!=='same-family'||item.familyValid&&item.familyIds.includes(targetFamily))&&(candidateKey===undefined||item.key===candidateKey)).map(item=>item.key));
     if(candidateKey!==undefined&&!allowedKeys.has(candidateKey))return conflict('REPLACEMENT_FILTER_MISMATCH','指定替代题不符合原行或题族条件');
     return expose({...state,fixed:selected.filter(value=>value.slotId!==targetSlotId),allowedKeys,replacement:{targetSlotId,mode,previous:target}});
   }
@@ -7800,7 +7869,13 @@ function createFamilyEngine({core}={}) {
     for(const item of index.items) {paths.set(item.path,(paths.get(item.path)||0)+1);if(item.id)ids.set(item.id,(ids.get(item.id)||0)+1);}
     const safe=item=>item?.kind==='question'&&!item.identityConflict&&paths.get(item.path)===1&&(!item.id||ids.get(item.id)===1);
     if(target.status!=='ok'||!safe(target.item))return conflict('FAMILY_SOURCE_CHANGED','待换题来源缺失、冲突或已变化，请先核对来源',{sourceStatus:target.status});
+    const memberships=item=>core.relatedFamilies(item).filter(Boolean);
     const family=core.normalizeFamilyMetadata(target.item.metadata);
+    const requested=value=>(Array.isArray(value)?value:[value]).filter(x=>typeof x==='string'&&x.trim()).map(x=>x.trim());
+    const targetFamilies=memberships(target.item);
+    const rowFamily=[...new Set(requested(requiredFilters.familyId).filter(x=>targetFamilies.includes(x)))];
+    const selectedFamily=[...new Set(requested(currentFilters.familyId).filter(x=>targetFamilies.includes(x)))];
+    const targetFamily=rowFamily.length===1?rowFamily[0]:selectedFamily.length===1?selectedFamily[0]:family.familyId;
     if(sameFamily&&(!family.familyValid||!family.familyId))return conflict('FAMILY_UNKNOWN','待换题未分类或题族字段无效，不能推断同族关系');
     if(!family.familyValid)return conflict('FAMILY_FIELD_INVALID','待换题的题族字段无效，请先核对原文');
     const usedIds=new Set(),usedPaths=new Set(),counts=new Map(),familySources=[];
@@ -7813,13 +7888,13 @@ function createFamilyEngine({core}={}) {
       if(value.status==='ok') {
         const other=core.normalizeFamilyMetadata(value.item.metadata);
         if(maxPerFamily!==null&&!other.familyValid)return conflict('FAMILY_FIELD_INVALID','方案中其他题目的题族字段无效',{otherEntryId:value.entry.entryId});
-        if(other.familyValid&&other.familyId)counts.set(other.familyId,(counts.get(other.familyId)||0)+1);
-        if(maxPerFamily!==null)familySources.push({entryId:value.entry.entryId,...sourceOf(value.item),familyId:other.familyId});
+        if(other.familyValid)for(const id of memberships(value.item))counts.set(id,(counts.get(id)||0)+1);
+        if(maxPerFamily!==null)familySources.push({entryId:value.entry.entryId,...sourceOf(value.item),familyId:other.familyId,familyIds:memberships(value.item)});
       }
     }
     if(maxPerFamily!==null) {
       const withTarget=new Map(counts);
-      if(sameFamily)withTarget.set(family.familyId,(withTarget.get(family.familyId)||0)+1);
+      if(sameFamily)for(const id of targetFamilies)withTarget.set(id,(withTarget.get(id)||0)+1);
       for(const [familyId,count]of withTarget)if(count>maxPerFamily)
         return conflict('FAMILY_LIMIT','整个方案已超过题族上限，换题不能放宽约束',{familyId,count,limit:maxPerFamily});
     }
@@ -7831,15 +7906,15 @@ function createFamilyEngine({core}={}) {
       if(!safe(item)||identity(item)===identity(target.item)||usedPaths.has(item.path)||item.id&&usedIds.has(item.id)||
           !visible.has(item)||!required.has(item))continue;
       const other=core.normalizeFamilyMetadata(item.metadata);
-      if(!other.familyValid||sameFamily&&other.familyId!==family.familyId)continue;
+      if(!other.familyValid||sameFamily&&!memberships(item).includes(targetFamily))continue;
       // The target was removed from counts above. A cross-family candidate now
       // consumes one slot in its own family; unknown families stay independent.
-      if(maxPerFamily!==null&&other.familyId&&(counts.get(other.familyId)||0)+1>maxPerFamily)continue;
+      if(maxPerFamily!==null&&memberships(item).some(id=>(counts.get(id)||0)+1>maxPerFamily))continue;
       candidates.push({key:identity(item),id:item.id||'',path:item.path,fingerprint:item.fingerprint,title:item.title,role:item.role,
         familyId:other.familyId,subject:item.subject,questionType:item.questionType,difficulty:item.difficulty,tiers:[...(item.tiers||[])]});
     }
     candidates.sort((a,b)=>compare(a.key,b.key)||compare(a.path,b.path));
-    const context=JSON.stringify({algorithmVersion:sameFamily?ALGORITHM:CONSTRAINED_ALGORITHM,plan:current,entryId,target:{...sourceOf(target.item),familyId:family.familyId},
+    const context=JSON.stringify({algorithmVersion:sameFamily?ALGORITHM:CONSTRAINED_ALGORITHM,plan:current,entryId,target:{...sourceOf(target.item),familyId:targetFamily,familyIds:targetFamilies},
       filters:currentFilters,rowFilters:requiredFilters,maxPerFamily,locked,candidates,
       familySources:familySources.sort((a,b)=>compare(a.entryId,b.entryId))});
     return {status:'ready',candidates,context,issues:candidates.length?[]:[issue(sameFamily?'FAMILY_NO_CANDIDATES':'REPLACEMENT_NO_CANDIDATES',
@@ -11380,18 +11455,20 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if (item.kind==='knowledge') { nodeOrder.set(item.key,nodes.size);nodes.set(item.key,item); }
         for (const [key,values] of Object.entries(options)) {
           if ((key==='familyId'||key==='familyState') && item.kind!=='question') continue;
-          const raw=key==='knowledge'?item.knowledgeNodes:key==='tier'?item.tiers:
-            key==='method'?item.methods.map(value=>core.parseKnowledgeRef(value).target):item[key];
+          const raw=key==='knowledge'?item.knowledgeNodes:key==='tier'?item.tiers:key==='role'?item.roles:
+            key==='method'?item.methods.map(value=>core.parseKnowledgeRef(value).target):
+            key==='familyId'&&item.familyState==='classified'?core.relatedFamilies(item):item[key];
           for (const value of Array.isArray(raw)?raw:[raw])
             if (value!==null && value!==undefined && value!=='') values.add(String(value));
         }
         if (item.kind!=='question') continue;
-        if (item.familyState==='classified') familyCounts.set(item.familyId,(familyCounts.get(item.familyId)||0)+1);
+        if (item.familyState==='classified') for (const f of core.relatedFamilies(item)) familyCounts.set(f,(familyCounts.get(f)||0)+1);
         if (!item.chapter) continue;
         const nodeKeys=(item.knowledgeRefs||[]).flatMap(ref=>ref.nodeKeys || (ref.nodeKey?[ref.nodeKey]:[]));
         for (const subject of item.subject?['',item.subject]:['']) {
           const chapter=scope(scope(scopes,subject).children,item.chapter);
-          const destinations=item.section?[chapter,scope(chapter.children,item.section)]:[chapter];
+          const related=Array.isArray(item.metadata?.related_section_names)?item.metadata.related_section_names.filter(s=>typeof s==='string'&&s.trim()):[];
+          const destinations=[chapter,...[...new Set([item.section,...related].filter(Boolean))].map(s=>scope(chapter.children,s))];
           for (const destination of destinations) {
             for (const value of item.knowledgeNodes) destination.knowledge.add(value);
             for (const key of nodeKeys) destination.nodeKeys.add(key);
@@ -11727,7 +11804,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         firstTitle??=detail;
         const selected=this.selectedItem?.key===item.key;
         row.classList.toggle('is-selected',selected);detail.setAttribute('aria-pressed',String(selected));
-        const info=[item.subject,item.kind==='question'?(typeNames[item.questionType]||item.questionType):'整篇知识',item.difficulty?`难度 ${item.difficulty}`:'',item.tier,item.role].filter(Boolean);
+        const info=[item.subject,item.kind==='question'?(typeNames[item.questionType]||item.questionType):'整篇知识',item.difficulty?`难度 ${item.difficulty}`:'',item.tier,(item.roles || [item.role]).join(' / ')].filter(Boolean);
         const badges=this.el('div',row,'mwb-assembly-badges');
         for(const text of info)this.el('span',badges,'mwb-assembly-badge',text);
         const usage=this.usageStats.get(item.key);

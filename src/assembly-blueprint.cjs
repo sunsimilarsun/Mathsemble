@@ -5,7 +5,7 @@
 const ALGORITHM = 'blueprint-maxflow-v1';
 const MAX_ENTRIES = 1000, MAX_ROWS = 64;
 const FORBIDDEN = new Set(['__proto__','prototype','constructor']);
-const FILTERS = ['query','subject','questionType','difficulty','tier','role','method','source','knowledge'];
+const FILTERS = ['query','subject','questionType','difficulty','tier','role','method','source','knowledge','familyId'];
 const compare = (a,b) => a < b ? -1 : a > b ? 1 : 0;
 const error = (code,message,issues) => Object.assign(new Error(message),{code,...(issues ? {issues} : {})});
 const issue = (code,message,extra={}) => ({code,message,...extra});
@@ -47,6 +47,7 @@ function normalizeFilters(raw) {
   fields(raw,[],FILTERS,'筛选条件');const result={query:''};
   for(const name of FILTERS) {
     if(name==='query'){if(Object.hasOwn(raw,name))result.query=string(raw.query,'搜索文字',2000,true).trim();continue;}
+    if(name==='familyId'&&!Object.hasOwn(raw,name))continue;
     const input=raw[name]===undefined?[]:Array.isArray(raw[name])?raw[name]:[raw[name]];
     if(input.length>128)throw error('BLUEPRINT_INVALID','同维度筛选最多 128 项');
     const values=[];
@@ -107,7 +108,7 @@ function validateAllocation(raw) {
 }
 function family(item,core) {
   const {familyId,familyValid}=core.normalizeFamilyMetadata(item.metadata);
-  return {familyId,familyValid};
+  return {familyId,familyValid,familyIds:core.relatedFamilies(item).filter(Boolean)};
 }
 const identity = item => item.id?'id:'+item.id:'path:'+item.path;
 const sameSource = (a,b) => a.sourceId===b.sourceId&&a.sourcePath===b.sourcePath&&a.sourceFingerprint===b.sourceFingerprint;
@@ -154,7 +155,7 @@ function createBlueprintEngine({core}={}) {
       if(value.status==='ok'&&value.item) {
         const item={...sourceOf(value.item),key:identity(value.item),...family(value.item,core)};planItems.set(value.entry.entryId,item);
         if(cap!==null&&!item.familyValid)conflicts.push(issue('PLAN_FAMILY_INVALID','已有题的题族字段无效',{entryId:value.entry.entryId}));
-        if(item.familyValid&&item.familyId)baseFamilies.set(item.familyId,(baseFamilies.get(item.familyId)||0)+1);
+        if(item.familyValid)for(const id of item.familyIds)baseFamilies.set(id,(baseFamilies.get(id)||0)+1);
       }
     }
     if(cap!==null)for(const [familyId,count]of baseFamilies)if(count>cap)conflicts.push(issue('PLAN_FAMILY_LIMIT','已有方案已超过题族上限',{familyId,count,limit:cap}));
@@ -182,7 +183,7 @@ function createBlueprintEngine({core}={}) {
     const added=slots.length-fixed.filter(lock=>lock.origin==='plan').length;
     if(current.entries.length+added>MAX_ENTRIES)conflicts.push(issue('PLAN_CAPACITY_EXCEEDED','完整配额超过方案剩余容量',{current:current.entries.length,added,limit:MAX_ENTRIES}));
     const fixedFamilies=new Map(baseFamilies);
-    if(cap!==null)for(const lock of fixed.filter(lock=>lock.origin==='candidate')){const item=candidateMap.get(lock.sourceId?'id:'+lock.sourceId:'path:'+lock.sourcePath);if(item?.familyId)fixedFamilies.set(item.familyId,(fixedFamilies.get(item.familyId)||0)+1);}
+    if(cap!==null)for(const lock of fixed.filter(lock=>lock.origin==='candidate')){const item=candidateMap.get(lock.sourceId?'id:'+lock.sourceId:'path:'+lock.sourcePath);for(const id of item?.familyIds||[])fixedFamilies.set(id,(fixedFamilies.get(id)||0)+1);}
     if(cap!==null)for(const [familyId,count]of fixedFamilies)if(count>cap)conflicts.push(issue('LOCK_FAMILY_LIMIT','锁定题与已有方案合计超过题族上限',{familyId,count,limit:cap}));
     if(conflicts.length)return {status:'conflict',issues:[...conflicts,...issues]};
     const context=JSON.stringify({algorithmVersion:ALGORITHM,plan:current,blueprint:bp,locks:fixed,excludedKeys:excludedList,
@@ -206,7 +207,7 @@ function createBlueprintEngine({core}={}) {
       } else {
         const item=state.candidateMap.get(value.sourceId?'id:'+value.sourceId:'path:'+value.sourcePath);
         if(!item||!sameSource(value,sourceOf(item))||!item.rowIds.includes(value.rowId))throw error('BLUEPRINT_STALE','候选来源或行条件已变化');
-        if(item.familyId)families.set(item.familyId,(families.get(item.familyId)||0)+1);
+        for(const id of item.familyIds)families.set(id,(families.get(id)||0)+1);
       }
     }
     if(state.blueprint.constraints.maxPerFamily!==null)for(const count of families.values())if(count>state.blueprint.constraints.maxPerFamily)throw error('BLUEPRINT_STALE','候选超过全局题族上限');
@@ -220,7 +221,7 @@ function createBlueprintEngine({core}={}) {
       const selected=status==='complete'?verifyAssignments(state,values):[];
       const stats=state.blueprint.rows.map(row=>{const assigned=status==='complete'?selected.filter(item=>item.rowId===row.rowId).length:(rowCounts.get(row.rowId)||0);return {rowId:row.rowId,requested:row.count,
         locked:state.locks.filter(item=>item.rowId===row.rowId).length,available:state.candidates.filter(item=>item.rowIds.includes(row.rowId)).length+state.locks.filter(item=>item.origin==='plan'&&item.rowId===row.rowId).length,assigned,missing:row.count-assigned};});
-      const counts=new Map(state.baseFamilies);for(const value of selected.filter(item=>item.origin==='candidate')){const item=state.candidateMap.get(value.sourceId?'id:'+value.sourceId:'path:'+value.sourcePath);if(item?.familyId)counts.set(item.familyId,(counts.get(item.familyId)||0)+1);}
+      const counts=new Map(state.baseFamilies);for(const value of selected.filter(item=>item.origin==='candidate')){const item=state.candidateMap.get(value.sourceId?'id:'+value.sourceId:'path:'+value.sourcePath);for(const id of item?.familyIds||[])counts.set(id,(counts.get(id)||0)+1);}
       return {schemaVersion:1,algorithmVersion:ALGORITHM,status,seed,context:state.context,locks:jsonData(state.locks),assignments:selected,rowStats:stats,
         familyStats:[...counts].sort((a,b)=>compare(a[0],b[0])).map(([familyId,count])=>({familyId,count,limit:state.blueprint.constraints.maxPerFamily})),diagnostics:[...state.issues,...diagnostics]};
     };
@@ -230,8 +231,35 @@ function createBlueprintEngine({core}={}) {
       const fixedCounts=new Map();for(const value of fixed)fixedCounts.set(value.rowId,(fixedCounts.get(value.rowId)||0)+1);
       if(!free.length)return result('complete',fixed);
       const cap=state.blueprint.constraints.maxPerFamily,families=new Map(state.baseFamilies);
-      for(const value of fixed.filter(value=>value.origin==='candidate')){const item=state.candidateMap.get(value.sourceId?'id:'+value.sourceId:'path:'+value.sourcePath);if(item?.familyId)families.set(item.familyId,(families.get(item.familyId)||0)+1);}
+      for(const value of fixed.filter(value=>value.origin==='candidate')){const item=state.candidateMap.get(value.sourceId?'id:'+value.sourceId:'path:'+value.sourcePath);for(const id of item?.familyIds||[])families.set(id,(families.get(id)||0)+1);}
       const available=shuffle(state.candidates.filter(item=>!used.has(item.key)&&(!state.allowedKeys||state.allowedKeys.has(item.key))),rng);
+      // The single-family max-flow graph cannot enforce two simultaneous caps.
+      // With a multi-family item and a cap, use exact search with the same budget.
+      if(cap!==null&&available.some(item=>item.familyIds.length>1)) {
+        const byRow=new Map();
+        for(const rowId of demand.keys())byRow.set(rowId,[]);
+        for(const item of available)for(const rowId of item.rowIds)if(byRow.has(rowId)){
+          tick(); if(++edges>maxEdges)throw error('BUDGET','多题族分配超出边预算');
+          byRow.get(rowId).push(item);
+        }
+        const ranked=free.slice().sort((a,b)=>byRow.get(a.rowId).length-byRow.get(b.rowId).length||compare(a.slotId,b.slotId));
+        const take=[],seen=new Set(used);
+        function search(k) {
+          tick(); if(k===ranked.length)return true;
+          const slot=ranked[k];
+          for(const item of byRow.get(slot.rowId)){
+            tick(); if(seen.has(item.key)||item.familyIds.some(id=>(families.get(id)||0)>=cap))continue;
+            seen.add(item.key); take.push(asAssignment(slot,item));
+            for(const id of item.familyIds)families.set(id,(families.get(id)||0)+1);
+            if(search(k+1))return true;
+            for(const id of item.familyIds)families.set(id,families.get(id)-1);
+            take.pop(); seen.delete(item.key);
+          }
+          return false;
+        }
+        if(search(0))return result('complete',fixed.concat(take));
+        return result('infeasible',[],[issue('GLOBAL_QUOTA_SHORTFALL','无法满足多题族配额；未放宽上限',{operations,edges})],fixedCounts);
+      }
       const graph=[[],[]],source=0,sink=1,newNode=()=>{graph.push([]);return graph.length-1;};
       const add=(from,to,capacity)=>{tick();if(++edges>maxEdges)throw error('BUDGET','分配网络超出边预算');const forward={to,reverse:graph[to].length,capacity},reverse={to:from,reverse:graph[from].length,capacity:0};graph[from].push(forward);graph[to].push(reverse);return forward;};
       const rowNodes=new Map(),familyNodes=new Map(),chosen=[];
@@ -276,9 +304,11 @@ function createBlueprintEngine({core}={}) {
     if(!['row','same-family'].includes(mode))throw error('BLUEPRINT_INVALID','换题模式无效');
     const old=state.candidateMap.get(target.sourceId?'id:'+target.sourceId:'path:'+target.sourcePath);
     if(mode==='same-family'&&(!old?.familyValid||!old.familyId))return conflict('REPLACEMENT_FAMILY_UNKNOWN','未分类或题族字段无效，不能进行同族换题');
+    const rowFamilies=(state.blueprint.rows.find(r=>r.rowId===target.rowId)?.filters.familyId||[]).filter(id=>old?.familyIds.includes(id));
+    const targetFamily=rowFamilies.length===1?rowFamilies[0]:old?.familyId;
     if(candidateKey!==undefined)string(candidateKey,'指定候选',4608);
     const allowedKeys=new Set(state.candidates.filter(item=>item.key!==old.key&&item.rowIds.includes(target.rowId)&&
-      (mode!=='same-family'||item.familyValid&&item.familyId===old.familyId)&&(candidateKey===undefined||item.key===candidateKey)).map(item=>item.key));
+      (mode!=='same-family'||item.familyValid&&item.familyIds.includes(targetFamily))&&(candidateKey===undefined||item.key===candidateKey)).map(item=>item.key));
     if(candidateKey!==undefined&&!allowedKeys.has(candidateKey))return conflict('REPLACEMENT_FILTER_MISMATCH','指定替代题不符合原行或题族条件');
     return expose({...state,fixed:selected.filter(value=>value.slotId!==targetSlotId),allowedKeys,replacement:{targetSlotId,mode,previous:target}});
   }

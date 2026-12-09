@@ -792,18 +792,20 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if (item.kind==='knowledge') { nodeOrder.set(item.key,nodes.size);nodes.set(item.key,item); }
         for (const [key,values] of Object.entries(options)) {
           if ((key==='familyId'||key==='familyState') && item.kind!=='question') continue;
-          const raw=key==='knowledge'?item.knowledgeNodes:key==='tier'?item.tiers:
-            key==='method'?item.methods.map(value=>core.parseKnowledgeRef(value).target):item[key];
+          const raw=key==='knowledge'?item.knowledgeNodes:key==='tier'?item.tiers:key==='role'?item.roles:
+            key==='method'?item.methods.map(value=>core.parseKnowledgeRef(value).target):
+            key==='familyId'&&item.familyState==='classified'?core.relatedFamilies(item):item[key];
           for (const value of Array.isArray(raw)?raw:[raw])
             if (value!==null && value!==undefined && value!=='') values.add(String(value));
         }
         if (item.kind!=='question') continue;
-        if (item.familyState==='classified') familyCounts.set(item.familyId,(familyCounts.get(item.familyId)||0)+1);
+        if (item.familyState==='classified') for (const f of core.relatedFamilies(item)) familyCounts.set(f,(familyCounts.get(f)||0)+1);
         if (!item.chapter) continue;
         const nodeKeys=(item.knowledgeRefs||[]).flatMap(ref=>ref.nodeKeys || (ref.nodeKey?[ref.nodeKey]:[]));
         for (const subject of item.subject?['',item.subject]:['']) {
           const chapter=scope(scope(scopes,subject).children,item.chapter);
-          const destinations=item.section?[chapter,scope(chapter.children,item.section)]:[chapter];
+          const related=Array.isArray(item.metadata?.related_section_names)?item.metadata.related_section_names.filter(s=>typeof s==='string'&&s.trim()):[];
+          const destinations=[chapter,...[...new Set([item.section,...related].filter(Boolean))].map(s=>scope(chapter.children,s))];
           for (const destination of destinations) {
             for (const value of item.knowledgeNodes) destination.knowledge.add(value);
             for (const key of nodeKeys) destination.nodeKeys.add(key);
@@ -1139,7 +1141,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         firstTitle??=detail;
         const selected=this.selectedItem?.key===item.key;
         row.classList.toggle('is-selected',selected);detail.setAttribute('aria-pressed',String(selected));
-        const info=[item.subject,item.kind==='question'?(typeNames[item.questionType]||item.questionType):'整篇知识',item.difficulty?`难度 ${item.difficulty}`:'',item.tier,item.role].filter(Boolean);
+        const info=[item.subject,item.kind==='question'?(typeNames[item.questionType]||item.questionType):'整篇知识',item.difficulty?`难度 ${item.difficulty}`:'',item.tier,(item.roles || [item.role]).join(' / ')].filter(Boolean);
         const badges=this.el('div',row,'mwb-assembly-badges');
         for(const text of info)this.el('span',badges,'mwb-assembly-badge',text);
         const usage=this.usageStats.get(item.key);

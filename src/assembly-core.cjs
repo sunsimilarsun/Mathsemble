@@ -80,6 +80,12 @@ function diagnoseParents(items,ids,issues) {
   }
 }
 
+
+function relatedFamilies(item) {
+  const extra=item.metadata?.related_family_ids;
+  if(!Array.isArray(extra))return [item.familyId];
+  return [...new Set([item.familyId,...extra.filter(v=>typeof v==='string'&&/^FAM-\d{4}-\d{2}$/.test(v))])];
+}
 function familyGroups(index) {
   const groups=new Map();let unclassifiedCount=0,invalidCount=0;
   for (const item of index?.items || []) {
@@ -87,11 +93,13 @@ function familyGroups(index) {
     const family=normalizeFamilyMetadata(item.metadata);
     if (!family.familyValid) {invalidCount++;continue;}
     if (!family.familyId) {unclassifiedCount++;continue;}
-    if (!groups.has(family.familyId)) groups.set(family.familyId,{familyId:family.familyId,count:0,memberKeys:[],tiers:{},roles:{},questionTypes:{}});
-    const group=groups.get(family.familyId);group.count++;group.memberKeys.push(item.key);
+    for (const familyId of relatedFamilies(item)) {
+    if (!groups.has(familyId)) groups.set(familyId,{familyId,count:0,memberKeys:[],tiers:{},roles:{},questionTypes:{}});
+    const group=groups.get(familyId);group.count++;group.memberKeys.push(item.key);
     const count=(values,key)=>{if(key)Object.defineProperty(values,key,{value:(Object.hasOwn(values,key)?values[key]:0)+1,enumerable:true,writable:true,configurable:true});};
     for (const tier of item.tiers || []) count(group.tiers,tier);
-    count(group.roles,item.role);count(group.questionTypes,item.questionType);
+    for (const role of item.roles || [item.role]) count(group.roles,role);count(group.questionTypes,item.questionType);
+    }
   }
   return {groups:[...groups.values()].sort((a,b)=>a.familyId<b.familyId?-1:a.familyId>b.familyId?1:0)
     .map(group=>({...group,memberKeys:group.memberKeys.sort()})),unclassifiedCount,invalidCount};
@@ -136,7 +144,7 @@ function normalizeTiers(metadata, kind) {
   // A question has one level; a whole knowledge note can cover several levels.
   // An explicitly empty field must not resurrect an obsolete `level` value.
   const raw = Object.hasOwn(metadata,'teaching_tier') ? metadata.teaching_tier : metadata.level;
-  const values = kind === 'knowledge' ? list(raw) : [text(raw)].filter(Boolean);
+  const values = kind === 'knowledge' ? list(raw) : [...list(raw),...list(metadata.teaching_tiers)];
   return TIERS.filter(tier => values.includes(tier));
 }
 
@@ -190,6 +198,22 @@ function knowledgeCandidates(reference, sourcePath, lookup, subject) {
 
 // Recognize numbered chapters even when the scan starts inside one. For a
 // custom, unnumbered bank, the two folders below its root are chapter/section.
+function normalizeStageTierContexts(metadata, stages) {
+  const entries = metadata.teaching_contexts;
+  if (!Array.isArray(entries) || !entries.length || entries.length > 32) return [];
+  const normalized = [];
+  const keys = new Set();
+  for (const row of entries) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return [];
+    const stage = text(row.stage), tier = text(row.tier);
+    if (!stages.includes(stage) || !TIERS.includes(tier)) return [];
+    const key = stage + '\x00' + tier;
+    if (!keys.has(key)) { keys.add(key); normalized.push({stage,tier}); }
+  }
+  if (stages.some(stage => !normalized.some(row => row.stage === stage))) return [];
+  return normalized;
+}
+
 function questionScope(path, metadata, questionRoots) {
   const folders = path.split('/').slice(0, -1);
   const explicitChapter = folders.findLastIndex(name =>
@@ -209,7 +233,8 @@ function questionScope(path, metadata, questionRoots) {
     text(metadata.chapter_id) || folderLabel(chapterFolder);
   const section = text(metadata.section) || text(metadata.section_name) || text(metadata.小节) ||
     text(metadata.section_id) || (folderLabel(chapterFolder) && folderLabel(sectionFolder));
-  return {chapter, section, teachingStages:normalizeTeachingStages(metadata.教学阶段)};
+  const teachingStages = normalizeTeachingStages(metadata.教学阶段);
+  return {chapter, section, teachingStages, stageTierContexts:normalizeStageTierContexts(metadata, teachingStages)};
 }
 
 function buildIndex(records, {questionRoots = []} = {}) {
@@ -229,9 +254,12 @@ function buildIndex(records, {questionRoots = []} = {}) {
     paths.add(path);
     const metadata = record.metadata && typeof record.metadata === 'object' && !Array.isArray(record.metadata)
       ? {...record.metadata} : {};
-    const id = text(metadata.id), tiers = normalizeTiers(metadata,record.kind);
+    const id = text(metadata.id);
+    const question = record.kind === 'question' ? questionScope(path,metadata,roots) : {};
+    const contexts = question.stageTierContexts;
+    const tiers = contexts?.length ? TIERS.filter(tier => contexts.some(row => row.tier === tier)) : normalizeTiers(metadata,record.kind);
     const item = {key:'path:' + path, id, path, kind:record.kind,...normalizeFamilyMetadata(metadata),
-      ...(record.kind === 'question' ? questionScope(path, metadata, roots) : {}),
+      ...question,
       title:text(metadata.title) || basename(path), markdown:record.markdown, metadata,
       aliases:labels(metadata.aliases), knowledgeNodes:labels(metadata.knowledge_nodes),
       subject:text(metadata.subject), questionType:text(metadata.question_type || metadata.type),
@@ -239,6 +267,7 @@ function buildIndex(records, {questionRoots = []} = {}) {
         Number.isInteger(Number(metadata.difficulty)) && Number(metadata.difficulty) >= 1 && Number(metadata.difficulty) <= 5
         ? Number(metadata.difficulty) : null,
       tiers, tier:tiers.join(' / '), role:normalizeRole(metadata.role || metadata.teaching_role),
+      roles:[...new Set([...list(metadata.roles),...list(metadata.role || metadata.teaching_role)].map(normalizeRole))],
       methods:labels(metadata.methods), source:text(metadata.source), fingerprint:fingerprint(record.markdown)};
     items.push(item);
     if (id) { if (!ids.has(id)) ids.set(id, []); ids.get(id).push(item); }
@@ -303,14 +332,18 @@ function filterItems(index, filters = {}) {
   const chapters = list(filters.chapter), sections = list(filters.section), stages = list(filters.teachingStage);
   return items.filter(item => {
     if (filters.kind !== 'knowledge' &&
-      ((chapters.length && !chapters.includes(item.chapter)) || (sections.length && !sections.includes(item.section)))) return false;
-    if (filters.kind !== 'knowledge' && stages.length && !item.teachingStages?.some(stage => stages.includes(stage))) return false;
+      ((chapters.length && !chapters.includes(item.chapter)) || (sections.length && !sections.some(section=>section===item.section || (item.kind==='question' && Array.isArray(item.metadata?.related_section_names) && item.metadata.related_section_names.includes(section)))))) return false;
+    const contextual = filters.kind !== 'knowledge' && item.kind === 'question' && !!item.stageTierContexts?.length;
+    if (contextual) {
+      if ((stages.length || tiers.size) && !item.stageTierContexts.some(row =>
+        (!stages.length || stages.includes(row.stage)) && (!tiers.size || tiers.has(fold(row.tier))))) return false;
+    } else if (filters.kind !== 'knowledge' && stages.length && !item.teachingStages?.some(stage => stages.includes(stage))) return false;
     if (familyIds.length && (item.kind!=='question' || item.familyState!=='classified' ||
-      !familyIds.some(value=>typeof value==='string'&&value.trim()===item.familyId))) return false;
+      !familyIds.some(value=>typeof value==='string'&&relatedFamilies(item).includes(value.trim())))) return false;
     if (familyStates.length && (item.kind!=='question' || !familyStates.includes(item.familyState))) return false;
     if ((kinds.size && !kinds.has(fold(item.kind))) || (subjects.size && !subjects.has(fold(item.subject))) ||
       (types.size && !types.has(fold(item.questionType))) || (difficulty.size && !difficulty.has(fold(item.difficulty))) ||
-      (tiers.size && !item.tiers.some(tier => tiers.has(fold(tier)))) || (roles.size && !roles.has(fold(item.role))) ||
+      (!contextual && tiers.size && !item.tiers.some(tier => tiers.has(fold(tier)))) || (roles.size && !item.roles.some(role => roles.has(fold(role)))) ||
       (methodTargets.size && !item.methods.some(value => methodTargets.has(fold(parseKnowledgeRef(value).target))))) return false;
     if (sources.length && !sources.some(value => fold(item.source).includes(value))) return false;
     if (matchesKnowledge && !matchesKnowledge(item)) return false;
@@ -367,7 +400,13 @@ function addSelectedQuestions(plan, index, filters, selected) {
       throw new Error('候选题来源或筛选条件已变化，请重新生成候选');
     return matches[0];
   });
-  for (const item of current) next = addItem(next,item);
+  const requestedRoles = list(filters.role).map(normalizeRole);
+  for (const item of current) {
+    next = addItem(next,item);
+    if ((item.roles || []).length > 1 && requestedRoles.length === 1 && item.roles.includes(requestedRoles[0])) {
+      next.entries[next.entries.length - 1].role = requestedRoles[0];
+    }
+  }
   return next;
 }
 
@@ -601,7 +640,7 @@ function resolvePlan(plan,index) {
 
 module.exports={questionTypeLabels,buildIndex,filterItems,selectQuestions,addSelectedQuestions,createPlan,addItem,addSection,removeEntry,moveEntry,getSections,moveSection,updateEntry,
   resolvePlan,validatePlan,defaultCourse,defaultOutputSettings,validateCourse,validateOutputSettings,
-  TEACHING_STAGES,normalizeTeachingStages,normalizeRole,normalizeFamilyMetadata,familyGroups,parseKnowledgeRef,fingerprint,
+  TEACHING_STAGES,normalizeTeachingStages,normalizeRole,normalizeFamilyMetadata,familyGroups,relatedFamilies,parseKnowledgeRef,fingerprint,
   splitFrontmatter:fragments.splitFrontmatter,
   validateScore:fragments.validateScore,validateFragmentRef:fragments.validateFragmentRef,
   listFragments:fragments.listFragments,resolveFragment:fragments.resolveFragment};

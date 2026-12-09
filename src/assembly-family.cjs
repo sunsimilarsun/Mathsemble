@@ -62,7 +62,13 @@ function createFamilyEngine({core}={}) {
     for(const item of index.items) {paths.set(item.path,(paths.get(item.path)||0)+1);if(item.id)ids.set(item.id,(ids.get(item.id)||0)+1);}
     const safe=item=>item?.kind==='question'&&!item.identityConflict&&paths.get(item.path)===1&&(!item.id||ids.get(item.id)===1);
     if(target.status!=='ok'||!safe(target.item))return conflict('FAMILY_SOURCE_CHANGED','待换题来源缺失、冲突或已变化，请先核对来源',{sourceStatus:target.status});
+    const memberships=item=>core.relatedFamilies(item).filter(Boolean);
     const family=core.normalizeFamilyMetadata(target.item.metadata);
+    const requested=value=>(Array.isArray(value)?value:[value]).filter(x=>typeof x==='string'&&x.trim()).map(x=>x.trim());
+    const targetFamilies=memberships(target.item);
+    const rowFamily=[...new Set(requested(requiredFilters.familyId).filter(x=>targetFamilies.includes(x)))];
+    const selectedFamily=[...new Set(requested(currentFilters.familyId).filter(x=>targetFamilies.includes(x)))];
+    const targetFamily=rowFamily.length===1?rowFamily[0]:selectedFamily.length===1?selectedFamily[0]:family.familyId;
     if(sameFamily&&(!family.familyValid||!family.familyId))return conflict('FAMILY_UNKNOWN','待换题未分类或题族字段无效，不能推断同族关系');
     if(!family.familyValid)return conflict('FAMILY_FIELD_INVALID','待换题的题族字段无效，请先核对原文');
     const usedIds=new Set(),usedPaths=new Set(),counts=new Map(),familySources=[];
@@ -75,13 +81,13 @@ function createFamilyEngine({core}={}) {
       if(value.status==='ok') {
         const other=core.normalizeFamilyMetadata(value.item.metadata);
         if(maxPerFamily!==null&&!other.familyValid)return conflict('FAMILY_FIELD_INVALID','方案中其他题目的题族字段无效',{otherEntryId:value.entry.entryId});
-        if(other.familyValid&&other.familyId)counts.set(other.familyId,(counts.get(other.familyId)||0)+1);
-        if(maxPerFamily!==null)familySources.push({entryId:value.entry.entryId,...sourceOf(value.item),familyId:other.familyId});
+        if(other.familyValid)for(const id of memberships(value.item))counts.set(id,(counts.get(id)||0)+1);
+        if(maxPerFamily!==null)familySources.push({entryId:value.entry.entryId,...sourceOf(value.item),familyId:other.familyId,familyIds:memberships(value.item)});
       }
     }
     if(maxPerFamily!==null) {
       const withTarget=new Map(counts);
-      if(sameFamily)withTarget.set(family.familyId,(withTarget.get(family.familyId)||0)+1);
+      if(sameFamily)for(const id of targetFamilies)withTarget.set(id,(withTarget.get(id)||0)+1);
       for(const [familyId,count]of withTarget)if(count>maxPerFamily)
         return conflict('FAMILY_LIMIT','整个方案已超过题族上限，换题不能放宽约束',{familyId,count,limit:maxPerFamily});
     }
@@ -93,15 +99,15 @@ function createFamilyEngine({core}={}) {
       if(!safe(item)||identity(item)===identity(target.item)||usedPaths.has(item.path)||item.id&&usedIds.has(item.id)||
           !visible.has(item)||!required.has(item))continue;
       const other=core.normalizeFamilyMetadata(item.metadata);
-      if(!other.familyValid||sameFamily&&other.familyId!==family.familyId)continue;
+      if(!other.familyValid||sameFamily&&!memberships(item).includes(targetFamily))continue;
       // The target was removed from counts above. A cross-family candidate now
       // consumes one slot in its own family; unknown families stay independent.
-      if(maxPerFamily!==null&&other.familyId&&(counts.get(other.familyId)||0)+1>maxPerFamily)continue;
+      if(maxPerFamily!==null&&memberships(item).some(id=>(counts.get(id)||0)+1>maxPerFamily))continue;
       candidates.push({key:identity(item),id:item.id||'',path:item.path,fingerprint:item.fingerprint,title:item.title,role:item.role,
         familyId:other.familyId,subject:item.subject,questionType:item.questionType,difficulty:item.difficulty,tiers:[...(item.tiers||[])]});
     }
     candidates.sort((a,b)=>compare(a.key,b.key)||compare(a.path,b.path));
-    const context=JSON.stringify({algorithmVersion:sameFamily?ALGORITHM:CONSTRAINED_ALGORITHM,plan:current,entryId,target:{...sourceOf(target.item),familyId:family.familyId},
+    const context=JSON.stringify({algorithmVersion:sameFamily?ALGORITHM:CONSTRAINED_ALGORITHM,plan:current,entryId,target:{...sourceOf(target.item),familyId:targetFamily,familyIds:targetFamilies},
       filters:currentFilters,rowFilters:requiredFilters,maxPerFamily,locked,candidates,
       familySources:familySources.sort((a,b)=>compare(a.entryId,b.entryId))});
     return {status:'ready',candidates,context,issues:candidates.length?[]:[issue(sameFamily?'FAMILY_NO_CANDIDATES':'REPLACEMENT_NO_CANDIDATES',
