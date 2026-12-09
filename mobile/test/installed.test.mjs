@@ -1,0 +1,40 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {existsSync} from 'node:fs';
+import {mkdtemp, readFile, readdir, rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {createServer} from 'node:http';
+import {buildMobile} from '../build.mjs';
+import chromium from '../../tests/helpers/run-chromium.cjs';
+import {runCases} from './obsidian-host.mjs';
+
+test('installable mobile package in a browser with only the Obsidian module', async t => {
+  const dir = await mkdtemp(join(tmpdir(),'mathsemble-mobile-test-'));
+  t.after(() => rm(dir,{recursive:true,force:true,maxRetries:10,retryDelay:100}));
+  const out = await buildMobile(join(dir,'install'));
+  const bundle = await readFile(join(out,'main.js'),'utf8');
+  const manifest = JSON.parse(await readFile(join(out,'manifest.json'),'utf8'));
+  assert.deepEqual((await readdir(out)).sort(),['main.js','manifest.json','styles.css']);
+  assert.equal(manifest.id,'mathsemble-mobile');
+  assert.equal(manifest.isDesktopOnly,false);
+  const chrome = [process.env.CHROME_PATH,'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    '/usr/bin/google-chrome','/usr/bin/chromium','/Applications/Google Chrome.app/Contents/MacOS/Google Chrome']
+    .find(file => file && existsSync(file));
+  assert.ok(chrome,'Set CHROME_PATH to run the installed-package checks with real DOM and IndexedDB.');
+  const html = '<!doctype html><meta charset="utf-8"><body><script type="module">' +
+    'const done = value => { const e = document.createElement("pre"); e.id="mwb-test-results"; e.textContent=JSON.stringify(value); document.body.append(e); };' +
+    '(' + runCases.toString() + ')().then(done, error => done([{name:"browser harness",error:String(error.stack || error)}]));</script>';
+  const server = createServer((req,res) => {
+    if (req.url === '/main.js') res.writeHead(200,{'Content-Type':'text/javascript'}).end(bundle);
+    else if (req.url === '/') res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'}).end(html);
+    else res.writeHead(404).end();
+  });
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const rows = await chromium.runChromeDocument(chrome,null,join(dir,'profile'),{
+    url:'http://127.0.0.1:' + server.address().port
+  });
+  for (const row of rows) await t.test(row.name,() => assert.ifError(row.error && Error(row.error)));
+  assert.equal(rows.length,11);
+});
