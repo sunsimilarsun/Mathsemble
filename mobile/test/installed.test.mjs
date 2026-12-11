@@ -40,7 +40,7 @@ test('installable mobile package in a browser with only the Obsidian module', as
       url:'http://127.0.0.1:' + server.address().port
     });
     for (const row of rows) await group.test(row.name,() => assert.ifError(row.error && Error(row.error)));
-    assert.equal(rows.length,26);
+    assert.equal(rows.length,27);
   }
   await t.test('Android pilot installation',async group=>{
     const out=await buildMobile(join(dir,'pilot'));

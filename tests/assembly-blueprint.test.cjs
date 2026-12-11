@@ -59,7 +59,8 @@ test('empty scope filters preserve historical blueprint bytes and populated scop
 
 test('strict schema rejects unknown fields, versions, invalid counts, IDs and constraints',()=>{
   const good=blueprint();
-  for(const patch of [{schemaVersion:2},{blueprintId:'with:colon'},{revision:0},{title:''},{extra:true},{constraints:{uniqueQuestion:false,maxPerFamily:null}},{constraints:{uniqueQuestion:true,maxPerFamily:0}}])assert.throws(()=>engine.validateBlueprint({...good,...patch}));
+  for(const version of [1,2])assert.equal(engine.validateBlueprint({...good,schemaVersion:version}).schemaVersion,version);
+  for(const patch of [{schemaVersion:3},{blueprintId:'with:colon'},{revision:0},{title:''},{extra:true},{constraints:{uniqueQuestion:false,maxPerFamily:null}},{constraints:{uniqueQuestion:true,maxPerFamily:0}}])assert.throws(()=>engine.validateBlueprint({...good,...patch}));
   for(const rows of [[row('A',0)],[row('A',1.5)],[row('A',1001)],[row('A',600),row('B',500)],[row('A'),row('A')],Array.from({length:65},(_,i)=>row('r'+i)),[row('A',1,{kind:'knowledge'})],[row('A',1,{difficulty:6})]])assert.throws(()=>engine.validateBlueprint({...good,rows}));
 });
 

@@ -163,6 +163,27 @@ export async function runCases(extraCases,manifest) {
   const juniorQuestions='数学教学/初中题库', seniorQuestions='数学教学/高中题库';
   const juniorKnowledge='数学教学/初中知识', seniorKnowledge='数学教学/高中知识';
   const juniorMethods='数学教学/初中方法', seniorMethods='数学教学/高中方法';
+  await run('mobile knowledge directory opens the selected chapter and follows subsection changes',{
+    assemblySettings:{questionRoots:[seniorQuestions],knowledgeRoots:[seniorKnowledge],recursive:true}
+  },async h=>{
+    for(const [id,section,title] of [['U','运算','并集'],['R','表示','列举法']]){
+      h.file(seniorQuestions+'/'+id+'.md','---\n'+JSON.stringify({id,chapter:'集合',section,knowledge_nodes:['[['+title+']]'],question_type:'choice'})+'\n---\n题干');
+      h.file(seniorKnowledge+'/'+title+'.md','---\n'+JSON.stringify({id:'K'+id,title,chapter:'集合'})+'\n---\n知识正文');
+    }
+    const view=await h.open();
+    const select=(key,value)=>{const field=view.filterSelects[key];field.value=value;field.dispatchEvent(new Event('change',{bubbles:true}));};
+    const titles=()=>[...view.tree.querySelectorAll('.mwb-assembly-tree-item')].map(node=>node.textContent).sort();
+    select('chapter','集合');
+    equal(titles(),['并集','列举法'].sort(),'chapter includes its knowledge notes');
+    ok(!view.tree.querySelector('details .mwb-assembly-tree-item'),'chapter needs a second touch to open');
+    select('section','运算');equal(titles(),['并集'],'section excludes sibling notes');
+    button(view.tree,'关联题').click();
+    await until(()=>view.filters.knowledge==='id:KU','related-question filter');
+    equal(ids(view),[seniorQuestions+'/U.md'],'related question stays in section');
+    select('section','表示');equal(titles(),['列举法'],'changing sections updates the directory');
+    button(view.left,'清除筛选').click();
+    await until(()=>view.tree.querySelector('details .mwb-assembly-tree-item'),'clearing chapter restores the folder list');
+  });
   await run('mobile subject and category buttons scope mounted directories, results and the restored arrangement',{
     assemblySettings:{questionRoots:[juniorQuestions,seniorQuestions],knowledgeRoots:[seniorKnowledge,juniorKnowledge],recursive:true}
   },async h=>{

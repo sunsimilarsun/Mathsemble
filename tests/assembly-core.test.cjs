@@ -17,6 +17,23 @@ test('explicit subject roots isolate browsing and draws from same-subject legacy
   assert.deepEqual(core.filterItems(index,{}).map(item=>item.id),['A','B','K','J']);
 });
 
+test('current teaching chapters retain legacy probability filters and multi-chapter exam assignments',()=>{
+  const bank='数学教学/高中题库';
+  const oldSection=bank+'/第15章概率/15.04 条件概率、全概率与贝叶斯公式';
+  const newSection=bank+'/17 随机变量及其分布/17.05 条件概率、全概率与贝叶斯公式';
+  assert.equal(core.migratedPath(oldSection+'/条件概率.md'),newSection+'/条件概率.md');
+  const exam='NCEE-2022-NAT-I-Q01';
+  const index=core.buildIndex([question(newSection+'/条件概率.md','conditional'),
+    question(bank+'/10 概率/10.01 古典概型/样本空间.md','classical'),
+    question(bank+'/高考核心10卷/2022/第一题.md',exam)],{questionRoots:[bank]});
+  const ids=filters=>core.filterItems(index,{kind:'question',subject:'高中数学',...filters}).map(item=>item.id).sort();
+  assert.deepEqual(ids({chapter:'17'}),['conditional']);
+  assert.deepEqual(ids({chapter:'10'}),['classical']);
+  assert.deepEqual(ids({chapter:'教材10',chapterSystem:'legacy'}),['classical','conditional']);
+  assert.deepEqual(ids({chapter:'02'}),[exam]);
+  assert.deepEqual(ids({chapter:'04'}),[exam]);
+});
+
 test('index reads existing fields without mutating source, inventing IDs or requiring legacy fields',()=>{
   const records=frozen([knowledge(),question(),question('题库/无ID.md','',{knowledge_nodes:[],role:'训练'})]);
   const index=core.buildIndex(records);

@@ -10,7 +10,7 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
   return class BlueprintModal extends Modal {
     constructor(app,plugin,view) {
       super(app);this.plugin=plugin;this.view=view;this.blueprintEditor=true;
-      this.blueprint={schemaVersion:1,blueprintId:uid(),revision:1,title:'配额蓝图',rows:[row(1)],constraints:{uniqueQuestion:true,maxPerFamily:null}};
+      this.blueprint={schemaVersion:2,blueprintId:uid(),revision:1,title:'配额蓝图',rows:[row(1)],constraints:{uniqueQuestion:true,maxPerFamily:null}};
       this.session=service.createBlueprintSession();this.locks=[];this.candidate=null;this.closed=false;this.busy=false;
       this.visible=50;this.seed=uid();this.saved=[];this.runs=[];this.blueprintPath=null;this.baseRevision=1;
     }
@@ -51,7 +51,7 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
       const saved=this.el('div',this.contentEl,undefined,'mwb-blueprint-toolbar');
       this.savedSelect=this.field(saved,'已保存蓝图','select');
       this.button(saved,'打开蓝图',()=>this.load());
-      this.button(saved,'新建蓝图',()=>{this.blueprint={schemaVersion:1,blueprintId:uid(),revision:1,title:'配额蓝图',rows:[row(1)],constraints:{uniqueQuestion:true,maxPerFamily:null}};this.blueprintPath=null;this.locks=[];this.changed();this.renderEditor();});
+      this.button(saved,'新建蓝图',()=>{this.blueprint={schemaVersion:2,blueprintId:uid(),revision:1,title:'配额蓝图',rows:[row(1)],constraints:{uniqueQuestion:true,maxPerFamily:null}};this.blueprintPath=null;this.locks=[];this.changed();this.renderEditor();});
       this.button(saved,'保存蓝图',()=>this.save(false));this.button(saved,'另存蓝图',()=>this.save(true));
       this.titleInput=this.field(this.contentEl,'蓝图名称');this.titleInput.onchange=()=>{this.blueprint.title=this.titleInput.value;this.changed();};
       this.familyLimitInput=this.field(this.contentEl,'每个题族最多题数（空白为不限）');this.familyLimitInput.type='number';this.familyLimitInput.min='1';this.familyLimitInput.max='1000';this.familyLimitInput.step='1';
@@ -100,17 +100,26 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
     }
     options(name) {
       const index=this.view.index;
-      if(!this.optionCache||this.optionIndex!==index){
+      if(!this.optionCache||this.optionIndex!==index||this.optionSchema!==this.blueprint.schemaVersion){
+        this.optionSchema=this.blueprint.schemaVersion;
         this.optionIndex=index;this.optionCache=new Map();
       }
       if(this.optionCache?.has(name))return this.optionCache.get(name);
       const items=(index?.items||[]).filter(item=>item.kind==='question');
+      if(name==='chapter')this.otherChapterOptions=new Set();
       const values=items.flatMap(item=>{
         if(name==='tier')return item.tiers;
         if(name==='method')return item.methods.map(value=>core.parseKnowledgeRef(value).target);
         if(name==='knowledge')return item.knowledgeNodes;
         if(name==='role')return item.roles||[item.role];
         if(name==='teachingStage')return item.teachingStages||[];
+        if(name==='chapter'){
+          const chapter=core.itemChapterKey(item);
+          if(this.blueprint.schemaVersion===1 && item.subject==='高中数学')return [core.legacyChapterOption(chapter,true)];
+          const keys=core.itemChapterKeys?.(item) || [chapter];
+          if(item.subject!=='高中数学')for(const key of keys)this.otherChapterOptions.add(key);
+          return keys;
+        }
         if(name==='section'){
           const related=item.metadata?.related_section_names;
           return [item.section,...(Array.isArray(related)?related:[])];
@@ -120,17 +129,32 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
       }).filter(value=>value!==undefined&&value!==null&&value!=='');
       if(name==='questionType')values.push(...Object.keys(types));
       if(name==='difficulty')values.push(1,2,3,4,5);
-      const options=[...new Set(values.map(String))].sort((a,b)=>a.localeCompare(b,'zh-CN',{numeric:true}));
+      const options=[...new Set(values.map(String))].sort((a,b)=>(name==='chapter'?core.chapterLabel(a):a).localeCompare(name==='chapter'?core.chapterLabel(b):b,'zh-CN',{numeric:true}));
       this.optionCache?.set(name,options);
       return options;
+    }
+    chapterOptionLabel(value,filters) {
+      const subjects=[].concat(filters.subject || []);
+      if(subjects.length===1 && subjects[0]!=='高中数学')return value;
+      if(subjects.length!==1 && this.otherChapterOptions?.has(value))return value;
+      return this.blueprint.schemaVersion===1?core.legacyChapterLabel(value):core.chapterDisplayLabel(value);
+    }
+    selectionValue(name,value,filters) {
+      if(name==='method')return core.parseKnowledgeRef(value).target;
+      if(name==='chapter'){
+        const subjects=filters.subject;
+        const subject=Array.isArray(subjects)?(subjects.length===1?subjects[0]:''):subjects;
+        return this.blueprint.schemaVersion===1 && subject!=='初中数学' ? core.legacyChapterOption(value) : core.chapterFilterKey(value,this.view.index.items,subject);
+      }
+      return String(value);
     }
     filter(parent,row,name,label) {
       if(mobile)return this.touchFilter(parent,row,name,label);
       const input=this.field(parent,label,'select');input.multiple=true;input.size=3;input.dataset.filter=name;
       const selected=Array.isArray(row.filters[name])?row.filters[name]:row.filters[name]?[row.filters[name]]:[];
-      const selectedValues=new Set(selected.map(value=>name==='method'?core.parseKnowledgeRef(value).target:String(value)));
+      const selectedValues=new Set(selected.map(value=>this.selectionValue(name,value,row.filters)));
       const values=[...new Set([...this.options(name),...selectedValues])];
-      for(const value of values){const option=this.el('option',input,name==='questionType'?types[value]||value:value);option.value=value;option.selected=selectedValues.has(value);}
+      for(const value of values){const option=this.el('option',input,name==='questionType'?types[value]||value:name==='chapter'?this.chapterOptionLabel(value,row.filters):value);option.value=value;option.selected=selectedValues.has(value);}
       input.onchange=()=>{row.filters[name]=[...input.selectedOptions].map(option=>name==='difficulty'?Number(option.value):option.value);this.changed();};
       return input;
     }
@@ -140,7 +164,7 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
       const title=this.el('summary',details);
       const values=row.filters[name];
       const selected=new Set((Array.isArray(values)?values:values==null?[]:[values])
-        .map(value=>name==='method'?core.parseKnowledgeRef(value).target:String(value)));
+        .map(value=>this.selectionValue(name,value,row.filters)));
       const updateTitle=()=>{title.textContent=selected.size ? label+'（已选 '+selected.size+'）' : label+'（不限）';};
       updateTitle();
       details.addEventListener('toggle',()=>{
@@ -152,7 +176,7 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
         const pageSize=40;
         let limit=pageSize;
         const choicesByValue=new Map([...new Set([...this.options(name),...selected])]
-          .map(value=>[value,name==='questionType'?types[value]||value:value]));
+          .map(value=>[value,name==='questionType'?types[value]||value:name==='chapter'?this.chapterOptionLabel(value,row.filters):value]));
         const render=()=>{
           const tokens=query.value.normalize('NFKC').trim().toLowerCase();
           const matches=[...choicesByValue].filter(([value,text])=>

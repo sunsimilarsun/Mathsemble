@@ -300,24 +300,89 @@ async function browserCases(sources) {
     const switchTo=async subject=>{button(view.subjectButtons,subject).click();await pause();ok(view.filters.subject===subject,'subject switch did not take effect');};
     const hasOption=(select,value)=>[...select.options].some(option=>option.value===value);
     const memberCount=()=>[...view.filterSelects.familyId.options].find(option=>option.value==='id:同族甲')?.textContent;
-    const verify=(stage,other,count)=>{
-      ok(view.tree.querySelectorAll('.mwb-assembly-tree-row').length===1&&view.tree.textContent.includes(stage+'级')&&!view.tree.textContent.includes(other+'级'),'knowledge tree crossed subjects');
+    const verify=async(stage,other,count)=>{
+      ok(view.tree.querySelectorAll('.mwb-assembly-tree-row').length===1&&button(view.tree,'同名页'),'knowledge tree lost the subject’s note');
+      button(view.tree,'同名页').click();await pause();
+      eq(view.selectedItem?.path,'知识/'+stage+'级/同名页.md','preview opened the other subject’s note');
+      button(view.preview,'收起预览').click();await pause();
       ok(memberCount()?.includes(count+' 题'),'stale subject family count');
       ok(hasOption(view.filterSelects.knowledge,stage+'中标签')&&!hasOption(view.filterSelects.knowledge,other+'中标签'),'knowledge options crossed subjects');
     };
-    await switchTo('高中数学');verify('高','初',4);
+    await switchTo('高中数学');await verify('高','初',4);
     change(view.filterSelects.chapter,common.chapter);change(view.filterSelects.section,common.section);change(view.filterSelects.knowledge,'共用标签');
-    await switchTo('初中数学');verify('初','高',1);
+    await switchTo('初中数学');await verify('初','高',1);
     ok(view.filters.chapter===common.chapter&&view.filters.section===common.section&&view.filters.knowledge==='共用标签','switch dropped common scope');
     button(view.tree,'关联题').click();await pause();
     ok(view.filters.subject==='初中数学'&&view.filters.knowledge==='id:K-J','knowledge navigation left subject or selected another identically named note');
-    await switchTo('高中数学');verify('高','初',4);
+    await switchTo('高中数学');await verify('高','初',4);
     ok(!view.filters.knowledge,'previous subject’s concrete note survived');
     familyButton(view,'题库/高.md').click();await pause();
     ok(questionCards(view).length===4&&view.results.querySelector('.mwb-assembly-family-overview').textContent.includes('已收录 4 道题'),'family overview included another subject');
     await switchTo('初中数学');
     ok(view.filters.familyId==='同族甲'&&questionCards(view).length===1,'shared family selector lost its new subject membership');
     assertNoNavigationWrite(f,before);
+  });
+  await check('knowledge directory follows the selected chapter and section without reopening folders',async()=>{
+    const f=await fixture({open:false});
+    const writeQuestion=(id,chapter,section,knowledge,extra={})=>f.file('题库/'+id+'.md',
+      question(id,{chapter,section,knowledge_nodes:knowledge,...extra}));
+    const writeNote=(folder,title,chapter,fields={})=>f.file(folder+'/'+title+'.md',
+      '---\n'+JSON.stringify({id:title,title,chapter,...fields})+'\n---\n正文：'+title);
+    writeNote('知识/条目','集合表示','集合',{knowledge_nodes:['公共标签']});
+    writeNote('知识/条目','并集','集合');
+    writeNote('知识/条目','表示补记','集合',{section:'表示'});
+    writeNote('知识/条目','函数图象','函数',{knowledge_nodes:['公共标签']});
+    writeNote('方法','作图法','函数');
+    writeQuestion('集合甲','集合','表示',['公共标签']);
+    writeQuestion('集合乙','集合','运算',['[[并集]]'],{related_section_names:['综合']});
+    writeQuestion('空小节','集合','自测',[]);
+    writeQuestion('函数甲','函数','表示',['[[函数图象]]']);
+    await f.service.saveSettings({subjectRoots:{'高中数学':{questionRoots:['题库'],knowledgeRoots:['知识'],methodRoots:['方法']}}});
+    const view=await openNavigationView(f);
+    const names=()=>[...view.tree.querySelectorAll('.mwb-assembly-tree-item')].map(node=>node.textContent).sort();
+    const expectFlat=(expected,context)=>{
+      eq(names(),expected.slice().sort(),context);
+      ok(!view.tree.querySelector('details .mwb-assembly-tree-item'),context+' still needs another folder selection');
+    };
+    const expectAll=()=>{
+      eq(names(),['集合表示','表示补记','并集','函数图象'].sort(),'unrestricted knowledge directory');
+      ok(view.tree.querySelector('details .mwb-assembly-tree-item'),'unrestricted folder navigation was lost');
+    };
+    const choose=(key,value)=>change(view.filterSelects[key],value);
+    const click=async(root,label)=>{const control=button(root,label);ok(control,'missing '+label);control.click();await pause();};
+
+    expectAll();
+    const chapterNotes=['集合表示','表示补记','并集'],sectionNotes=['集合表示','表示补记'];
+    const noteResults=()=>questionCards(view).map(row=>row.dataset.sourcePath).sort();
+    const notePaths=titles=>titles.map(title=>'知识/条目/'+title+'.md').sort();
+    choose('chapter','集合');expectFlat(chapterNotes,'chapter includes its unreferenced note and excludes another chapter with a shared tag');
+    choose('section','表示');expectFlat(sectionNotes,'section uses its references and explicit note metadata');
+    await click(view.tabs,'知识点');
+    ok(!view.filterSelects.section.parentElement.hidden&&view.filterSelects.section.value==='表示','knowledge tab lost the selected section');
+    expectFlat(sectionNotes,'knowledge category did not apply the section');
+    eq(noteResults(),notePaths(sectionNotes),'knowledge list differs from the filtered directory');
+    choose('section','自测');expectFlat([],'knowledge category broadened an empty section');
+    eq(noteResults(),[],'knowledge results broadened an empty section');
+    choose('section','');expectFlat(chapterNotes,'clearing knowledge subsection lost the chapter');
+    eq(noteResults(),notePaths(chapterNotes),'chapter results omitted an unreferenced note or included another chapter');
+    choose('section','表示');
+    await click(view.tree,'集合表示');
+    ok(view.preview.textContent.includes('正文：集合表示'),'knowledge title did not preview the note body');
+    await click(button(view.tree,'集合表示').closest('.mwb-assembly-tree-row'),'关联题');
+    ok(view.contentCategory()==='question','related action on a knowledge note did not open the question category');
+    eq(questionCards(view).map(row=>row.dataset.sourcePath),['题库/集合甲.md'],'related questions left the selected section');
+    ok(view.filters.chapter==='集合'&&view.filters.section==='表示','related questions cleared their valid scope');
+    choose('section','综合');expectFlat(['并集'],'secondary section on a question did not resolve its knowledge note');
+    choose('section','自测');expectFlat([],'section without a knowledge note displayed unrelated notes');
+    ok(view.tree.querySelector('p')?.textContent.trim(),'empty section needs a visible explanation');
+    view.activeFilters.querySelector('[data-filter-key="section"]').click();await pause();
+    expectFlat(chapterNotes,'removing the section filter did not restore chapter notes');
+    choose('chapter','函数');choose('section','表示');expectFlat(['函数图象'],'switching chapters kept the old section’s notes');
+    await click(view.tabs,'方法');
+    eq(names(),['作图法'],'switching to methods retained knowledge rows');
+    ok(!button(view.tree,'关联题'),'methods inherited a related-question action');
+    await click(view.tabs,'题库');expectFlat(['函数图象'],'returning to questions lost the selected scope');
+    await click(view.left,'清除筛选');expectAll();
   });
   await check('method notes stay separate from knowledge references, field choices and arrangement labels',async()=>{
     const f=await fixture({open:false}),subject='高中数学';

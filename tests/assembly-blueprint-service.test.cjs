@@ -166,7 +166,7 @@ test('blueprint sessions save by name with per-view external edit and deletion p
 test('blueprint saves do not accept foreign paths, stale replacement identities or unknown schemas',async()=>{
   const f=fixture(),session=f.service.createBlueprintSession(),path=await session.saveBlueprint(blueprint());
   await assert.rejects(session.saveBlueprint(blueprint(),'Mathsemble/组题方案/wrong.json'),/侧车/);
-  await assert.rejects(session.saveBlueprint({...blueprint(),schemaVersion:2}),/版本/);
+  await assert.rejects(session.saveBlueprint({...blueprint(),schemaVersion:3}),/版本/);
   f.remove(path);f.file(path,JSON.stringify(blueprint()));
   await assert.rejects(session.saveBlueprint(blueprint(),path),/删除或替换/);
   const before=f.nodes.get(path).content;f.nodes.get(path).content='{bad';await assert.rejects(session.loadBlueprint(path));

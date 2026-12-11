@@ -66,7 +66,7 @@ function normalizeFilters(raw) {
 }
 function validateBlueprint(raw) {
   raw=jsonData(raw,'蓝图');fields(raw,['schemaVersion','blueprintId','revision','title','rows','constraints'],[],'蓝图');
-  if(raw.schemaVersion!==1)throw error('BLUEPRINT_INVALID','不支持的蓝图版本');
+  if(![1,2].includes(raw.schemaVersion))throw error('BLUEPRINT_INVALID','不支持的蓝图版本');
   identifier(raw.blueprintId,'蓝图 ID');integer(raw.revision,'蓝图修订',1,Number.MAX_SAFE_INTEGER);string(raw.title,'蓝图标题',500);
   if(!Array.isArray(raw.rows)||raw.rows.length>MAX_ROWS)throw error('BLUEPRINT_INVALID','蓝图最多 '+MAX_ROWS+' 行');
   const seen=new Set();let total=0;
@@ -78,7 +78,7 @@ function validateBlueprint(raw) {
   fields(raw.constraints,['uniqueQuestion','maxPerFamily'],[],'蓝图约束');
   if(raw.constraints.uniqueQuestion!==true)throw error('BLUEPRINT_INVALID','蓝图必须保持题目唯一');
   if(raw.constraints.maxPerFamily!==null)integer(raw.constraints.maxPerFamily,'每族上限',1,MAX_ENTRIES);
-  return {schemaVersion:1,blueprintId:raw.blueprintId,revision:raw.revision,title:raw.title,rows,
+  return {schemaVersion:raw.schemaVersion,blueprintId:raw.blueprintId,revision:raw.revision,title:raw.title,rows,
     constraints:{uniqueQuestion:true,maxPerFamily:raw.constraints.maxPerFamily}};
 }
 function assignment(raw) {
@@ -142,7 +142,7 @@ function createBlueprintEngine({core}={}) {
     for(const item of index.items){pathCounts.set(item.path,(pathCounts.get(item.path)||0)+1);if(item.id)idCounts.set(item.id,(idCounts.get(item.id)||0)+1);}
     const safe=item=>item.kind==='question'&&!item.identityConflict&&pathCounts.get(item.path)===1&&(!item.id||idCounts.get(item.id)===1);
     const matches=new Map(index.items.map(item=>[item,new Set()]));
-    for(const row of rows)for(const item of core.filterItems(index,{...row.filters,kind:'question'}))matches.get(item)?.add(row.rowId);
+    for(const row of rows)for(const item of core.filterItems(index,{...row.filters,kind:'question',chapterSystem:bp.schemaVersion===1?'legacy':'teaching-v1'}))matches.get(item)?.add(row.rowId);
     const cap=bp.constraints.maxPerFamily,candidates=[];
     for(const item of index.items) {
       if(!safe(item)||usedPaths.has(item.path)||item.id&&usedIds.has(item.id)||exclude.has(identity(item))||!matches.get(item)?.size)continue;

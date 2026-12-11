@@ -9,7 +9,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
   const roles = ['例题', '变式', '训练'];
   const calloutTypes = ['solution','scaffold','thinking','method','conclusion','attention','definition','theorem','success'];
   const typeNames = core.questionTypeLabels;
-  const questionOnlyKeys = new Set(['teachingStage','chapter','section','questionType','familyId','familyState']);
+  const questionOnlyKeys = new Set(['teachingStage','section','questionType','familyId','familyState']);
   const advancedKeys = ['difficulty','role','method','source'];
   const familyStates = new Map([['classified','已归族'],['unclassified','未归族'],['invalid','字段异常']]);
   const labelOf = value => String(value ?? '').replace(/^\[\[|\]\]$/g, '').split('|').at(-1);
@@ -950,7 +950,12 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     }
     switchSubject(subject) {
       if(this.filters.subject===subject)return;
+      const previousSubject=this.filters.subject;
       this.filters={...this.filters,subject};
+      if (previousSubject && subject && /^\d+$/.test(this.filters.chapter || '')) {
+        delete this.filters.chapter;
+        delete this.filters.section;
+      }
       this.resetSearchInput();
       this.pruneAfterScan=this.indexState!=='ready' || this.scanBusy;
       if(this.indexState==='ready')this.pruneSubjectFilters();
@@ -1042,7 +1047,10 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           } else this.filters[key]=select.value;
           this.limit=100;
           this.filterPickers[key]?.sync();
-          if (['chapter','section'].includes(key)) this.populateFilters(true);
+          if (key==='chapter' || key==='section') {
+            this.populateFilters(true);
+            this.renderTree();
+          }
           this.renderResults();
           this.app.workspace.requestSaveLayout?.();
         });
@@ -1062,7 +1070,10 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const subject=this.filters.subject || '';
       if (this.catalog.subjects.has(subject)) return this.catalog.subjects.get(subject);
       const items=subject?core.filterItems(this.index,{subject}):this.index.items;
-      const chapters=new Map(),nodes=new Map(),methodNotes=[],nodeOrder=new Map(),familyCounts=new Map();
+      const chapters={question:new Map(),knowledge:new Map()};
+      const legacyChapters={question:new Map(),knowledge:new Map()};
+      const nodes=new Map(),methodNotes=[],nodeOrder=new Map(),familyCounts=new Map();
+      const noteSections=new Map();
       const optionSets=()=>Object.fromEntries(['knowledge','method','tier',
         'questionType','source','difficulty','role'].map(key=>[key,new Set()]));
       const options={question:optionSets(),knowledge:optionSets(),method:optionSets()};
@@ -1080,21 +1091,58 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           for (const value of Array.isArray(raw)?raw:[raw])
             if (value!==null && value!==undefined && value!=='') values.add(String(value));
         }
-        if (item.kind!=='question') continue;
-        if (item.familyState==='classified') for (const f of core.relatedFamilies(item)) familyCounts.set(f,(familyCounts.get(f)||0)+1);
-        if (!item.chapter) continue;
-        const nodeKeys=(item.knowledgeRefs||[]).flatMap(ref=>ref.nodeKeys || (ref.nodeKey?[ref.nodeKey]:[]));
-        const chapter=scope(chapters,item.chapter);
-        const related=Array.isArray(item.metadata?.related_section_names)?item.metadata.related_section_names.filter(s=>typeof s==='string'&&s.trim()):[];
-        const destinations=[chapter,...[...new Set([item.section,...related].filter(Boolean))].map(s=>scope(chapter.children,s))];
+        if (item.kind==='question' && item.familyState==='classified') {
+          for (const f of core.relatedFamilies(item)) familyCounts.set(f,(familyCounts.get(f)||0)+1);
+        }
+        if (category==='method') continue;
+        const key=core.itemChapterKey(item);
+        if (!key) continue;
+        const raw=core.itemChapterRaw(item);
+        const destinations=(core.itemChapterKeys?.(item) || [key]).map(chapter=>{
+          const entry=scope(chapters[item.kind],chapter);
+          entry.highSchoolOnly=entry.highSchoolOnly!==false && item.subject==='高中数学';
+          return entry;
+        });
+        // An older layout can select one raw folder that now spans multiple chapters.
+        // Retain that exact scope without offering it as a second ordinary choice.
+        if (raw && raw!==key) destinations.push(scope(legacyChapters[item.kind],raw));
+        const metadata=item.metadata || {};
+        const related=Array.isArray(metadata.related_section_names)?metadata.related_section_names:[];
+        let section=item.section;
+        if (category==='knowledge') {
+          section=metadata.section || metadata.section_name || metadata.小节 || metadata.section_id ||
+            item.path.split('/').slice(0,-1).findLast(folder=>/^\d+[AB]?\.\d+(?:\s|$)/i.test(folder));
+        }
+        const sections=new Set([section,...related].filter(value=>typeof value==='string' && value.trim()));
+        if (category==='knowledge' && sections.size) noteSections.set(item.key,sections);
+        for (const chapter of [...destinations]) {
+          for (const name of sections) destinations.push(scope(chapter.children,name));
+        }
+        const nodeKeys=item.kind==='knowledge'?[item.key]:(item.knowledgeRefs||[]).flatMap(ref=>ref.nodeKeys || (ref.nodeKey?[ref.nodeKey]:[]));
         for (const destination of destinations) {
           for (const value of item.knowledgeNodes) destination.knowledge.add(value);
-          for (const key of nodeKeys) destination.nodeKeys.add(key);
+          for (const nodeKey of nodeKeys) destination.nodeKeys.add(nodeKey);
+        }
+      }
+      // Most notes live directly under a chapter. A question's resolved links
+      // place those notes in a section when the note has no explicit section.
+      for (const maps of [chapters,legacyChapters]) {
+        for (const [key,chapter] of maps.knowledge) {
+          const questions=maps.question.get(key);
+          if (!questions) continue;
+          for (const [name,questionSection] of questions.children) {
+            const section=scope(chapter.children,name);
+            for (const nodeKey of questionSection.nodeKeys) {
+              if (!chapter.nodeKeys.has(nodeKey) || noteSections.has(nodeKey)) continue;
+              section.nodeKeys.add(nodeKey);
+              for (const value of nodes.get(nodeKey).knowledgeNodes) section.knowledge.add(value);
+            }
+          }
         }
       }
       // Knowledge predicates resolve against the full index. Only the list of
       // selectable values and nodes is scoped to the active subject.
-      const catalog={items,chapters,nodes,methodNotes,nodeOrder,familyCounts,options,empty:new Map(),knowledgeChoices:new WeakMap(),
+      const catalog={items,chapters,legacyChapters,nodes,methodNotes,nodeOrder,familyCounts,options,empty:new Map(),knowledgeChoices:new WeakMap(),
         resolveKnowledge:this.catalog.resolveKnowledge,selectOptions:this.catalog.selectOptions};
       this.catalog.subjects.set(subject,catalog);
       return catalog;
@@ -1138,6 +1186,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     }
     filterApplies(key) {
       if (this.filters.kind!=='knowledge') return true;
+      if (key==='chapter') return this.contentCategory()==='knowledge' && this.filterCatalog().chapters.knowledge.size>0;
+      if (key==='section') return this.contentCategory()==='knowledge' && !!this.selectedChapter(this.filterCatalog(),'knowledge')?.children.size;
       if (questionOnlyKeys.has(key)) return false;
       const options=this.filterCatalog().options[this.contentCategory()];
       if(this.contentCategory()==='method' && Object.hasOwn(options,key))return options[key].size>0;
@@ -1192,13 +1242,24 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       }
       select.value=legacy?'legacy':familyId?'id:'+familyId:familyState?'state:'+familyState:'';
     }
+    selectedChapter(catalog, kind) {
+      const filters=this.filters;
+      if (!filters.chapter) return;
+      const chapters=catalog.chapters[kind];
+      if (!chapters.has(filters.chapter) && this.indexState==='ready') {
+        const key=core.chapterFilterKey(filters.chapter,catalog.items,filters.subject);
+        if (chapters.has(key)) filters.chapter=key;
+      }
+      return chapters.get(filters.chapter) || catalog.legacyChapters[kind].get(filters.chapter);
+    }
     pruneSubjectFilters() {
       if (this.indexState!=='ready') return;
       const filters=this.filters,catalog=this.filterCatalog();
-      const {chapters,options,familyCounts,nodes}=catalog;
-      const chapter=chapters.get(filters.chapter);
-      if (!chapter) delete filters.chapter;
-      if (!chapter?.children.has(filters.section)) delete filters.section;
+      const {options,familyCounts,nodes}=catalog;
+      const chapter=this.selectedChapter(catalog,filters.kind);
+      const questionChapter=this.selectedChapter(catalog,'question');
+      if (!chapter && !questionChapter) delete filters.chapter;
+      if (!chapter?.children.has(filters.section) && !questionChapter?.children.has(filters.section)) delete filters.section;
       if (filters.subject==='初中数学') delete filters.teachingStage;
       if (filters.familyId && !familyCounts.has(filters.familyId)) delete filters.familyId;
       const current=options[this.contentCategory()];
@@ -1213,7 +1274,9 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         // has a note with the same title. Plain labels can match in both subjects.
         const match=catalog.resolveKnowledge(value);
         const outsideNote=match.nodeKey && match.literalTarget===null && !nodes.has(match.nodeKey);
-        const inScope={kind:filters.kind,contentCategory:this.contentCategory(),subject:filters.subject,chapter:filters.chapter,section:filters.section,knowledge:value};
+        const inScope={kind:filters.kind,contentCategory:this.contentCategory(),subject:filters.subject,knowledge:value};
+        if (this.filterApplies('chapter')) inScope.chapter=filters.chapter;
+        if (this.filterApplies('section')) inScope.section=filters.section;
         if (outsideNote || !core.filterItems(this.index,inScope).length) delete filters.knowledge;
       }
     }
@@ -1222,13 +1285,14 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const catalog=this.filterCatalog(), {nodes,empty}=catalog;
       const filters=this.filters,questionTab=filters.kind==='question',ready=this.indexState==='ready';
       const options=catalog.options[this.contentCategory()];
-      const chapters=catalog.chapters;
-      if (questionTab && ready && filters.chapter && !chapters.has(filters.chapter)) {
+      const chapters=catalog.chapters[filters.kind];
+      const chapter=this.contentCategory()==='method'?undefined:this.selectedChapter(catalog,filters.kind);
+      const sections=chapter?.children || empty;
+      if (questionTab && ready && filters.chapter && !chapter) {
         delete filters.chapter; delete filters.section;
       }
-      const chapter=chapters.get(filters.chapter),sections=chapter?.children || empty;
-      if (questionTab && ready && filters.section && !sections.has(filters.section)) delete filters.section;
-      const scope=questionTab && chapter && (chapter.children.get(filters.section)||chapter);
+      if ((questionTab || sections.size) && ready && filters.section && !sections.has(filters.section)) delete filters.section;
+      const scope=sections.get(filters.section) || chapter;
       const choices=this.knowledgeChoices(catalog,scope?scope.knowledge:options.knowledge), knowledge=choices.values;
       if (ready && filters.knowledge==='all') delete filters.knowledge;
       const equivalent=filters.knowledge && filters.knowledge!=='all' && !knowledge.has(filters.knowledge) &&
@@ -1236,7 +1300,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       if (ready && equivalent) filters.knowledge=equivalent;
       if (ready && scope && filters.knowledge && !knowledge.has(filters.knowledge) && !scope.nodeKeys.has(filters.knowledge)) {
         // Older saved layouts can identify a note by its alias or bare ID.
-        if (nodes.has(filters.knowledge) || !core.filterItems(this.index,{kind:'question',subject:filters.subject,
+        if (nodes.has(filters.knowledge) || !core.filterItems(this.index,{kind:filters.kind,contentCategory:this.contentCategory(),subject:filters.subject,
           chapter:filters.chapter,section:filters.section,knowledge:filters.knowledge}).length) delete filters.knowledge;
       }
       if (filters.subject==='初中数学') delete filters.teachingStage;
@@ -1264,8 +1328,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           if (extra) sorted.push(extra);
           const knowledgeLabels=key==='knowledge'?this.knowledgeOptionLabels(sorted,nodes):null;
           select.replaceChildren();this.el('option',select,'',prompt).value='';
-          for (const value of sorted.sort(sortLabels)) {
-            const label=knowledgeLabels?knowledgeLabels.get(value):key==='questionType'?typeNames[value]||value:labelOf(value);
+          for (const value of sorted.sort(key==='chapter'?(a,b)=>sortLabels(core.chapterLabel(a),core.chapterLabel(b)):sortLabels)) {
+            const label=knowledgeLabels?knowledgeLabels.get(value):key==='questionType'?typeNames[value]||value:key==='chapter' && chapters.get(value)?.highSchoolOnly?core.chapterDisplayLabel(value):labelOf(value);
             const option=this.el('option',select,'',label);option.value=value;
             if(key==='knowledge'){
               const node=nodes.get(value);
@@ -1286,6 +1350,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.resetUsageFilter();
       this.resetSearchInput();
       this.populateFilters();
+      this.renderTree();
       this.renderResults();
     }
     syncUsageMode() {
@@ -1372,39 +1437,69 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.retryFilesButton=this.button(this.scanFailures,'只重试失败文件',()=>this.scan());
       this.retryFilesButton.disabled=this.actionBusy||this.scanBusy;
     }
+    directoryNodeKeys(catalog) {
+      const {chapter,section}=this.filters;
+      if (!chapter || !this.filterApplies('chapter')) return null;
+      // Some question banks organize chapters independently of their knowledge
+      // folders. In that case the resolved question links supply the directory.
+      const notes=catalog.chapters.knowledge.get(chapter) || catalog.legacyChapters.knowledge.get(chapter);
+      const source=notes || (this.filters.kind==='question' && this.selectedChapter(catalog,'question'));
+      const scope=section && this.filterApplies('section')?source?.children?.get(section):source;
+      return scope?.nodeKeys || catalog.empty;
+    }
+    renderDirectoryRow(parent,item,methods) {
+      const row=this.el('div',parent,'mwb-assembly-tree-row');
+      const title=this.button(row,item.title,()=>this.showItem(item),'mwb-assembly-tree-item');
+      title.title=item.path;
+      if (methods) return;
+      const related=this.button(row,'关联题',()=>{
+        if(this.contentCategory()!=='question'){this.setContentCategory('question');this.syncSubjectControls();}
+        this.resetSearchInput();
+        this.filters.kind='question';this.filters.knowledge=item.key;this.limit=100;
+        if (this.filters.chapter) {
+          const scope={kind:'question',subject:this.filters.subject,chapter:this.filters.chapter,section:this.filters.section,knowledge:item.key};
+          if (!core.filterItems(this.index,scope).length) {
+            delete this.filters.section;
+            if (!core.filterItems(this.index,{...scope,section:''}).length) delete this.filters.chapter;
+          }
+        }
+        this.clearItemPreview();this.populateFilters();this.renderTree();this.updateTabs();this.renderResults();
+        this.switchPane('library');this.resultsDisclosure.open=true;this.resultsSummary.focus();
+      });
+      related.title='按此知识点筛选题目';
+    }
+    renderDirectoryFolders(items,methods,label) {
+      const groups=new Map();
+      for (const item of items) {
+        const folder=item.path.includes('/')?item.path.slice(0,item.path.lastIndexOf('/')):'根目录';
+        const leaf=folder.split('/').at(-1);
+        const chapter=!methods && leaf===core.itemChapterRaw(item) && core.itemChapterKey(item);
+        // Merge numbered aliases only among sibling folders in the same collection.
+        const numbered=chapter && /^(?:教材|选择性必修 )?\d+(?:A|B)?$/.test(chapter);
+        const parent=folder.slice(0,folder.lastIndexOf('/')+1);
+        const group=numbered?JSON.stringify([item.subject,parent,chapter]):folder;
+        if(!groups.has(group)) groups.set(group,{label:numbered && item.subject==='高中数学'?core.chapterDisplayLabel(chapter):numbered?chapter:leaf,sortKey:numbered?parent+core.chapterLabel(chapter):folder,items:[]});
+        groups.get(group).items.push(item);
+      }
+      if(!groups.size) this.el('p',this.tree,'mwb-assembly-muted','尚未读取'+label+'笔记。');
+      for(const {label,items} of [...groups.values()].sort((a,b)=>sortLabels(a.sortKey,b.sortKey))) {
+        const details=this.el('details',this.tree);this.el('summary',details,'',label+`（${items.length}）`);
+        for (const item of items) this.renderDirectoryRow(details,item,methods);
+      }
+    }
     renderTree() {
       this.renderFailedFiles();
       if (!this.tree) return;
       const methods=this.contentCategory()==='method',label=methods?'方法':'知识';
       this.tree.replaceChildren();this.el('h3',this.tree,'',label+'目录');
-      const groups=new Map();
-      const catalog=this.filterCatalog();
-      for (const item of methods?catalog.methodNotes:catalog.nodes.values()) {
-        const group=item.path.includes('/')?item.path.slice(0,item.path.lastIndexOf('/')):'根目录';
-        if(!groups.has(group)) groups.set(group,[]);groups.get(group).push(item);
-      }
-      if(!groups.size) this.el('p',this.tree,'mwb-assembly-muted','尚未读取'+label+'笔记。');
-      for(const [group,items] of [...groups].sort((a,b)=>a[0].localeCompare(b[0],'zh-CN',{numeric:true}))) {
-        const details=this.el('details',this.tree);this.el('summary',details,'',group.split('/').at(-1)+`（${items.length}）`);
-        for(const item of items) {
-          const row=this.el('div',details,'mwb-assembly-tree-row');
-          this.button(row,item.title,()=>this.showItem(item),'mwb-assembly-tree-item');
-          if(methods)continue;
-          const related=this.button(row,'关联题',()=>{
-            if(this.contentCategory()!=='question'){this.setContentCategory('question');this.syncSubjectControls();}
-            this.resetSearchInput();
-            this.filters.kind='question';this.filters.knowledge=item.key;this.limit=100;
-            if (this.filters.chapter) {
-              const scope={kind:'question',subject:this.filters.subject,chapter:this.filters.chapter,section:this.filters.section,knowledge:item.key};
-              if (!core.filterItems(this.index,scope).length) {
-                delete this.filters.section;
-                if (!core.filterItems(this.index,{...scope,section:''}).length) delete this.filters.chapter;
-              }
-            }
-            this.clearItemPreview();this.populateFilters();this.updateTabs();this.renderResults();
-            this.switchPane('library');this.resultsDisclosure.open=true;this.resultsSummary.focus();
-          });related.title='按此知识点筛选题目';
-        }
+      const catalog=this.filterCatalog(),keys=this.directoryNodeKeys(catalog);
+      if (keys) {
+        const items=[...keys].map(key=>catalog.nodes.get(key)).filter(Boolean);
+        items.sort((a,b)=>sortLabels(a.title,b.title) || sortLabels(a.path,b.path));
+        for (const item of items) this.renderDirectoryRow(this.tree,item,false);
+        if (!items.length) this.el('p',this.tree,'mwb-assembly-muted','当前'+(this.filters.section?'小节':'章节')+'暂无关联知识笔记。');
+      } else {
+        this.renderDirectoryFolders(methods?catalog.methodNotes:catalog.nodes.values(),methods,label);
       }
       const issues=(this.index.issues||[]).filter(issue=>!(issue?.code==='read-error' && issue.retryable && issue.path));
       if(issues.length){
@@ -1496,7 +1591,9 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           if (key==='familyId') delete this.filters.familyState;
           this.limit=100;
           if(key==='query')this.resetSearchInput();
-          this.populateFilters();this.renderResults();
+          this.populateFilters();
+          if (key==='chapter' || key==='section') this.renderTree();
+          this.renderResults();
           this.app.workspace.requestSaveLayout?.();
         },'mwb-assembly-filter-chip');
         chip.dataset.filterKey=key;chip.setAttribute('aria-label',`清除${label}筛选`);
@@ -1512,14 +1609,14 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     }
     navigateQuestionResults(filters,message) {
       if(this.closed)return;
-      if(this.contentCategory()!=='question'){this.setContentCategory('question');this.syncSubjectControls();this.renderTree();}
+      if(this.contentCategory()!=='question'){this.setContentCategory('question');this.syncSubjectControls();}
       const subject=this.filters.subject;
       this.filters={...filters};if(subject!==undefined)this.filters.subject=subject;
       this.limit=100;
       this.resetUsageFilter?.();this.clearItemPreview();
       this.workspaceAnchors.library=null;this.workspaceScroll.library=0;
       this.resetSearchInput();
-      this.populateFilters();this.updateTabs();this.switchPane('library');
+      this.populateFilters();this.renderTree();this.updateTabs();this.switchPane('library');
       if(this.workspaceMode!=='library')this.switchWorkspaceMode('library');else this.renderResults();
       this.resultsDisclosure.open=true;
       const target=this.results.querySelector('.mwb-assembly-family-title')||this.resultsSummary;
@@ -1560,7 +1657,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       let items=[];
       try{
         const matches=core.filterItems(this.index,filters);
-        items=this.filterByUsage(matches);
+        const sectionNodes=filters.kind==='knowledge' && filters.section && this.directoryNodeKeys(this.filterCatalog());
+        items=this.filterByUsage(sectionNodes?matches.filter(item=>sectionNodes.has(item.key)):matches);
       } catch(error){
         this.resultsSummary.textContent='使用筛选未就绪';
         const empty=this.emptyState(this.results,'使用记录待核对',errorText(error));
