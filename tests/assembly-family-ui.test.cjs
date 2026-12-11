@@ -158,7 +158,7 @@ async function browserCases(sources) {
   });
 
   const questionCards=view=>[...view.results.querySelectorAll('.mwb-assembly-result')];
-  const activeFilters=view=>Object.fromEntries(Object.entries(view.filters).filter(([key,value])=>key==='kind'||key==='query'||value!==''));
+  const activeFilters=view=>Object.fromEntries(Object.entries(view.filters).filter(([key,value])=>key!=='subject'&&(key==='kind'||key==='query'||value!=='')));
   const familyButton=(view,path)=>button(questionCards(view).find(card=>card.dataset.sourcePath===path),'查看题族');
   async function openNavigationView(f,extra={}) {
     f.modal.close();const Type=createView({ItemView,Component,Notice:class{},core,service:f.service,renderMarkdown:f.renderMarkdown,...extra});
@@ -240,6 +240,7 @@ async function browserCases(sources) {
     const overview=view.results.querySelector('.mwb-assembly-family-overview'),heading=overview?.querySelector('.mwb-assembly-family-title');
     ok(heading&&heading.textContent==='题族：同族甲','view-family click did not show the family destination');
     eq(activeFilters(view),{kind:'question',query:'',familyId:'同族甲'},'family navigation retained old content filters');
+    ok(view.filters.subject==='高中数学','family navigation left the selected subject');
     ok(questionCards(view).length===3&&document.activeElement===heading,'family overview did not receive focus or show all three members');
     ok(typeof view.showFamily==='function'&&typeof view.navigateQuestionResults==='function','family navigation is not routed through the shared navigation methods');
     const sameFamilyButton=familyButton(view,'题库/A.md'),source=view.index.items.find(item=>item.id==='A');
@@ -280,9 +281,114 @@ async function browserCases(sources) {
     ok(questionCards(view).length===1&&questionCards(view)[0].dataset.sourcePath==='题库/D.md','singleton lookup removed its own source');
     const back=button(overview,'返回全部题目');ok(back,'family overview has no return path');back.click();await pause();
     eq(activeFilters(view),{kind:'question',query:''},'return-all retained a family or content filter');
+    ok(view.filters.subject==='高中数学','return-all left the selected subject');
     ok(questionCards(view).length===4&&!view.results.querySelector('.mwb-assembly-family-overview'),'return-all did not restore the complete question list');
     ok(view.workspaceMode==='library'&&view.activePane==='library'&&view.resultsDisclosure.open,'return-all did not make the destination visible');
     assertNoNavigationWrite(f,before);
+  });
+  await check('subject navigation scopes family counts and knowledge, retaining shared chapter and label filters',async()=>{
+    const f=await fixture({open:false});
+    const common={chapter:'共同章节',section:'相同小节',family:'同族甲'};
+    f.file('题库/初.md',question('初',{...common,subject:'初中数学',knowledge_nodes:['共用标签','初中标签','[[知识/初级/同名页]]']}));
+    f.file('题库/高.md',question('高',{...common,subject:'高中数学',knowledge_nodes:['共用标签','高中标签','[[知识/高级/同名页]]']}));
+    for (const [stage,subject,id] of [['初级','初中数学','K-J'],['高级','高中数学','K-H']]) {
+      const fields={id,subject,title:'同名页',knowledge_nodes:[stage+'知识']};
+      f.file('知识/'+stage+'/同名页.md','---\n'+JSON.stringify(fields)+'\n---\n'+stage);
+    }
+    await f.service.saveSettings({...await f.service.loadSettings(),knowledgeRoots:['知识']});
+    const view=await openNavigationView(f),before=navigationSnapshot(f);
+    const switchTo=async subject=>{button(view.subjectButtons,subject).click();await pause();ok(view.filters.subject===subject,'subject switch did not take effect');};
+    const hasOption=(select,value)=>[...select.options].some(option=>option.value===value);
+    const memberCount=()=>[...view.filterSelects.familyId.options].find(option=>option.value==='id:同族甲')?.textContent;
+    const verify=(stage,other,count)=>{
+      ok(view.tree.querySelectorAll('.mwb-assembly-tree-row').length===1&&view.tree.textContent.includes(stage+'级')&&!view.tree.textContent.includes(other+'级'),'knowledge tree crossed subjects');
+      ok(memberCount()?.includes(count+' 题'),'stale subject family count');
+      ok(hasOption(view.filterSelects.knowledge,stage+'中标签')&&!hasOption(view.filterSelects.knowledge,other+'中标签'),'knowledge options crossed subjects');
+    };
+    await switchTo('高中数学');verify('高','初',4);
+    change(view.filterSelects.chapter,common.chapter);change(view.filterSelects.section,common.section);change(view.filterSelects.knowledge,'共用标签');
+    await switchTo('初中数学');verify('初','高',1);
+    ok(view.filters.chapter===common.chapter&&view.filters.section===common.section&&view.filters.knowledge==='共用标签','switch dropped common scope');
+    button(view.tree,'关联题').click();await pause();
+    ok(view.filters.subject==='初中数学'&&view.filters.knowledge==='id:K-J','knowledge navigation left subject or selected another identically named note');
+    await switchTo('高中数学');verify('高','初',4);
+    ok(!view.filters.knowledge,'previous subject’s concrete note survived');
+    familyButton(view,'题库/高.md').click();await pause();
+    ok(questionCards(view).length===4&&view.results.querySelector('.mwb-assembly-family-overview').textContent.includes('已收录 4 道题'),'family overview included another subject');
+    await switchTo('初中数学');
+    ok(view.filters.familyId==='同族甲'&&questionCards(view).length===1,'shared family selector lost its new subject membership');
+    assertNoNavigationWrite(f,before);
+  });
+  await check('desktop buttons switch bound folders without rescanning and persist edited folder lists on reopen',async()=>{
+    const f=await fixture({open:false});
+    const junior='初中数学',senior='高中数学';
+    const juniorRoots={questionRoots:['资料/甲卷'],knowledgeRoots:['资料/甲册']};
+    const seniorRoots={questionRoots:['备课/乙卷'],knowledgeRoots:['备课/乙册']};
+    const extraRoots={questionRoots:['补编/新卷'],knowledgeRoots:['补编/新册']};
+    for(const [roots,id,wrongSubject] of [[juniorRoots,'J',senior],[seniorRoots,'S',junior],[extraRoots,'J2',senior]]) {
+      f.file(roots.questionRoots[0]+'/'+id+'.md',question(id,{subject:wrongSubject}));
+      const note={id:'K-'+id,title:id+'知识'};
+      f.file(roots.knowledgeRoots[0]+'/'+id+'.md','---\n'+JSON.stringify(note)+'\n---\n知识正文');
+    }
+    await f.service.saveSettings({subjectRoots:{[junior]:juniorRoots,[senior]:seniorRoots},recursive:true});
+    const calls={scan:0,browseIndex:0};
+    for(const operation of Object.keys(calls)){
+      const run=f.service[operation];
+      f.service[operation]=(...args)=>{calls[operation]++;return run(...args);};
+    }
+    let view=await openNavigationView(f);
+    view.setPlan(core.createPlan());
+    const firstClose=f.close;
+    f.close=async()=>{if(!view.closed)await view.onClose();await firstClose();};
+    const click=async(root,label)=>{const control=button(root,label);ok(control,'missing '+label);control.click();await pause();};
+    const switchTo=async subject=>{
+      const before={...calls};await click(view.subjectButtons,subject);
+      eq(calls,before,'switch triggered a source scan');
+      ok(button(view.subjectButtons,subject).getAttribute('aria-pressed')==='true','new subject was not selected');
+    };
+    const directories=()=>[view.questionRootsInput.value,view.knowledgeRootsInput.value];
+    const questionPath=(roots,id)=>roots.questionRoots[0]+'/'+id+'.md';
+    const paths=()=>questionCards(view).map(card=>card.dataset.sourcePath).sort();
+    eq([...view.subjectButtons.children].map(el=>el.textContent),[junior,senior],'standard school switch had an extra scope');
+    eq([...view.left.querySelectorAll('button,textarea,input,select,summary')].slice(0,2).map(el=>el.textContent),[junior,senior],'subject buttons must precede the content directories and the other filters');
+    ok(!view.configDetails.open&&view.filters.subject===senior,'initial high school context or collapsed settings lost');
+    eq(directories(),[...seniorRoots.questionRoots,...seniorRoots.knowledgeRoots],'senior folder values');
+    eq(paths(),[questionPath(seniorRoots,'S')],'mislabelled question was not owned by its configured directory');
+    questionCards(view)[0].querySelector('.mwb-assembly-add').click();await pause();
+    const selected=clone(view.plan);
+    ok(selected.entries.length===1&&selected.entries[0].sourceId==='S','senior question was not added before switching');
+    await click(view.tabs,'知识');eq(paths(),[seniorRoots.knowledgeRoots[0]+'/S.md'],'senior knowledge folder');
+    await switchTo(junior);eq(paths(),[juniorRoots.knowledgeRoots[0]+'/J.md'],'junior knowledge folder');
+    eq(directories(),[...juniorRoots.questionRoots,...juniorRoots.knowledgeRoots],'junior folder values');
+    eq(view.plan,selected,'switch or knowledge tab changed the selected senior question');
+    await click(view.tabs,'题目');eq(paths(),[questionPath(juniorRoots,'J')],'junior question folder');
+    change(view.filterSelects.questionType,'choice');await click(view.left,'清除筛选');
+    ok(!view.filters.questionType&&view.filters.subject===junior,'clear filters removed school or failed to clear question type');
+    view.configDetails.open=true;
+    const draft=[juniorRoots.questionRoots[0]+'\n'+extraRoots.questionRoots[0],juniorRoots.knowledgeRoots[0]+'\n'+extraRoots.knowledgeRoots[0]];
+    for(const [input,value] of [[view.questionRootsInput,draft[0]],[view.knowledgeRootsInput,draft[1]]]){
+      input.value=value;input.dispatchEvent(new Event('input',{bubbles:true}));
+    }
+    await switchTo(senior);eq(directories(),[...seniorRoots.questionRoots,...seniorRoots.knowledgeRoots],'junior draft leaked into senior settings');
+    await switchTo(junior);eq(directories(),draft,'switch away and back lost the directory draft');
+    eq(paths(),[questionPath(juniorRoots,'J')],'unapplied directory draft changed the index');
+    const priorScans=calls.browseIndex;
+    view.configDetails.open=true;await click(view.configDetails,'应用目录并刷新');
+    await until(()=>!view.savingRoots&&!view.scanBusy,'applying the folder edits did not finish');
+    ok(calls.browseIndex===priorScans+1,'saved directories did not refresh the browse index exactly once');
+    eq(paths(),[questionPath(juniorRoots,'J'),questionPath(extraRoots,'J2')].sort(),'new junior folder did not supply results');
+    eq(view.plan,selected,'applying junior directories changed the senior plan entry');
+    ok(core.resolvePlan(view.plan,view.index).entries.every(row=>row.status==='ok'),'the senior source stopped resolving from the junior context');
+    await view.onClose();
+    const freshService=createService(f.plugin,{core,blueprintEngine,familyEngine,parseYaml:JSON.parse});
+    const Type=createView({ItemView,Component,Notice:class{},core,service:freshService,renderMarkdown:f.renderMarkdown});
+    view=new Type({app:f.app},f.plugin);await view.onOpen();
+    ok(view.filters.subject===junior,'fresh view did not remember the last selected school');
+    eq(directories(),draft,'fresh service/view did not load the saved directories');
+    eq(paths(),[questionPath(juniorRoots,'J'),questionPath(extraRoots,'J2')].sort(),'reopened view lost updated junior questions');
+    await click(view.tabs,'知识');eq(paths(),[juniorRoots.knowledgeRoots[0]+'/J.md',extraRoots.knowledgeRoots[0]+'/J2.md'].sort(),'reopened view lost updated junior knowledge');
+    await click(view.subjectButtons,senior);
+    eq(directories(),[...seniorRoots.questionRoots,...seniorRoots.knowledgeRoots],'saving junior roots erased the senior binding');
   });
   const output=document.createElement('pre');output.id='mwb-test-results';output.textContent=JSON.stringify(results);document.body.append(output);
 }

@@ -77,11 +77,11 @@ export async function runCases(extraCases,manifest) {
   class ItemView extends Component {
     constructor(leaf) { super(); this.app=leaf.app; this.contentEl=document.createElement('div'); document.body.append(this.contentEl); }
   }
-  function createHost({android=true,path,reading=false,renderMarkdown}={}) {
+  function createHost({android=true,path,reading=false,renderMarkdown,assemblySettings}={}) {
     const nodes = new Map(), watchers = new Set(), commands=new Map(), views=new Map(), reads=[];
     const encoder=new TextEncoder(), decoder=new TextDecoder('utf-8',{ignoreBOM:true});
     const byteCount=body=>typeof body==='string'?encoder.encode(body).byteLength:body.byteLength;
-    let data={assemblySettings:{questionRoots:['题库'],knowledgeRoots:[],recursive:true}}, activeLeaf;
+    let data={assemblySettings:assemblySettings ?? {questionRoots:['题库'],knowledgeRoots:[],recursive:true}}, activeLeaf;
     const emit=(event,node) => { for(const ref of watchers) if(ref.event===event) ref.callback(node); };
     function folder(path) {
       if(nodes.has(path)) return nodes.get(path);
@@ -116,7 +116,11 @@ export async function runCases(extraCases,manifest) {
       metadataCache:{getCache:()=>({frontmatter:{type:'题卡',question_type:'fill_blank'}}),getFirstLinkpathDest:target=>nodes.get(target) || nodes.get(target+'.md') || null},
       workspace:{layoutReady:true,onLayoutReady:f=>f(),requestSaveLayout(){},on:()=>({}),
         getLeavesOfType:type=>type==='markdown' && reading ? [{view:reader}] : activeLeaf?.type===type ? [activeLeaf] : [],
-        getLeaf:()=>({app, async setViewState({type}) {this.type=type; this.view=views.get(type)(this); activeLeaf=this; await this.view.onOpen();}}),
+        getLeaf:()=>({app, async setViewState({type,state}) {
+          this.type=type;this.view=views.get(type)(this);activeLeaf=this;
+          if(state)await this.view.setState(state,{});
+          await this.view.onOpen();
+        }}),
         revealLeaf:async()=>{}}};
     class Plugin extends Component {
       constructor() {super();this.app=app;this.manifest={...manifest};}
@@ -156,6 +160,67 @@ export async function runCases(extraCases,manifest) {
   }
   const button=(row,label)=>[...row.querySelectorAll('button')].find(x=>x.textContent===label);
   const ids=(view)=>[...view.results.querySelectorAll('[data-source-path]')].map(x=>x.dataset.sourcePath);
+  const juniorQuestions='数学教学/初中题库', seniorQuestions='数学教学/高中题库';
+  const juniorKnowledge='数学教学/初中知识', seniorKnowledge='数学教学/高中知识';
+  await run('mobile subject buttons scope questions, knowledge and directories while retaining the arrangement and restored layout',{
+    assemblySettings:{questionRoots:[juniorQuestions,seniorQuestions],knowledgeRoots:[seniorKnowledge,juniorKnowledge],recursive:true}
+  },async h=>{
+    const source=(path,metadata)=>h.file(path,'---\n'+JSON.stringify(metadata)+'\n---\n'+metadata.title).path;
+    const high=source(seniorQuestions+'/数列/QH.md',{id:'QH',title:'等差数列',question_type:'fill_blank'});
+    const low=source(juniorQuestions+'/三角形/QJ.md',{id:'QJ',title:'三角形内角',question_type:'fill_blank'});
+    const highNote=source(seniorKnowledge+'/KH.md',{id:'KH',title:'数列通项'});
+    const lowNote=source(juniorKnowledge+'/KJ.md',{id:'KJ',title:'三角形内角和'});
+    let view=await h.open();
+    const checkSubject=(name,qRoot,kRoot)=>{
+      for(const subject of ['初中数学','高中数学'])
+        equal(button(view.left,subject)?.getAttribute('aria-pressed'),String(subject===name),'active subject '+subject);
+      equal(view.questionRootsInput.value,qRoot,'question directory for '+name);
+      equal(view.knowledgeRootsInput.value,kRoot,'knowledge directory for '+name);
+    };
+    const resultIs=path=>ids(view).length===1&&ids(view)[0]===path;
+    equal([...view.left.querySelectorAll('button,input,summary,select,textarea')].slice(0,2).map(el=>el.textContent).sort(),
+      ['初中数学','高中数学'],'subject buttons precede the directory editor and all other filters');
+    checkSubject('高中数学',seniorQuestions,seniorKnowledge);
+    equal(ids(view),[high],'initial high-school questions');
+    button(view.results,'加入').click();
+    await until(()=>view.plan.entries.length===1,'added high-school question');
+    button(view.tabs,'知识').click();
+    await until(()=>resultIs(highNote),'high-school knowledge tab');
+    button(view.left,'初中数学').click();
+    await until(()=>resultIs(lowNote),'switching school updates the open knowledge tab');
+    checkSubject('初中数学',juniorQuestions,juniorKnowledge);
+    ok(button(view.tree,'三角形内角和')&&!button(view.tree,'数列通项'),'knowledge tree follows the subject');
+    button(view.tabs,'题目').click();
+    await until(()=>resultIs(low),'junior questions in their nested question directory');
+    view.searchInput.value='无此题';
+    view.searchInput.dispatchEvent(new Event('input',{bubbles:true}));
+    await until(()=>!ids(view).length,'junior search with no matches');
+    button(view.left,'清除筛选').click();
+    await until(()=>resultIs(low),'clearing criteria recovers only junior questions');
+    checkSubject('初中数学',juniorQuestions,juniorKnowledge);
+    button(view.results,'加入').click();
+    await until(()=>view.plan.entries.length===2,'added junior question');
+    const state=JSON.parse(JSON.stringify(view.getState())), type=view.getViewType();
+    await view.onClose();
+    view.contentEl.remove();
+    const leaf=h.app.workspace.getLeaf();
+    await leaf.setViewState({type,state});
+    view=leaf.view;
+    checkSubject('初中数学',juniorQuestions,juniorKnowledge);
+    equal(ids(view),[low],'restored question list');
+    equal(view.plan.entries.map(entry=>entry.sourceId),['QH','QJ'],'plan across a subject change and reopen');
+    button(view.left,'高中数学').click();
+    await until(()=>resultIs(high),'switch back to high-school questions');
+    ok(button(view.results,'已加入')?.disabled,'high-school question remains in arrangement');
+  });
+  await run('mobile starts in junior mathematics when only junior directories are configured',{
+    assemblySettings:{questionRoots:[juniorQuestions],knowledgeRoots:[],recursive:true}
+  },async h=>{
+    const only=h.file(juniorQuestions+'/Q.md','---\n{"id":"Q","question_type":"fill_blank"}\n---\n初中题');
+    const view=await h.open();
+    equal(button(view.left,'初中数学')?.getAttribute('aria-pressed'),'true','junior subject selected');
+    equal(ids(view),[only.path],'junior-only library opens directly');
+  });
   await run('unsupported iOS registers no commands, service or reading styles',{android:false},async h=>{
     equal([...new Set(h.required)],['obsidian'],'required modules');equal(h.commands.size,0,'commands');
     ok(!h.instance.assemblyService&&!document.body.classList.contains('mathsemble-mobile-active'),'iOS startup');

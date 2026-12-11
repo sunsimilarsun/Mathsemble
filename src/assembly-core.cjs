@@ -14,6 +14,7 @@ const FORBIDDEN = new Set(['__proto__', 'prototype', 'constructor']);
 const ROLES = Object.freeze({example:'例题', '例题':'例题', variant:'变式', '变式':'变式',
   practice:'训练', problem:'训练', '训练':'训练', '练习':'训练'});
 const TIERS = ['核心','基础','培优','扩展'];
+const MATH_SUBJECTS = Object.freeze(['初中数学','高中数学']);
 const TEACHING_STAGES = Object.freeze(['高一上','高一下','高二上','高二下','总复习']);
 const text = value => typeof value === 'string' ? value.trim() : '';
 const fold = value => String(value ?? '').normalize('NFKC').toLocaleLowerCase().trim();
@@ -237,10 +238,29 @@ function questionScope(path, metadata, questionRoots) {
   return {chapter, section, teachingStages, stageTierContexts:normalizeStageTierContexts(metadata, teachingStages)};
 }
 
-function buildIndex(records, {questionRoots = []} = {}) {
+function buildIndex(records, {questionRoots = [],subjectRoots = {},recursive = true} = {}) {
   if (!Array.isArray(records)) throw new TypeError('索引输入必须为列表');
   const items = [], issues = [], paths = new Set(), ids = new Map();
   const roots = questionRoots.map(normalizePath).sort((a,b) => a.length - b.length);
+  const directorySubjects = {question:new Map(),knowledge:new Map()};
+  const boundSubjects = new Set();
+  for (const subject of MATH_SUBJECTS) {
+    for (const [kind,map] of Object.entries(directorySubjects)) {
+      for (const root of subjectRoots[subject]?.[kind+'Roots'] || []) {
+        map.set(root,subject);
+        boundSubjects.add(subject);
+      }
+    }
+  }
+  function subjectFor(path,kind) {
+    const directories = directorySubjects[kind];
+    if (directories.size) {
+      for (let end=path.lastIndexOf('/'); end>=0; end=path.lastIndexOf('/',end-1)) {
+        const subject = directories.get(path.slice(0,end));
+        if (subject || !recursive) return subject;
+      }
+    }
+  }
   for (const record of records) {
     if (!record || !['question','knowledge'].includes(record.kind) || typeof record.markdown !== 'string' ||
       !text(record.path) || !/\.md$/i.test(record.path)) {
@@ -255,6 +275,8 @@ function buildIndex(records, {questionRoots = []} = {}) {
     const metadata = record.metadata && typeof record.metadata === 'object' && !Array.isArray(record.metadata)
       ? {...record.metadata} : {};
     const id = text(metadata.id);
+    const directorySubject = subjectFor(path,record.kind);
+    const subject = directorySubject || text(metadata.subject);
     const question = record.kind === 'question' ? questionScope(path,metadata,roots) : {};
     const contexts = question.stageTierContexts;
     const tiers = contexts?.length ? TIERS.filter(tier => contexts.some(row => row.tier === tier)) : normalizeTiers(metadata,record.kind);
@@ -262,13 +284,16 @@ function buildIndex(records, {questionRoots = []} = {}) {
       ...question,
       title:text(metadata.title) || basename(path), markdown:record.markdown, metadata,
       aliases:labels(metadata.aliases), knowledgeNodes:labels(metadata.knowledge_nodes),
-      subject:text(metadata.subject), questionType:text(metadata.question_type || metadata.type),
+      subject, questionType:text(metadata.question_type || metadata.type),
       difficulty:metadata.difficulty !== null && metadata.difficulty !== '' &&
         Number.isInteger(Number(metadata.difficulty)) && Number(metadata.difficulty) >= 1 && Number(metadata.difficulty) <= 5
         ? Number(metadata.difficulty) : null,
       tiers, tier:tiers.join(' / '), role:normalizeRole(metadata.role || metadata.teaching_role),
       roles:[...new Set([...list(metadata.roles),...list(metadata.role || metadata.teaching_role)].map(normalizeRole))],
       methods:labels(metadata.methods), source:text(metadata.source), fingerprint:fingerprint(record.markdown)};
+    // Keep the original subject available for links and the full library. Once
+    // a subject has explicit roots, unbound notes belong only to the legacy view.
+    if (!directorySubject && boundSubjects.has(subject)) item.outsideSubjectRoots = true;
     items.push(item);
     if (id) { if (!ids.has(id)) ids.set(id, []); ids.get(id).push(item); }
   }
@@ -349,7 +374,7 @@ function filterItems(index, filters = {}) {
     if (familyIds.length && (item.kind!=='question' || item.familyState!=='classified' ||
       !familyIds.some(value=>typeof value==='string'&&relatedFamilies(item).includes(value.trim())))) return false;
     if (familyStates.length && (item.kind!=='question' || !familyStates.includes(item.familyState))) return false;
-    if ((kinds.size && !kinds.has(fold(item.kind))) || (subjects.size && !subjects.has(fold(item.subject))) ||
+    if ((kinds.size && !kinds.has(fold(item.kind))) || (subjects.size && (item.outsideSubjectRoots || !subjects.has(fold(item.subject)))) ||
       (types.size && !types.has(fold(item.questionType))) || (difficulty.size && !difficulty.has(fold(item.difficulty))) ||
       (!contextual && tiers.size && !item.tiers.some(tier => tiers.has(fold(tier)))) || (roles.size && !item.roles.some(role => roles.has(fold(role)))) ||
       (methodTargets.size && !item.methods.some(value => methodTargets.has(fold(parseKnowledgeRef(value).target))))) return false;
@@ -648,7 +673,7 @@ function resolvePlan(plan,index) {
 
 module.exports={questionTypeLabels,buildIndex,filterItems,selectQuestions,addSelectedQuestions,createPlan,addItem,addSection,removeEntry,moveEntry,getSections,moveSection,updateEntry,
   resolvePlan,validatePlan,defaultCourse,defaultOutputSettings,validateCourse,validateOutputSettings,
-  TEACHING_STAGES,normalizeTeachingStages,normalizeRole,normalizeFamilyMetadata,familyGroups,relatedFamilies,parseKnowledgeRef,createKnowledgeFilterResolver,fingerprint,
+  MATH_SUBJECTS,TEACHING_STAGES,normalizeTeachingStages,normalizeRole,normalizeFamilyMetadata,familyGroups,relatedFamilies,parseKnowledgeRef,createKnowledgeFilterResolver,fingerprint,
   splitFrontmatter:fragments.splitFrontmatter,
   validateScore:fragments.validateScore,validateFragmentRef:fragments.validateFragmentRef,
   listFragments:fragments.listFragments,resolveFragment:fragments.resolveFragment};

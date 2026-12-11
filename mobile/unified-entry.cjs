@@ -18,14 +18,17 @@ function androidPlugin() {
   return bundle.exports;
 }
 
-async function previousAndroidDirectories(vault) {
+async function previousAndroidDirectorySettings(vault) {
   if (!vault.configDir || !vault.adapter?.read) return null;
   const path = vault.configDir + '/plugins/mathsemble-mobile/data.json';
   try {
-    const previous = JSON.parse(await vault.adapter.read(path))?.assemblySettings;
-    if (!Array.isArray(previous?.questionRoots) && !Array.isArray(previous?.knowledgeRoots)) return null;
-    const roots = key => {
-      const list = previous[key] ?? [];
+    const data = JSON.parse(await vault.adapter.read(path)), previous = data?.assemblySettings;
+    const subjects = ['初中数学','高中数学'];
+    const hasRoots = group => Array.isArray(group?.questionRoots) || Array.isArray(group?.knowledgeRoots);
+    const boundSubjects = subjects.filter(subject => hasRoots(previous?.subjectRoots?.[subject]));
+    if (!hasRoots(previous) && !boundSubjects.length) return null;
+    const roots = value => {
+      const list = value ?? [];
       if (!Array.isArray(list)) throw new Error('目录列表格式无效');
       return list.map(value => {
         if (typeof value !== 'string') throw new Error('目录路径格式无效');
@@ -35,7 +38,14 @@ async function previousAndroidDirectories(vault) {
         return path;
       });
     };
-    return {questionRoots:roots('questionRoots'), knowledgeRoots:roots('knowledgeRoots'), recursive:previous.recursive !== false};
+    const directories = group => ({questionRoots:roots(group.questionRoots),knowledgeRoots:roots(group.knowledgeRoots)});
+    const assemblySettings = {...directories(previous),recursive:previous.recursive !== false};
+    if (boundSubjects.length) assemblySettings.subjectRoots = Object.fromEntries(boundSubjects.map(subject =>
+      [subject,directories(previous.subjectRoots[subject])]));
+    const imported = {assemblySettings};
+    if (data.assemblyLastSubject === '' || subjects.includes(data.assemblyLastSubject))
+      imported.assemblyLastSubject = data.assemblyLastSubject;
+    return imported;
   } catch {
     return null;
   }
@@ -56,8 +66,8 @@ if (Platform.isAndroidApp) {
     async loadData() {
       const current = await super.loadData();
       if (current?.assemblySettings != null) return current;
-      const previous = await previousAndroidDirectories(this.app.vault);
-      return previous ? {...current,assemblySettings:previous} : current;
+      const previous = await previousAndroidDirectorySettings(this.app.vault);
+      return previous ? {...previous,...current,assemblySettings:previous.assemblySettings} : current;
     }
   };
 } else if (Platform.isDesktopApp) {

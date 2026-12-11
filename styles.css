@@ -1040,6 +1040,11 @@ mark.mwb-hover-answer.mwb-reading-answer-math.mwb-choice-answer {
 .mwb-assembly-step { width:24px; height:24px; flex-shrink:0; display:grid; place-items:center; border-radius:var(--radius-s,5px); background:var(--background-secondary); color:var(--text-accent); font-size:11px; font-weight:700; font-variant-numeric:tabular-nums; }
 .mwb-assembly h3,.mwb-assembly h4 { overflow-wrap:anywhere; }
 .mwb-assembly h3 { font-size:1em; }
+.mwb-assembly-subject { min-width:0; margin:10px 0; padding:0; border:0; }
+.mwb-assembly-subject legend { padding:0; margin-bottom:5px; font-size:var(--font-small,13px); font-weight:600; }
+.mwb-assembly-subject-options { display:flex; flex-wrap:wrap; gap:4px; }
+.mwb-assembly-subject-options button { flex:1 1 auto; }
+.mwb-assembly-subject-options button[aria-pressed="true"] { background:var(--interactive-accent); color:var(--text-on-accent); font-weight:600; }
 .mwb-assembly-config { margin:12px 0 8px; padding:10px; background:var(--background-secondary); border-radius:var(--radius-s,5px); }
 .mwb-assembly-config summary,.mwb-assembly-advanced-filters summary { cursor:pointer; font-size:var(--font-small,13px); }
 .mwb-assembly-config .mwb-assembly-field { margin:10px 0; }

@@ -7,6 +7,16 @@ const knowledge=(path='知识/集合.md',id='K1',extra={})=>record(path,'knowled
 const question=(path='题库/题目.md',id='Q1',extra={},markdown='题目 $x=2$')=>record(path,'question',{id,subject:'高中数学',question_type:'choice',difficulty:2,teaching_tier:'核心',role:'例题',knowledge_nodes:['[[集合]]'],methods:['[[数形结合]]'],source:'教材',...extra},markdown);
 const frozen=value=>{for(const child of Object.values(value))if(child&&typeof child==='object')frozen(child);return Object.freeze(value);};
 
+test('explicit subject roots isolate browsing and draws from same-subject legacy folders',()=>{
+  const records=[question('高中/A.md','A'),question('旧题/B.md','B'),
+    knowledge('旧知识/K.md','K',{subject:'高中数学'}),question('旧题/J.md','J',{subject:'初中数学'})];
+  const index=core.buildIndex(records,{subjectRoots:{'高中数学':{questionRoots:['高中'],knowledgeRoots:[]}}});
+  assert.deepEqual(core.filterItems(index,{subject:'高中数学'}).map(item=>item.id),['A']);
+  assert.deepEqual(core.selectQuestions(index,{subject:'高中数学'},core.createPlan(),5).items.map(item=>item.id),['A']);
+  assert.deepEqual(core.filterItems(index,{subject:'初中数学'}).map(item=>item.id),['J']);
+  assert.deepEqual(core.filterItems(index,{}).map(item=>item.id),['A','B','K','J']);
+});
+
 test('index reads existing fields without mutating source, inventing IDs or requiring legacy fields',()=>{
   const records=frozen([knowledge(),question(),question('题库/无ID.md','',{knowledge_nodes:[],role:'训练'})]);
   const index=core.buildIndex(records);

@@ -72,12 +72,14 @@ test('assembly native view preserves drafts, handles async scans, and recovers i
  const section=view.plan.entries.find(entry=>entry.kind==='section');const sectionTitle=view.arrangementList.querySelector('[data-entry-id="'+section.entryId+'"] [data-arrangement-field="title"]');sectionTitle.value='';sectionTitle.dispatchEvent(new Event('change'));check(view.plan.entries.find(entry=>entry.entryId===section.entryId).title==='训练区'&&view.arrangementList.querySelector('[data-entry-id="'+section.entryId+'"] [data-arrangement-field="title"]').value==='训练区','invalid section title preserves and restores old value');
  const requests=[];
  service.browseIndex=(_settings,options)=>new Promise((resolve,reject)=>requests.push({options,resolve,reject}));
- const stale=core.buildIndex([{path:'题库/旧题.md',kind:'question',metadata:{id:'old',title:'缓存题目',question_type:'choice'},markdown:'旧正文'}]);
+ const stale=core.buildIndex([{path:'题库/旧题.md',kind:'question',metadata:{id:'old',title:'缓存题目',subject:'高中数学',question_type:'choice'},markdown:'旧正文'},
+   {path:'题库/初中旧题.md',kind:'question',metadata:{id:'old-junior',title:'初中旧题',subject:'初中数学',question_type:'choice'},markdown:'旧正文'}]);
  const issues=[{code:'read-error',path:'题库/失败题.md',retryable:true,message:'读取超时'},
    {code:'read-error',path:'题库/另一题.md',retryable:true,message:'文件暂不可用'},{code:'diagnostic',message:'其他提示'}];
  const a=view.scan(),first=requests.at(-1);
  first.options.onCachedIndex(stale);
  check(view.indexState==='cached' && view.results.textContent.includes('缓存题目') && view.statusEl.textContent.includes('正在核对来源'),'cached results are available for browsing while verification continues');
+ check(!view.results.textContent.includes('初中旧题'),'cached results respect the selected subject before verification completes');
  const oldRow=view.results.querySelector('.mwb-assembly-result'),planBefore=view.plan;
  view.add(stale.items[0]);view.drawSelection();let wrote=false;await view.runAction('导出',()=>{wrote=true;});
  check(oldRow.querySelector('.mwb-assembly-add').disabled && view.plan===planBefore && !view.selection && !wrote,'snapshot cannot enter a plan, selection or export');

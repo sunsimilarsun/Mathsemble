@@ -50,6 +50,8 @@ function fixture(initial={},saved={}) {
   };
 }
 const roots={questionRoots:['题库'],knowledgeRoots:['知识'],recursive:true};
+const emptyGroup={questionRoots:[],knowledgeRoots:[]};
+const unboundSettings={...roots,subjectRoots:{'初中数学':emptyGroup,'高中数学':emptyGroup}};
 test('restored browsing reconciles edits, moves and deletions, while compiling still verifies original text',async t=>{
   const a='题库/A.md',b='题库/B.md',c='题库/C.md',d='题库/D.md';
   const f=fixture({[a]:q('A','甲题'),[b]:source({id:'B',question_type:'choice',教学阶段:['高二下','总复习']},'乙题'),[c]:q('C'),[d]:q('D')},{assemblySettings:roots});
@@ -378,7 +380,7 @@ test('settings reject traversal and non-folders, preserving unrelated plugin dat
   }
   await f.service.saveSettings(roots);
   assert.deepEqual(f.getStored().unrelated,{keep:true});
-  assert.deepEqual(await f.service.loadSettings(),roots);
+  assert.deepEqual(await f.service.loadSettings(),unboundSettings);
   assert.equal(f.writes.length,0);
 });
 
@@ -386,11 +388,83 @@ test('concurrent embedded-card and assembly preferences survive each other and p
   const f=fixture({'题库/题.md':q(),'知识/集合.md':k()},{unrelated:{keep:true}});
   const prefs={showTitle:false,metaSelections:{reading:['source'],student:[],teacher:['difficulty']}};
   await Promise.all([f.service.saveSettings(roots),f.service.saveEmbeddedCardDisplay(prefs)]);
-  assert.deepEqual(f.getStored(),{unrelated:{keep:true},assemblySettings:roots,embeddedCardDisplay:prefs});
+  assert.deepEqual(f.getStored(),{unrelated:{keep:true},assemblySettings:unboundSettings,embeddedCardDisplay:prefs});
   const changed={...prefs,showFilename:false};
   await Promise.all([f.service.saveEmbeddedCardDisplay(changed),f.service.saveSettings({...roots,recursive:false})]);
-  assert.deepEqual(f.getStored(),{unrelated:{keep:true},assemblySettings:{...roots,recursive:false},embeddedCardDisplay:changed});
+  assert.deepEqual(f.getStored(),{unrelated:{keep:true},assemblySettings:{...unboundSettings,recursive:false},embeddedCardDisplay:changed});
   assert.deepEqual(f.writes,[]);
+});
+
+test('subject directories discover existing teaching folders and migrate only recognizable legacy roots',async()=>{
+  const junior={questionRoots:['数学教学/初中题库'],knowledgeRoots:['数学教学/初中知识']};
+  const senior={questionRoots:['数学教学/高中题库'],knowledgeRoots:['数学教学/高中知识']};
+  const f=fixture();
+  for(const group of [junior,senior])for(const root of [...group.questionRoots,...group.knowledgeRoots])f.folder(root);
+  assert.deepEqual((await f.service.loadSettings()).subjectRoots,{'初中数学':junior,'高中数学':senior});
+  const old={questionRoots:['自选/高中数学/晚练','数学教学/初中题库/章节题','讲座高中题库'],knowledgeRoots:['未分类'],recursive:false};
+  const saved=fixture({}, {assemblySettings:old});
+  const config=await saved.service.loadSettings();
+  assert.deepEqual(config,{...old,subjectRoots:{
+    '初中数学':{...emptyGroup,questionRoots:['数学教学/初中题库/章节题']},
+    '高中数学':{...emptyGroup,questionRoots:['自选/高中数学/晚练']}}});
+  assert.deepEqual(saved.getStored().assemblySettings,old);
+});
+
+test('editing one subject keeps other bindings and legacy folders, including concurrent preference writes',async()=>{
+  const f=fixture({}, {keep:42,assemblySettings:roots});
+  for(const root of ['题库','知识','七年级/周测','高一/题卡','高一/知识','混合题'])f.folder(root);
+  assert.equal(await f.service.loadLastSubject(),null);
+  const junior={questionRoots:['七年级/周测','题库'],knowledgeRoots:[]};
+  const senior={questionRoots:['高一/题卡'],knowledgeRoots:['高一/知识']};
+  await Promise.all([f.service.saveSubjectRoots('高中数学',senior),f.service.saveSubjectRoots('初中数学',junior),
+    f.service.saveLastSubject('高中数学')]);
+  const config=await f.service.loadSettings();
+  assert.deepEqual(config.subjectRoots,{'初中数学':junior,'高中数学':senior});
+  assert.deepEqual(config.questionRoots,['题库','高一/题卡','七年级/周测']);
+  assert.deepEqual(config.knowledgeRoots,['知识','高一/知识']);
+  assert.equal(await f.service.loadLastSubject(),'高中数学');
+  await assert.rejects(f.service.saveSubjectRoots('初中数学',{...junior,questionRoots:['高一']}),/重叠/);
+  await assert.rejects(f.service.saveSubjectRoots('初中数学',{...junior,knowledgeRoots:['不存在']}),/不存在/);
+  await assert.rejects(f.service.saveSubjectRoots('',{...emptyGroup,questionRoots:['题库']}),/已绑定/);
+  assert.deepEqual((await f.service.loadSettings()),config);
+  const edited=await f.service.saveSubjectRoots('',{questionRoots:['混合题'],knowledgeRoots:[],recursive:false});
+  assert.deepEqual(edited.subjectRoots,config.subjectRoots);
+  assert.deepEqual(edited.knowledgeRoots,['高一/知识']);
+  assert.equal(edited.recursive,false);
+  const cleared=await f.service.saveSubjectRoots('初中数学',emptyGroup);
+  assert.deepEqual(cleared.questionRoots,['高一/题卡','混合题']);
+  assert.deepEqual(cleared.subjectRoots['高中数学'],senior);
+  await f.service.saveLastSubject('');
+  assert.equal(await f.service.loadLastSubject(),'');
+  await assert.rejects(f.service.saveLastSubject('未知'));
+  assert.equal(f.getStored().keep,42);
+  assert.deepEqual(await createService(f.plugin,f.deps).loadSettings(),cleared);
+});
+
+test('a directory binding overrides missing or conflicting metadata for browse and full scan, including restored source rows',async t=>{
+  const a='自选/周测/A.md',b='自选/周测补充/B.md',c='资料/C.md';
+  const f=fixture({[a]:q('A'),[b]:q('B'),[c]:k('C')},{assemblySettings:{
+    questionRoots:['自选/周测','自选/周测补充'],knowledgeRoots:['资料']}});
+  let snapshot;
+  const store={load:async()=>structuredClone(snapshot),save:async data=>{snapshot=structuredClone(data);}};
+  const start=()=>{
+    const service=createService(f.plugin,{...f.deps,browseStore:store});
+    t.after(()=>service.disposeBrowseIndex());return service;
+  };
+  const first=start();
+  await first.browseIndex();await first.flushBrowseStore();f.reads.length=0;
+  await first.saveSubjectRoots('初中数学',{questionRoots:['自选/周测'],knowledgeRoots:['资料']});
+  const subjects=index=>Object.fromEntries(index.items.map(item=>[item.id,item.subject]));
+  const expected={A:'初中数学',B:'高中数学',C:'初中数学'};
+  assert.deepEqual(subjects(await first.browseIndex()),expected);
+  assert.deepEqual(f.reads,[]);
+  await first.flushBrowseStore();
+  const restarted=start(),index=await restarted.browseIndex();
+  assert.deepEqual(subjects(index),expected);assert.deepEqual(f.reads,[]);
+  assert.equal(index.items.find(item=>item.id==='A').metadata.subject,'高中数学');
+  assert(!Object.hasOwn(index.items.find(item=>item.id==='C').metadata,'subject'));
+  assert.deepEqual(subjects(await restarted.scan()),expected);
+  assert.equal(f.writes.length,0);
 });
 
 test('plans save and reload under their dedicated folder with no source writes',async()=>{

@@ -14,38 +14,107 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       throw new Error('目录必须为库内相对路径，不能留空或包含 ..');
     return path;
   };
-  const normalizeSettings = raw => {
-    const roots = key => [...new Set((Array.isArray(raw?.[key]) ? raw[key] : []).filter(Boolean).map(cleanPath))];
-    return {questionRoots:roots('questionRoots'), knowledgeRoots:roots('knowledgeRoots'), recursive:raw?.recursive !== false};
-  };
+  const rootKeys = ['questionRoots','knowledgeRoots'];
+  const readRoots = (raw,key) => [...new Set((Array.isArray(raw?.[key]) ? raw[key] : []).filter(Boolean).map(cleanPath))];
+  function legacySubject(root) {
+    const folder = root.split('/').findLast(name=>/^(?:初中|高中)(?:数学|题库|知识)?$/.test(name));
+    return folder ? folder.slice(0,2)+'数学' : null;
+  }
+  function normalizeSettings(raw,previous) {
+    const config = {questionRoots:readRoots(raw,'questionRoots'),knowledgeRoots:readRoots(raw,'knowledgeRoots'),
+      recursive:raw?.recursive !== false,subjectRoots:{}};
+    for (const subject of core.MATH_SUBJECTS) {
+      const group = config.subjectRoots[subject] = {};
+      for (const key of rootKeys) {
+        group[key] = raw?.subjectRoots ? readRoots(raw.subjectRoots[subject],key) : config[key].filter(root=>{
+          const saved = previous && core.MATH_SUBJECTS.find(name=>previous.subjectRoots[name][key].includes(root));
+          return (saved || legacySubject(root))===subject;
+        });
+        config[key] = [...new Set([...config[key],...group[key]])];
+      }
+    }
+    return config;
+  }
+  function settingsFrom(data) {
+    if (data?.assemblySettings) return normalizeSettings(data.assemblySettings);
+    const existing = paths => paths.filter(path=>Array.isArray(vault.getAbstractFileByPath(path)?.children));
+    return normalizeSettings({questionRoots:existing(['数学教学/初中题库','数学教学/高中题库']),
+      knowledgeRoots:existing(['数学教学/高中知识','数学教学/初中知识'])});
+  }
   async function loadSettings() {
     if (!settings) {
-      const data = (await plugin.loadData()) || {};
-      const existing = path => vault.getAbstractFileByPath(path) ? [path] : [];
-      settings = normalizeSettings(data.assemblySettings || {
-        questionRoots:existing('数学教学/初中题库'),
-        knowledgeRoots:[...existing('数学教学/高中知识'), ...existing('数学教学/初中知识')], recursive:true});
+      const data = await plugin.loadData();
+      settings ??= settingsFrom(data);
     }
-    return JSON.parse(JSON.stringify(settings));
+    return normalizeSettings(settings);
   }
-  async function saveSettings(raw) {
-    await loadSettings();
-    const next = normalizeSettings(raw);
-    for (const path of [...next.questionRoots,...next.knowledgeRoots]) {
+  function verifyFolders(group) {
+    for (const path of [...group.questionRoots,...group.knowledgeRoots]) {
       if (!Array.isArray(vault.getAbstractFileByPath(path)?.children)) throw new Error('目录不存在：' + path);
     }
-    await savePreference('assemblySettings',next);
-    settings = next;
   }
-  // Both settings screens share data.json. Merge the latest data inside the
-  // same write queue so either screen can be edited while the other is open.
-  function savePreference(key,value) {
-    const task = saveQueue.catch(() => {}).then(async () => {
-      const data = await plugin.loadData();
-      await plugin.saveData({...data,[key]:value});
-    });
+  function verifySubjectRoots(groups) {
+    const [junior,senior] = core.MATH_SUBJECTS.map(subject=>rootKeys.flatMap(key=>groups[subject][key]));
+    for (const a of junior) for (const b of senior) {
+      if (a===b || a.startsWith(b+'/') || b.startsWith(a+'/'))
+        throw new Error('初中数学与高中数学的内容目录重叠：'+a+'、'+b+'。请为两个学段选择独立目录。');
+    }
+  }
+  // Merge each write with the latest data, including edits in another pane.
+  function queuePreference(write) {
+    const task = saveQueue.catch(()=>{}).then(async()=>write((await plugin.loadData()) || {}));
     saveQueue = task;
     return task;
+  }
+  function savePreference(key,value) {
+    return queuePreference(data=>plugin.saveData({...data,[key]:value}));
+  }
+  function updateSettings(update) {
+    return queuePreference(async data=>{
+      const next = update(settingsFrom(data));
+      verifySubjectRoots(next.subjectRoots);
+      await plugin.saveData({...data,assemblySettings:next});
+      settings = next;
+      return normalizeSettings(next);
+    });
+  }
+  function saveSettings(raw) {
+    return updateSettings(current=>{
+      const next = normalizeSettings(raw,current);
+      verifyFolders(next);
+      return next;
+    });
+  }
+  function saveSubjectRoots(subject,raw) {
+    return updateSettings(current=>{
+      if (subject!=='' && !core.MATH_SUBJECTS.includes(subject)) throw new Error('请选择有效的学段学科');
+      const group = {questionRoots:readRoots(raw,'questionRoots'),knowledgeRoots:readRoots(raw,'knowledgeRoots')};
+      verifyFolders(group);
+      for (const key of rootKeys) {
+        if (subject) {
+          const removed = new Set(current.subjectRoots[subject][key].filter(path=>!group[key].includes(path)));
+          current[key] = [...new Set([...current[key].filter(path=>!removed.has(path)),...group[key]])];
+        } else {
+          const bound = new Set(core.MATH_SUBJECTS.flatMap(name=>current.subjectRoots[name][key]));
+          const overlap = group[key].find(path=>bound.has(path));
+          if (overlap) throw new Error('此目录已绑定学段学科：'+overlap);
+          current[key] = [...current[key].filter(path=>bound.has(path)),...group[key]];
+        }
+      }
+      if (subject) current.subjectRoots[subject] = group;
+      if (typeof raw?.recursive==='boolean') current.recursive = raw.recursive;
+      return current;
+    });
+  }
+  const validLastSubject = value => value==='' || core.MATH_SUBJECTS.includes(value);
+  async function loadLastSubject() {
+    await saveQueue.catch(()=>{});
+    const value = (await plugin.loadData())?.assemblyLastSubject;
+    return validLastSubject(value) ? value : null;
+  }
+  async function saveLastSubject(value) {
+    if (!validLastSubject(value)) throw new Error('学段学科无效');
+    await savePreference('assemblyLastSubject',value);
   }
   function frontmatter(markdown) {
     const {yaml} = core.splitFrontmatter(markdown);
@@ -236,11 +305,14 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
   const browseStoreVersion = 2;
   const storedRecords = new WeakMap();
   let storeQueue = Promise.resolve(), writeFailed = false;
-  async function restoreBrowse(key,io) {
+  // Stored rows contain unmodified source metadata. Reassigning a root only
+  // changes the derived index while the files and their kinds stay reusable.
+  const sourceScopeKey = config => JSON.stringify([config.recursive,[...config.questionRoots].sort(),[...config.knowledgeRoots].sort()]);
+  async function restoreBrowse(scopeKey,io) {
     if (!browseStore?.load) return null;
     try {
       const snapshot = await io.run(()=>browseStore.load(),'读取本机选材索引');
-      if (![1,browseStoreVersion].includes(snapshot?.version) || JSON.stringify(snapshot.config) !== key ||
+      if (![1,browseStoreVersion].includes(snapshot?.version) || sourceScopeKey(normalizeSettings(snapshot.config)) !== scopeKey ||
           !Array.isArray(snapshot.entries)) return null;
       const rows = new Map();
       for (const row of snapshot.entries) {
@@ -295,9 +367,10 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     try {
       const config = normalizeSettings(raw || await io.run(loadSettings,'读取素材目录'));
       io.check();
-      const key = JSON.stringify(config), previous = browseSnapshot?.key === key ? browseSnapshot : null;
+      const key = JSON.stringify(config), scopeKey = sourceScopeKey(config);
+      const previous = browseSnapshot?.scopeKey===scopeKey ? browseSnapshot : null;
       const watch = previous?.watch || (temporaryWatch = watchBrowse(config)), revision = watch.revision;
-      const restored = previous || options.requireLiveSources ? null : await restoreBrowse(key,io);
+      const restored = previous || options.requireLiveSources ? null : await restoreBrowse(scopeKey,io);
       io.check();
       const scope = scanScope(config), files = scope.files(), entries = new Map(), pending = [];
       let failed = 0;
@@ -333,7 +406,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       };
       assertRevision();
       report(true);
-      if (previous && !pending.length && entries.size === previous.entries.size) {
+      if (previous?.key===key && !pending.length && entries.size === previous.entries.size) {
         assertRevision();
         watch.clear();
         return previous.index;
@@ -376,7 +449,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       assertRevision();
       if (!previous) browseSnapshot?.watch.dispose();
       watch.clear();
-      browseSnapshot = {key,entries,sourceIndex,index,watch};
+      browseSnapshot = {key,scopeKey,entries,sourceIndex,index,watch};
       temporaryWatch = null;
       if (!restored || pending.length || restored.size !== entries.size) saveBrowse(config,entries);
       return index;
@@ -484,7 +557,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     };
   }
   const {savePlan,loadPlan} = createPlanSession();
-  const basicService = {loadSettings,saveSettings,beginSourceCheck,scan,browseIndex,disposeBrowseIndex,
+  const basicService = {loadSettings,saveSettings,saveSubjectRoots,loadLastSubject,saveLastSubject,beginSourceCheck,scan,browseIndex,disposeBrowseIndex,
     flushBrowseStore:()=>storeQueue,listPlans,createPlanSession,savePlan,loadPlan,compile,exportMarkdown,openSource};
   // Sidecars have their own schema and I/O session. Neither loading an old
   // plan nor using the existing selection/preview routes needs this engine.

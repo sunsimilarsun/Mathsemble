@@ -33,6 +33,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.indexState = 'unread';
       this.settings = {questionRoots:[],knowledgeRoots:[],recursive:true};
       this.filters = {kind:'question',query:''};
+      this.directoryDrafts = new Map();
       this.limit = 100;
       this.scanGeneration = 0;
       this.previewGeneration = 0;
@@ -81,11 +82,13 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           this.planPath = path;
           this.dirty = !!state.dirty;
           if (state.filters && typeof state.filters === 'object') {
+            const previousSubject=this.filters.subject;
             this.filters={kind:state.filters.kind==='knowledge'?'knowledge':'question',query:''};
             this.setTeachingStages(state.filters.teachingStage);
             for (const key of ['query','knowledge','subject','chapter','section','questionType','difficulty','tier','role','method','source']) {
               if (typeof state.filters[key] === 'string') this.filters[key] = state.filters[key];
             }
+            if(this.filters.subject===undefined && previousSubject!==undefined)this.filters.subject=previousSubject;
             const {familyId,familyState} = state.filters;
             if (typeof familyId==='string' && familyId.trim()) this.filters.familyId=familyId.trim();
             if (typeof familyState==='string' && familyState && familyState!=='all' &&
@@ -100,7 +103,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           mode:['all','unused','taught-not-assigned'].includes(raw.mode)?raw.mode:'all',days:Number.isSafeInteger(raw.days)&&raw.days>0&&raw.days<=36500?raw.days:30};
       }
       await super.setState?.(state, result);
-      if (!this.closed && this.root) {this.render();await this.refreshUsage();}
+      if (!this.closed && this.root) {this.chooseInitialSubject();this.render();await this.refreshUsage();}
     }
     notice(message) { if (Notice) new Notice(message, 6000); }
     el(tag, parent, className, text) {
@@ -548,7 +551,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       return false;
     }
     async runAction(label, action) {
-      if (this.actionBusy) { this.notice('请等待当前操作完成'); return; }
+      if (this.actionBusy || this.savingRoots) { this.notice('请等待当前操作完成'); return; }
       if (this.scanBusy) { this.notice('正在刷新素材，请稍候'); return; }
       this.actionBusy = true;
       this.setStatus(label + '…');
@@ -578,9 +581,11 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     }
     async loadInitialIndex() {
       try {
-        const settings = await service.loadSettings();
+        const [settings,lastSubject]=await Promise.all([service.loadSettings(),service.loadLastSubject?.()]);
         if (this.closed) return;
         this.settings = {...this.settings,...settings};
+        if (this.filters.subject === undefined && lastSubject != null) this.filters.subject=lastSubject;
+        this.chooseInitialSubject();
         this.render();
         await this.refreshPlans();
         await this.scan();
@@ -849,28 +854,127 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         this.app.workspace.requestSaveLayout?.();
       });
     }
+    subjectInventory() {
+      if (this.subjectInventoryCache?.index!==this.index) {
+        this.subjectInventoryCache={index:this.index,subjects:new Set(this.index.items.map(item=>item.subject||''))};
+      }
+      return this.subjectInventoryCache.subjects;
+    }
+    directorySubject() {
+      return core.MATH_SUBJECTS.includes(this.filters.subject)?this.filters.subject:'';
+    }
+    directoryRoots(subject) {
+      const profiles=this.settings.subjectRoots || {};
+      if(subject)return profiles[subject] || {questionRoots:[],knowledgeRoots:[]};
+      const unbound=key=>{
+        const bound=new Set(Object.values(profiles).flatMap(profile=>profile[key]));
+        return (this.settings[key]||[]).filter(root=>!bound.has(root));
+      };
+      return {questionRoots:unbound('questionRoots'),knowledgeRoots:unbound('knowledgeRoots')};
+    }
+    chooseInitialSubject() {
+      const legacy=this.directoryRoots('');
+      const hasLegacy=legacy.questionRoots.length+legacy.knowledgeRoots.length>0;
+      if(this.filters.subject!==undefined && (this.filters.subject || hasLegacy))return;
+      const hasRoots=subject=>{
+        const roots=this.directoryRoots(subject);
+        return roots.questionRoots.length+roots.knowledgeRoots.length>0;
+      };
+      const subjects=this.subjectInventory();
+      const preferred=['高中数学','初中数学'].find(subject=>hasRoots(subject)||subjects.has(subject));
+      if(preferred || !hasLegacy)this.filters.subject=preferred||'高中数学';
+      else if(this.indexState==='ready')this.filters.subject='';
+    }
+    syncSubjectControls(resetDirectories=false) {
+      if(!this.subjectButtons)return;
+      const subject=this.filters.subject, legacy=this.directoryRoots('');
+      const choices=[...core.MATH_SUBJECTS];
+      if(legacy.questionRoots.length || legacy.knowledgeRoots.length) {
+        for(const value of this.subjectInventory())if(value && !choices.includes(value))choices.push(value);
+        choices.push('');
+      }
+      if(subject && !choices.includes(subject))choices.push(subject);
+      if(JSON.stringify(choices)!==this.subjectButtons.dataset.choices) {
+        this.subjectButtons.replaceChildren();
+        for(const value of choices) {
+          const button=this.button(this.subjectButtons,value||'全部素材',()=>this.switchSubject(value));
+          button.dataset.subject=value;
+        }
+        this.subjectButtons.dataset.choices=JSON.stringify(choices);
+      }
+      for(const button of this.subjectButtons.children)button.setAttribute('aria-pressed',String(button.dataset.subject===subject));
+      const profile=this.directorySubject();
+      if(!resetDirectories && this.configDetails.dataset.profile===profile)return;
+      this.configDetails.dataset.profile=profile;
+      const roots=this.directoryRoots(profile),draft=this.directoryDrafts.get(profile);
+      this.configSummary.textContent=profile?'内容目录 · '+profile:'内容目录 · 未绑定目录';
+      this.questionRootsInput.value=draft?.[0] ?? roots.questionRoots.join('\n');
+      this.knowledgeRootsInput.value=draft?.[1] ?? roots.knowledgeRoots.join('\n');
+      const stage=profile.slice(0,2);
+      this.questionRootsInput.placeholder=stage?'例如：数学教学/'+stage+'题库':'库内相对路径';
+      this.knowledgeRootsInput.placeholder=stage?'例如：数学教学/'+stage+'知识':'库内相对路径';
+      this.configDetails.open=!roots.questionRoots.length && !roots.knowledgeRoots.length &&
+        !legacy.questionRoots.length && !legacy.knowledgeRoots.length;
+    }
+    switchSubject(subject) {
+      if(this.filters.subject===subject)return;
+      this.filters={...this.filters,subject};
+      this.resetSearchInput();
+      this.pruneAfterScan=this.indexState!=='ready' || this.scanBusy;
+      if(this.indexState==='ready')this.pruneSubjectFilters();
+      this.limit=100;
+      this.clearSelection();
+      this.clearItemPreview();
+      this.workspaceAnchors.library=null;this.workspaceScroll.library=0;
+      if(this.center)this.center.scrollTop=0;
+      for(const picker of Object.values(this.filterPickers))picker.menu.open=false;
+      this.syncSubjectControls();
+      this.populateFilters();this.renderTree();this.renderResults();
+      this.app.workspace.requestSaveLayout?.();
+      if(!subject || core.MATH_SUBJECTS.includes(subject))return service.saveLastSubject?.(subject);
+    }
+    async applySubjectRoots() {
+      if(this.actionBusy || this.savingRoots)return;
+      const subject=this.directorySubject();
+      const roots=input=>input.value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean);
+      const config={questionRoots:roots(this.questionRootsInput),knowledgeRoots:roots(this.knowledgeRootsInput)};
+      if(this.recursiveInput.checked!==(this.settings.recursive!==false))config.recursive=this.recursiveInput.checked;
+      const draft=this.directoryDrafts.get(subject);
+      this.savingRoots=true;this.applyRootsButton.disabled=true;
+      try {
+        const settings=await service.saveSubjectRoots(subject,config);
+        if(this.closed)return;
+        this.settings=settings;
+        this.recursiveInput.checked=settings.recursive;
+        if(this.directoryDrafts.get(subject)===draft)this.directoryDrafts.delete(subject);
+        this.chooseInitialSubject();
+        this.syncSubjectControls(true);
+        this.pruneAfterScan=true;
+        await this.scan();
+      } finally {
+        this.savingRoots=false;this.applyRootsButton.disabled=false;
+      }
+    }
     renderLeft() {
       this.left.replaceChildren();
       this.panelHeader(this.left,'01','内容筛选','从题库与知识笔记中查找');
+      const subjectField=this.el('fieldset',this.left,'mwb-assembly-subject');
+      this.el('legend',subjectField,'','学段学科');
+      this.subjectButtons=this.el('div',subjectField,'mwb-assembly-subject-options');
       const config = this.el('details', this.left, 'mwb-assembly-config');
       this.configDetails=config;
-      config.open = !this.settings.questionRoots?.length && !this.settings.knowledgeRoots?.length;
-      this.el('summary', config, '', '内容目录');
+      this.configSummary=this.el('summary',config,'','内容目录');
       this.questionRootsInput = this.field(config,'题库目录（每行一个）','textarea');
-      this.questionRootsInput.value = (this.settings.questionRoots || []).join('\n');
-      this.questionRootsInput.placeholder = '例如：数学教学/初中题库';
       this.knowledgeRootsInput = this.field(config,'知识目录（每行一个）','textarea');
-      this.knowledgeRootsInput.value = (this.settings.knowledgeRoots || []).join('\n');
-      this.knowledgeRootsInput.placeholder = '例如：数学教学/高中知识';
       const recursiveLabel = this.el('label', config, 'mwb-assembly-check');
-      const recursive = this.el('input', recursiveLabel); recursive.type='checkbox'; recursive.checked=this.settings.recursive !== false;
-      recursiveLabel.appendChild(this.contentEl.ownerDocument.createTextNode('包含子目录'));
-      this.button(config,'应用目录并刷新',async () => {
-        if (this.actionBusy) return;
-        const roots = input => input.value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean);
-        const settings = {questionRoots:roots(this.questionRootsInput),knowledgeRoots:roots(this.knowledgeRootsInput),recursive:recursive.checked};
-        await service.saveSettings(settings); this.settings=settings; await this.scan();
+      this.recursiveInput=this.el('input',recursiveLabel);this.recursiveInput.type='checkbox';
+      recursiveLabel.appendChild(this.contentEl.ownerDocument.createTextNode('所有目录包含子目录'));
+      this.recursiveInput.checked=this.settings.recursive!==false;
+      for(const input of [this.questionRootsInput,this.knowledgeRootsInput])input.addEventListener('input',()=>{
+        this.directoryDrafts.set(this.directorySubject(),[this.questionRootsInput.value,this.knowledgeRootsInput.value]);
       });
+      this.applyRootsButton=this.button(config,'应用目录并刷新',()=>this.applySubjectRoots());
+      this.syncSubjectControls(true);
       const rescan=this.button(this.left,'刷新素材',()=>this.scan(),'mwb-assembly-rescan');
       rescan.title='重新读取题库与知识笔记；不会自动接受编排中的来源变化。';
       this.scanFailures=this.el('div',this.left,'mwb-assembly-index-issues');
@@ -885,7 +989,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.el('summary',this.advancedFilters,'','更多筛选');
       const advanced=this.el('div',this.advancedFilters,'mwb-assembly-filter-grid');
       this.renderStageFilter(basics);
-      const specs = [['subject','学段学科'],['chapter','章节'],['section','小节'],['knowledge','知识点'],['questionType','题型'],['tier','教学分层'],['familyId','题族'],['difficulty','难度'],['role','题目角色'],['method','方法'],['source','来源']];
+      const specs = [['chapter','章节'],['section','小节'],['knowledge','知识点'],['questionType','题型'],['tier','教学分层'],['familyId','题族'],['difficulty','难度'],['role','题目角色'],['method','方法'],['source','来源']];
       for (const [key,label] of specs) {
         const container=advancedKeys.includes(key)?advanced:basics;
         const select=['knowledge','familyId'].includes(key)?this.searchableFilter(container,key,label):this.field(container,label,'select');
@@ -899,7 +1003,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           } else this.filters[key]=select.value;
           this.limit=100;
           this.filterPickers[key]?.sync();
-          if (['subject','chapter','section'].includes(key)) this.populateFilters(true);
+          if (['chapter','section'].includes(key)) this.populateFilters(true);
           this.renderResults();
           this.app.workspace.requestSaveLayout?.();
         });
@@ -912,16 +1016,22 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.renderTree();
     }
     filterCatalog() {
-      if (this.catalog?.index===this.index) return this.catalog;
-      const scopes=new Map(),nodes=new Map(),nodeOrder=new Map(),familyCounts=new Map();
-      const optionSets=()=>Object.fromEntries(['subject','knowledge','method','tier',
+      if (this.catalog?.index!==this.index) {
+        this.catalog={index:this.index,subjects:new Map(),selectOptions:new WeakMap(),
+          resolveKnowledge:core.createKnowledgeFilterResolver(this.index.items)};
+      }
+      const subject=this.filters.subject || '';
+      if (this.catalog.subjects.has(subject)) return this.catalog.subjects.get(subject);
+      const items=subject?core.filterItems(this.index,{subject}):this.index.items;
+      const chapters=new Map(),nodes=new Map(),nodeOrder=new Map(),familyCounts=new Map();
+      const optionSets=()=>Object.fromEntries(['knowledge','method','tier',
         'questionType','source','difficulty','role'].map(key=>[key,new Set()]));
       const options={question:optionSets(),knowledge:optionSets()};
       const scope=(map,key)=>{
         if (!map.has(key)) map.set(key,{children:new Map(),knowledge:new Set(),nodeKeys:new Set()});
         return map.get(key);
       };
-      for (const item of this.index.items) {
+      for (const item of items) {
         if (item.kind==='knowledge') { nodeOrder.set(item.key,nodes.size);nodes.set(item.key,item); }
         for (const [key,values] of Object.entries(options[item.kind])) {
           const raw=key==='knowledge'?item.knowledgeNodes:key==='tier'?item.tiers:key==='role'?item.roles:
@@ -933,19 +1043,20 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if (item.familyState==='classified') for (const f of core.relatedFamilies(item)) familyCounts.set(f,(familyCounts.get(f)||0)+1);
         if (!item.chapter) continue;
         const nodeKeys=(item.knowledgeRefs||[]).flatMap(ref=>ref.nodeKeys || (ref.nodeKey?[ref.nodeKey]:[]));
-        for (const subject of item.subject?['',item.subject]:['']) {
-          const chapter=scope(scope(scopes,subject).children,item.chapter);
-          const related=Array.isArray(item.metadata?.related_section_names)?item.metadata.related_section_names.filter(s=>typeof s==='string'&&s.trim()):[];
-          const destinations=[chapter,...[...new Set([item.section,...related].filter(Boolean))].map(s=>scope(chapter.children,s))];
-          for (const destination of destinations) {
-            for (const value of item.knowledgeNodes) destination.knowledge.add(value);
-            for (const key of nodeKeys) destination.nodeKeys.add(key);
-          }
+        const chapter=scope(chapters,item.chapter);
+        const related=Array.isArray(item.metadata?.related_section_names)?item.metadata.related_section_names.filter(s=>typeof s==='string'&&s.trim()):[];
+        const destinations=[chapter,...[...new Set([item.section,...related].filter(Boolean))].map(s=>scope(chapter.children,s))];
+        for (const destination of destinations) {
+          for (const value of item.knowledgeNodes) destination.knowledge.add(value);
+          for (const key of nodeKeys) destination.nodeKeys.add(key);
         }
       }
-      this.catalog={index:this.index,scopes,nodes,nodeOrder,familyCounts,options,empty:new Map(),selectOptions:new WeakMap(),
-        resolveKnowledge:core.createKnowledgeFilterResolver(this.index.items),knowledgeChoices:new WeakMap()};
-      return this.catalog;
+      // Knowledge predicates resolve against the full index. Only the list of
+      // selectable values and nodes is scoped to the active subject.
+      const catalog={items,chapters,nodes,nodeOrder,familyCounts,options,empty:new Map(),knowledgeChoices:new WeakMap(),
+        resolveKnowledge:this.catalog.resolveKnowledge,selectOptions:this.catalog.selectOptions};
+      this.catalog.subjects.set(subject,catalog);
+      return catalog;
     }
     knowledgeChoices(catalog,rawValues) {
       const cached=catalog.knowledgeChoices.get(rawValues);
@@ -999,7 +1110,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const extra=familyId && !catalog.familyCounts.has(familyId)?familyId:'';
       const legacyLabel=legacy?[familyId,familyStates.get(familyState)||familyState].filter(Boolean).join(' + '):'';
       const previous=catalog.selectOptions.get(select);
-      if (!previous || previous.extra!==extra || previous.legacyLabel!==legacyLabel) {
+      if (!previous || previous.counts!==catalog.familyCounts || previous.extra!==extra || previous.legacyLabel!==legacyLabel) {
         select.replaceChildren();this.el('option',select,'','不限').value='';
         const states=this.el('optgroup',select);states.label='归族状态';
         for (const [value,label] of familyStates) this.el('option',states,'',label).value='state:'+value;
@@ -1016,16 +1127,41 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           const option=this.el('option',select,'','旧筛选：'+legacyLabel+'（无匹配）');
           option.value='legacy';option.disabled=true;
         }
-        catalog.selectOptions.set(select,{extra,legacyLabel});
+        catalog.selectOptions.set(select,{counts:catalog.familyCounts,extra,legacyLabel});
       }
       select.value=legacy?'legacy':familyId?'id:'+familyId:familyState?'state:'+familyState:'';
+    }
+    pruneSubjectFilters() {
+      if (this.indexState!=='ready') return;
+      const filters=this.filters,catalog=this.filterCatalog();
+      const {chapters,options,familyCounts,nodes}=catalog;
+      const chapter=chapters.get(filters.chapter);
+      if (!chapter) delete filters.chapter;
+      if (!chapter?.children.has(filters.section)) delete filters.section;
+      if (filters.subject==='初中数学') delete filters.teachingStage;
+      if (filters.familyId && !familyCounts.has(filters.familyId)) delete filters.familyId;
+      const current=options[filters.kind==='knowledge'?'knowledge':'question'];
+      for (const key of ['questionType','tier',...advancedKeys]) {
+        // The knowledge tab can temporarily hide filters kept for the question tab.
+        const values=current[key].size?current[key]:options.question[key];
+        if (filters[key] && !values.has(filters[key])) delete filters[key];
+      }
+      if (filters.knowledge) {
+        const value=filters.knowledge;
+        // An ID or a path selects one specific note, even when another subject
+        // has a note with the same title. Plain labels can match in both subjects.
+        const match=catalog.resolveKnowledge(value);
+        const outsideNote=match.nodeKey && match.literalTarget===null && !nodes.has(match.nodeKey);
+        const inScope={kind:filters.kind,subject:filters.subject,chapter:filters.chapter,section:filters.section,knowledge:value};
+        if (outsideNote || !core.filterItems(this.index,inScope).length) delete filters.knowledge;
+      }
     }
     populateFilters(scopeOnly=false) {
       if (!this.filterSelects) return;
       const catalog=this.filterCatalog(), {nodes,empty}=catalog;
       const filters=this.filters,questionTab=filters.kind==='question',ready=this.indexState==='ready';
       const options=catalog.options[questionTab?'question':'knowledge'];
-      const chapters=catalog.scopes.get(filters.subject||'')?.children || empty;
+      const chapters=catalog.chapters;
       if (questionTab && ready && filters.chapter && !chapters.has(filters.chapter)) {
         delete filters.chapter; delete filters.section;
       }
@@ -1042,7 +1178,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if (nodes.has(filters.knowledge) || !core.filterItems(this.index,{kind:'question',subject:filters.subject,
           chapter:filters.chapter,section:filters.section,knowledge:filters.knowledge}).length) delete filters.knowledge;
       }
-      this.stageField.hidden=!questionTab;
+      if (filters.subject==='初中数学') delete filters.teachingStage;
+      this.stageField.hidden=!questionTab || filters.subject==='初中数学';
       for (const input of this.stageField.querySelectorAll('input')) input.checked=!!filters.teachingStage?.includes(input.value);
       this.filterSelects.section.disabled=!filters.chapter || !sections.size;
       const scopeValues={chapter:chapters,section:sections,knowledge};
@@ -1082,7 +1219,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     }
     usageContext() { return {classId:this.usageFilter.classId.trim(),courseId:this.usageFilter.courseId.trim()}; }
     clearBrowseFilters() {
-      this.filters={kind:this.filters.kind,query:''};
+      this.filters={kind:this.filters.kind,query:'',subject:this.filters.subject};
       this.limit=100;
       this.resetUsageFilter();
       this.resetSearchInput();
@@ -1178,7 +1315,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       if (!this.tree) return;
       this.tree.replaceChildren();this.el('h3',this.tree,'','知识目录');
       const groups=new Map();
-      for (const item of this.index.items.filter(item=>item.kind==='knowledge')) {
+      for (const item of this.filterCatalog().nodes.values()) {
         const group=item.path.includes('/')?item.path.slice(0,item.path.lastIndexOf('/')):'根目录';
         if(!groups.has(group)) groups.set(group,[]);groups.get(group).push(item);
       }
@@ -1196,7 +1333,6 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
               if (!core.filterItems(this.index,scope).length) {
                 delete this.filters.section;
                 if (!core.filterItems(this.index,{...scope,section:''}).length) delete this.filters.chapter;
-                if (item.subject && this.filters.subject!==item.subject) delete this.filters.subject;
               }
             }
             this.clearItemPreview();this.populateFilters();this.updateTabs();this.renderResults();
@@ -1291,7 +1427,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     }
     renderActiveFilters() {
       if(!this.activeFilters)return;this.activeFilters.replaceChildren();
-      const labels={query:'搜索',subject:'学段学科',teachingStage:'教学阶段',chapter:'章节',section:'小节',questionType:'题型',difficulty:'难度',tier:'教学分层',role:'题目角色',knowledge:'知识点',method:'方法',source:'来源',familyId:'题族'};
+      const labels={query:'搜索',teachingStage:'教学阶段',chapter:'章节',section:'小节',questionType:'题型',difficulty:'难度',tier:'教学分层',role:'题目角色',knowledge:'知识点',method:'方法',source:'来源',familyId:'题族'};
       for(const [key,label] of Object.entries(labels)){
         if (!this.filterApplies(key)) continue;
         const value=String(this.filters[key] || (key==='familyId' && this.filters.familyState) || '');if(!value)continue;
@@ -1318,7 +1454,9 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     }
     navigateQuestionResults(filters,message) {
       if(this.closed)return;
-      this.filters={...filters};this.limit=100;
+      const subject=this.filters.subject;
+      this.filters={...filters};if(subject!==undefined)this.filters.subject=subject;
+      this.limit=100;
       this.resetUsageFilter?.();this.clearItemPreview();
       this.workspaceAnchors.library=null;this.workspaceScroll.library=0;
       this.resetSearchInput();
@@ -1332,7 +1470,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     }
     showFamily(item) {
       if(item?.kind!=='question'||item.familyState!=='classified')return;
-      this.navigateQuestionResults({kind:'question',query:'',familyId:item.familyId},'正在查看题族：'+item.familyId+'（全部已收录题）');
+      this.navigateQuestionResults({kind:'question',query:'',familyId:item.familyId},'正在查看题族：'+item.familyId);
     }
     renderFamilyOverview(family,visibleCount) {
       const panel=this.el('section',this.results,'mwb-assembly-family-overview mwb-assembly-empty');
@@ -1372,15 +1510,16 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       }
       let familySummary='';
       if(this.filters.kind==='question'&&this.filters.familyId&&core.familyGroups){
-        const family=core.familyGroups(this.index).groups.find(value=>value.familyId===this.filters.familyId);
+        const family=core.familyGroups(this.filterCatalog()).groups.find(value=>value.familyId===this.filters.familyId);
         if(family){const detail=[...Object.entries(family.tiers),...Object.entries(family.roles)].map(([label,count])=>`${label} ${count}`);familySummary=` · 题族共 ${family.count} 题`+(detail.length?'（'+detail.join('、')+'）':'');this.renderFamilyOverview(family,items.length);}
       }
       if(!items.length){
-        const empty=this.emptyState(this.results,'没有匹配内容',this.index.items.length?'试试减少筛选条件，或更换关键词。':'先在“内容目录”中配置题库或知识目录，再刷新素材。');
-        const hasContentFilter=Object.entries(filters).some(([key,value])=>key!=='kind'&&value);
-        if(hasContentFilter || (usageService&&this.usageFilter.mode!=='all'))
+        const hasContentFilter=Object.entries(filters).some(([key,value])=>key!=='kind'&&key!=='subject'&&value);
+        const filtered=hasContentFilter || (usageService&&this.usageFilter.mode!=='all');
+        const empty=this.emptyState(this.results,'没有匹配内容',filtered?'试试减少筛选条件，或更换关键词。':'请在“内容目录”中核对题库和知识目录，再刷新素材。');
+        if(filtered)
           this.button(empty,'清除筛选',()=>this.clearBrowseFilters());
-        else if(!this.index.items.length)this.button(empty,'配置内容目录',()=>{this.configDetails.open=true;this.switchPane('filters');this.questionRootsInput.focus();});
+        else this.button(empty,'配置内容目录',()=>{this.configDetails.open=true;this.switchPane('filters');(filters.kind==='knowledge'?this.knowledgeRootsInput:this.questionRootsInput).focus();});
       }
       this.appendResultPage(items,previews,0,familySummary);
       this.updateSelectedRows();
@@ -2258,6 +2397,9 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.setStatus(p ? `${prefix} · 已处理 ${p.processed} / ${p.total} 个文件，失败 ${p.failed} 个` : prefix+'…');
     }
     refreshIndexDisplay() {
+      this.chooseInitialSubject();
+      if(this.pruneAfterScan && this.indexState==='ready'){this.pruneSubjectFilters();this.pruneAfterScan=false;}
+      this.syncSubjectControls();
       this.populateFilters();this.renderTree();this.renderResults();this.renderOutline();
     }
     async scan({verify=false} = {}) {

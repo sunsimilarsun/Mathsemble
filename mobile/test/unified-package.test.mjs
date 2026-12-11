@@ -102,6 +102,29 @@ test('one installation ZIP starts with the correct host and preserves existing s
     assert.deepEqual(JSON.parse(JSON.stringify(await next.plugin.loadData())),canonical);
     assert.equal(next.reads.length,0);
   });
+  await t.test('Android imports custom subject directories and the last selection from the pilot',async () => {
+    const subjectRoots = {
+      '初中数学':{questionRoots:['分校/甲'],knowledgeRoots:[]},
+      '高中数学':{questionRoots:['分校/乙'],knowledgeRoots:['知识/上册']}
+    };
+    const old = {oldOnly:true,assemblyLastSubject:'初中数学',assemblySettings:{recursive:false,subjectRoots}};
+    const legacy = loadPackage(source,manifest,'android',{old,current:{keep:true}});
+    const expected = {questionRoots:[],knowledgeRoots:[],recursive:false,subjectRoots};
+    assert.deepEqual(JSON.parse(JSON.stringify(await legacy.plugin.loadData())),{
+      keep:true,assemblyLastSubject:'初中数学',assemblySettings:expected
+    });
+    assert.equal(legacy.writes.length,0);
+    const current = {assemblySettings:null,assemblyLastSubject:'高中数学'};
+    const preferred = loadPackage(source,manifest,'android',{old,current});
+    assert.deepEqual(JSON.parse(JSON.stringify(await preferred.plugin.loadData())),{
+      assemblyLastSubject:'高中数学',assemblySettings:expected
+    });
+    const all = loadPackage(source,manifest,'android',{old:{assemblySettings:directories,assemblyLastSubject:''}});
+    assert.equal((await all.plugin.loadData()).assemblyLastSubject,'');
+    old.assemblySettings.subjectRoots['初中数学'].questionRoots=['../其他库'];
+    const invalid = loadPackage(source,manifest,'android',{old,current:{keep:true}});
+    assert.deepEqual(JSON.parse(JSON.stringify(await invalid.plugin.loadData())),{keep:true});
+  });
   await t.test('an enabled old Android plugin cannot register a second editor',async () => {
     const h = loadPackage(source,manifest,'android',{legacyEnabled:true});
     await h.plugin.onload();
