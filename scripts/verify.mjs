@@ -23,6 +23,11 @@ const embeds = read('src/handout-embeds.cjs').toString('utf8').replace(/\r\n?/g,
 if (!pluginSource.includes('/* MWB_HANDOUT_EMBEDS_START */\nconst MWB_HANDOUT_EMBEDS = (() => { const module = {exports:{}};\n' +
     embeds + '\nreturn module.exports; })();\n/* MWB_HANDOUT_EMBEDS_END */'))
   throw new Error('Embedded handout module is stale; run npm run build');
+for (const [file, binding] of [['handout-edit', 'mwbHandoutEdit'], ['handout-edit-ui', 'mwbHandoutEditUi']]) {
+  const body = read('src/' + file + '.cjs').toString('utf8').replace(/\r\n?/g,'\n');
+  if (!pluginSource.includes(`const ${binding} = (() => { const module = {exports:{}};\n${body}\nreturn module.exports; })();`))
+    throw new Error('Embedded ' + file + ' is stale; run npm run build');
+}
 if (pluginSource.includes('/* MWB_EXPORT_GENERATED_START */')) {
   const modules = ['resources','archive','host'].map(name => {
     const body = read(`src/export-${name}.cjs`).toString('utf8').replace(/\r\n?/g,'\n');

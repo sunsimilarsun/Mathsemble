@@ -19,6 +19,15 @@ if (source.includes('/* MWB_HANDOUT_EMBEDS_START */')) {
     () => '/* MWB_HANDOUT_EMBEDS_START */\nconst MWB_HANDOUT_EMBEDS = (() => { const module = {exports:{}};\n' +
       embeds + '\nreturn module.exports; })();\n/* MWB_HANDOUT_EMBEDS_END */');
 }
+if (source.includes('/* MWB_HANDOUT_EDITOR_START */')) {
+  const modules = ['handout-edit','handout-edit-ui'].map((name, index) => {
+    const body = readFileSync(resolve(root, 'src', name + '.cjs'), 'utf8').replace(/\r\n?/g,'\n');
+    const binding = index ? 'mwbHandoutEditUi' : 'mwbHandoutEdit';
+    return `const ${binding} = (() => { const module = {exports:{}};\n${body}\nreturn module.exports; })();`;
+  });
+  source = source.replace(/\/\* MWB_HANDOUT_EDITOR_START \*\/[\s\S]*?\/\* MWB_HANDOUT_EDITOR_END \*\//,
+    () => '/* MWB_HANDOUT_EDITOR_START */\n' + modules.join('\n') + '\n/* MWB_HANDOUT_EDITOR_END */');
+}
 if (source.includes('/* MWB_EXPORT_GENERATED_START */')) {
   const modules = ['resources','archive','host'].map(name => {
     const body = readFileSync(resolve(root, `src/export-${name}.cjs`), 'utf8').replace(/\r\n?/g, '\n');
