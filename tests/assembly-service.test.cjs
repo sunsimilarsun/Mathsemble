@@ -223,6 +223,24 @@ test('an unreadable changed card is omitted, healthy cards stay available, and o
   assert.deepEqual(f.reads,[path]);
 });
 
+test('a normal browse retry recovers repaired frontmatter even when file stamps and size stay unchanged',async t=>{
+  const path='题库/修复.md',good=q('FIXED'),bad=good.replace('"id":','"id"!');
+  assert.equal(Buffer.byteLength(good),Buffer.byteLength(bad));
+  const f=fixture({[path]:bad,'题库/正常.md':q('OK')});
+  t.after(()=>f.service.disposeBrowseIndex());
+  const failed=await f.service.browseIndex(roots);
+  assert.deepEqual(failed.items.map(item=>item.id),['OK']);
+  assert.ok(failed.issues.some(issue=>issue.path===path&&issue.retryable));
+  const file=f.nodes.get(path),stamp={...file.stat};
+  file.content=good; // External fix without an Obsidian modify event.
+  f.reads.length=0;
+  const repaired=await f.service.browseIndex(roots);
+  assert.deepEqual(file.stat,stamp);
+  assert.deepEqual(repaired.items.map(item=>item.id).sort(),['FIXED','OK']);
+  assert.ok(!repaired.issues.some(issue=>issue.path===path));
+  assert.deepEqual(f.reads,[path]);
+});
+
 test('a browse retries one concurrent source change, then rejects a second change without publishing',async t=>{
   for(const changes of [1,2])await t.test(changes+' changes while reading',async t=>{
     const path='题库/A.md',f=fixture({[path]:q('A','已发布正文')});

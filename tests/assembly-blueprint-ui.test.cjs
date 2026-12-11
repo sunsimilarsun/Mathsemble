@@ -167,6 +167,30 @@ async function browserCases(sources) {
     ok(f.calls.generate.at(-1).args.locks.length===1&&f.modal.candidate.allocation.rowStats.find(r=>r.rowId==='A').locked===1,'lock not passed through allocation');
   });
 
+  await check('a vault edit clears the preview and keeps its lock for regeneration; closing releases the watcher',async()=>{
+    const f=await fixture({extra:2}),m=f.modal,refs=new Set();
+    const vault={
+      on(event,fn){const ref={event,fn};refs.add(ref);return ref;},
+      offref(ref){refs.delete(ref);}
+    };
+    f.service.beginSourceCheck=load(sources.service)({app:{vault}},{core}).beginSourceCheck;
+    const edit=path=>{for(const ref of [...refs])if(ref.event==='modify')ref.fn({path});};
+    await f.setBlueprint();await m.generate(false);
+    const initial=m.candidate,checkbox=m.results.querySelector('[data-slot-id="B:1"] input[type=checkbox]');
+    checkbox.click();await until(()=>m.locks.length===1,'the chosen slot was not locked');
+    const locks=clone(m.locks),openRefs=refs.size;ok(openRefs>0,'source listener was not installed');
+    edit('草稿/笔记.md');ok(m.candidate&&!m.applyButton.disabled,'out-of-scope edit invalidated the quota');
+    edit('题库/F0.md');
+    ok(!m.candidate&&m.applyButton.disabled&&!m.results.querySelector('.mwb-blueprint-candidate'),'edited bank still showed applicable cards');
+    ok(m.statusEl.textContent.includes('重新生成'),'source change left no recovery instruction');
+    m.applyButton.click();await pause();ok(!f.calls.apply.length,'stale candidate reached the service');
+    eq(m.locks,locks,'source change discarded the lock');
+    button(m.contentEl,'生成候选').click();await until(()=>m.candidate&&!m.busy,'regeneration failed');
+    eq(f.calls.generate.at(-1).args.locks,locks,'regeneration lost the lock');
+    ok(m.candidate!==initial&&!m.applyButton.disabled&&refs.size===openRefs,'new candidate was disabled or retained duplicate watchers');
+    m.close();ok(refs.size===0,'closing the modal retained vault listeners');
+  });
+
   await check('failed replacement preserves the exact original candidate and successful replacement preserves other rows',async()=>{
     const f=await fixture();await f.setBlueprint();await f.modal.generate(false);const old=f.modal.candidate,serialized=JSON.stringify(old.allocation);
     await f.modal.replace('A:1');ok(f.modal.candidate===old,'failed replacement discarded original candidate');eq(JSON.stringify(old.allocation),serialized,'failed replacement mutated original allocation');
@@ -292,7 +316,7 @@ async function browserCases(sources) {
 
 test('blueprint modal quotas, lifecycle and native AssemblyView persistence in Chromium',async t=>{
   if(!chrome){if(process.env.CI)throw Error('Chrome is required for blueprint UI tests');t.skip('Set CHROME_PATH');return;}
-  const sources=Object.fromEntries([['fragments','assembly-fragments.cjs'],['core','assembly-core.cjs'],['engine','assembly-blueprint.cjs'],['ui','assembly-blueprint-ui.cjs'],['view','assembly-view.cjs']].map(([key,file])=>[key,fs.readFileSync(path.join(root,'src',file),'utf8')]));
+  const sources=Object.fromEntries([['fragments','assembly-fragments.cjs'],['core','assembly-core.cjs'],['engine','assembly-blueprint.cjs'],['service','assembly-service.cjs'],['ui','assembly-blueprint-ui.cjs'],['view','assembly-view.cjs']].map(([key,file])=>[key,fs.readFileSync(path.join(root,'src',file),'utf8')]));
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mathsemble-blueprint-ui-'));
   try{
     const script='('+browserCases.toString()+')('+JSON.stringify(sources)+').catch(error=>{const out=document.createElement("pre");out.id="mwb-test-results";out.textContent=JSON.stringify([{name:"fixture initialization",ok:false,error:String(error.stack||error)}]);document.body.append(out);});';

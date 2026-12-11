@@ -36,6 +36,7 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
       }
     }
     changed() {
+      this.candidateWatch?.dispose();this.candidateWatch=null;
       this.candidate=null;this.closePreviews();this.results?.replaceChildren();
       if(this.blueprintPath)this.blueprint.revision=this.baseRevision+1;
       this.status('条件已更新，请生成候选。');this.updateApply();
@@ -226,7 +227,14 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
       await this.action('按配额生成',async options=>{
         if(redraw)this.seed=uid();
         const value=await service.generateBlueprintCandidate({plan:clone(this.view.plan),blueprint:clone(this.blueprint),locks:clone(this.locks),excludedKeys:[],seed:this.seed},options);
-        if(this.closed)return;this.candidate=value;this.visible=50;this.renderCandidate();
+        if(this.closed)return;
+        this.candidateWatch?.dispose();
+        this.candidateWatch=service.beginSourceCheck?.(options.config,()=>{
+          if(this.closed || !this.candidate)return;
+          this.candidate=null;this.renderCandidate();
+          this.status('题库来源已变化，请重新生成候选。',true);
+        });
+        this.candidate=value;this.visible=50;this.renderCandidate();
       });
     }
     updateApply() {if(this.applyButton){this.applyButton.dataset.unavailable=String(this.candidate?.allocation?.status!=='complete');this.applyButton.disabled=this.busy||this.applyButton.dataset.unavailable==='true';}}
@@ -303,6 +311,7 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
       });
     }
     onClose() {
+      this.candidateWatch?.dispose();this.candidateWatch=null;
       this.closed=true;this.controller?.abort(Object.assign(new Error('蓝图窗口已关闭'),{name:'AbortError'}));this.controller=null;
       this.closePreviews();const owner=this.lifecycleOwner;this.lifecycleOwner=null;if(owner)this.plugin.removeChild?.(owner);
       this.candidate=null;if(this.view.blueprintModal===this)this.view.blueprintModal=null;this.contentEl.replaceChildren();

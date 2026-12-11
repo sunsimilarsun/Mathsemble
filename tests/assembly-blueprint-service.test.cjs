@@ -236,3 +236,207 @@ test('v1 v2 and v3 plans open normally without an engine or a valid sidecar and 
   await assert.rejects(f.service.generateBlueprintCandidate({plan:modern,blueprint:blueprint(),seed:'x'}),/未配置/);
   assert.equal(f.writes.length,0);
 });
+
+// A live browse session with normal Obsidian file stamps, plus enough unused
+// questions to distinguish checking the selected cards from reading the bank again.
+async function indexedBank(t,extraFiles={}) {
+  const initial={...extraFiles};
+  for(let i=0;i<72;i++){
+    const id='Q'+String(i).padStart(3,'0');
+    initial['题库/'+id+'.md']=question(id,i%3===0?'choice':'fill_blank',i===0?'本次标记':'普通题干');
+  }
+  const f=fixture(initial);
+  const stamp=node=>{node.stat={size:Buffer.byteLength(node.content),mtime:100,ctime:90};return node;};
+  for(const node of f.nodes.values())if(node.extension==='md')stamp(node);
+  const work={parsed:0,rebuiltRows:0};
+  const countedCore={...core,buildIndex(records,options){
+    work.rebuiltRows+=records.length;return core.buildIndex(records,options);
+  }};
+  const service=createService(f.plugin,{...f.deps,core:countedCore,parseYaml(yaml){work.parsed++;return JSON.parse(yaml);}});
+  t.after(()=>service.disposeBrowseIndex());
+  await service.browseIndex(roots);
+  const resetCounters=()=>{f.reads.length=0;work.parsed=0;work.rebuiltRows=0;};
+  resetCounters();
+  return {...f,service,work,stamp,resetCounters,size:Object.keys(initial).length};
+}
+
+test('warm quota previews and redraws match full-scan allocation, and apply avoids redundant bank work',async t=>{
+  const f=await indexedBank(t),reference=await f.service.scan(roots);
+  const plan=core.addItem(core.createPlan(),reference.items.find(item=>item.id==='Q071'));
+  const bp=blueprint();bp.rows[0].count=2;
+  const prepared=engine.prepareAllocation({index:reference,plan,blueprint:bp});
+  assert.equal(prepared.status,'ready');
+  let candidate;
+  for(const seed of ['first','redraw','first']){
+    const expected=engine.allocateQuestions(prepared.problem,{seed});
+    f.resetCounters();
+    candidate=await f.service.generateBlueprintCandidate({plan,blueprint:bp,seed});
+    assert.equal(candidate.status,'complete');
+    assert.deepEqual(candidate.allocation.assignments,expected.assignments);
+    assert.deepEqual(candidate.allocation.rowStats,expected.rowStats);
+    assert.deepEqual(candidate.allocation.familyStats,expected.familyStats);
+    assert.equal(candidate.allocation.seed,seed);
+    assert.ok(f.reads.length<=12,'warm preview read '+f.reads.length+' of '+f.size+' notes');
+    assert.ok(f.work.parsed<=12,'warm preview parsed '+f.work.parsed+' notes');
+    assert.ok(f.work.rebuiltRows<f.size,'warm preview rebuilt the entire source index');
+  }
+  f.resetCounters();
+  const applied=await f.service.applyBlueprintCandidate(plan,candidate);
+  const expectedIds=candidate.allocation.assignments.map(row=>row.sourceId);
+  assert.deepEqual(applied.plan.entries.map(entry=>entry.sourceId),['Q071',...expectedIds]);
+  assert.deepEqual(applied.run.assignments.map(row=>[row.rowId,row.sourceId]),
+    candidate.allocation.assignments.map(row=>[row.rowId,row.sourceId]));
+  assert.ok(f.reads.length<=f.size+12,'apply read '+f.reads.length+' sources for three new slots');
+  assert.ok(f.work.parsed<=12,'apply reparsed '+f.work.parsed+' unchanged notes');
+  assert.ok(f.work.rebuiltRows<f.size,'apply rebuilt the entire unchanged source index');
+  assert.equal(f.writes.length,0);
+});
+
+test('regenerating after edits uses changed content both to add and to remove quota matches',async t=>{
+  const f=await indexedBank(t),plan=core.createPlan(),bp=blueprint();
+  bp.rows=[{rowId:'target',label:'标记',filters:{query:'本次标记'},count:1}];
+  const draw=()=>f.service.generateBlueprintCandidate({plan,blueprint:bp,seed:'same'});
+  const first=await draw();
+  assert.deepEqual(first.allocation.assignments.map(row=>row.sourceId),['Q000']);
+  await f.vault.modify(f.nodes.get('题库/Q000.md'),question('Q000','choice','普通题干'));
+  await f.vault.modify(f.nodes.get('题库/Q002.md'),question('Q002','fill_blank','本次标记'));
+  f.resetCounters();
+  const next=await draw();
+  assert.deepEqual(next.allocation.assignments.map(row=>row.sourceId),['Q002']);
+  assert.ok(f.reads.length<=12,'two edits caused '+f.reads.length+' source reads');
+  assert.ok(f.work.parsed<=12,'two edits caused '+f.work.parsed+' YAML parses');
+  await assert.rejects(f.service.applyBlueprintCandidate(plan,first));
+  assert.deepEqual((await f.service.applyBlueprintCandidate(plan,next)).plan.entries.map(row=>row.sourceId),['Q002']);
+});
+
+test('warm preview cannot offer a selected question that silently stopped matching its row',async t=>{
+  const f=await indexedBank(t),plan=core.createPlan(),bp=blueprint();
+  bp.rows=[{rowId:'target',label:'仅一张符合',filters:{query:'本次标记'},count:1}];
+  const source=f.nodes.get('题库/Q000.md');source.content=source.content.replace('本次标记','普通题干');
+  assert.equal(Buffer.byteLength(source.content),source.stat.size);
+  // Either explicit invalidation or a refreshed shortage is safe. A complete
+  // stale candidate would put an ineligible question into the teacher's preview.
+  let result;
+  try {
+    result=await f.service.generateBlueprintCandidate({plan,blueprint:bp,seed:'warm'});
+  } catch(error) {
+    assert.match(error.message,/来源|源文|变化|候选|刷新/);
+    return;
+  }
+  assert.equal(result.status,'infeasible');
+});
+
+test('a restored browse cache cannot hide an offline duplicate from the first quota preview',async t=>{
+  const f=fixture({'题库/A.md':question('A','choice','本次标记'),'题库/B.md':question('B')});
+  for(const node of f.nodes.values())if(node.extension==='md')node.stat={mtime:100,size:Buffer.byteLength(node.content)};
+  let saved;
+  const browseStore={load:async()=>structuredClone(saved),save:async value=>{saved=structuredClone(value);}};
+  const start=()=>createService(f.plugin,{...f.deps,browseStore});
+  const first=start();await first.browseIndex(roots);await first.flushBrowseStore();first.disposeBrowseIndex();
+  assert.ok(saved);
+  const other=f.nodes.get('题库/B.md');other.content=question('A');
+  assert.equal(Buffer.byteLength(other.content),other.stat.size);
+  const resumed=start();t.after(()=>resumed.disposeBrowseIndex());await resumed.browseIndex(roots);
+  const bp=blueprint(),plan=core.createPlan();bp.rows=[{rowId:'only',label:'标记',filters:{query:'本次标记'},count:1}];
+  const result=await resumed.generateBlueprintCandidate({plan,blueprint:bp,seed:'resume'});
+  assert.equal(result.status,'infeasible');
+  assert.equal(f.writes.length,0);
+});
+
+test('editing nested fields in a browse result or candidate cannot change the authoritative quota allocation',async t=>{
+  const scoped=(id,section)=>'---\n'+JSON.stringify({id,question_type:'choice',related_section_names:[section]})+'\n---\n原题。';
+  const f=await indexedBank(t,{'题库/正例.md':scoped('MATCH','目标小节'),'题库/反例.md':scoped('OTHER','其他小节')});
+  const plan=core.createPlan(),bp=blueprint();
+  bp.rows=[{rowId:'related',label:'相关小节',filters:{section:['目标小节']},count:1}];
+  const draw=()=>f.service.generateBlueprintCandidate({plan,blueprint:bp,seed:'nested'});
+  function swapSections(index) {
+    for(const [id,section] of [['MATCH','其他小节'],['OTHER','目标小节']]){
+      Reflect.set(index.items.find(item=>item.id===id).metadata.related_section_names,0,section);
+    }
+  }
+  swapSections(await f.service.browseIndex(roots));
+  const candidate=await draw();
+  assert.deepEqual(candidate.allocation.assignments.map(row=>row.sourceId),['MATCH']);
+  swapSections(candidate.index);
+  const applied=await f.service.applyBlueprintCandidate(plan,candidate);
+  assert.deepEqual(applied.run.assignments.map(row=>row.sourceId),['MATCH']);
+  assert.deepEqual((await draw()).allocation.assignments.map(row=>row.sourceId),['MATCH']);
+});
+
+test('warm quota application rejects stale sources, including a silent identity collision in an unselected file',async t=>{
+  const changes={
+    'selected text changed without an event or stamp change':(f,picked)=>{
+      picked.content=picked.content.replace(/普通题干|本次标记/,'静默变化');
+      assert.equal(Buffer.byteLength(picked.content),picked.stat.size);
+    },
+    'selected text changes silently just after its bank read':(f,picked)=>{
+      const read=f.vault.read;let changed=false;
+      f.vault.read=async node=>{
+        const bytes=await read(node);
+        if(node===picked&&!changed){
+          changed=true;
+          picked.content=bytes.replace(/普通题干|本次标记/,'静默变化');
+          assert.equal(Buffer.byteLength(picked.content),picked.stat.size);
+        }
+        return bytes;
+      };
+    },
+    'new duplicate ID':(f,picked)=>{
+      const duplicate=f.stamp(f.file('题库/新增.md',picked.content));f.trigger('create',duplicate);
+    },
+    'unselected existing file silently adopts selected ID':(f,picked,other)=>{
+      other.content=other.content.replace('"id":"'+other.basename+'"','"id":"'+picked.basename+'"');
+      assert.equal(Buffer.byteLength(other.content),other.stat.size);
+    },
+    'a previously unindexed note silently becomes a duplicate':(f,picked)=>{
+      const note=f.nodes.get('题库/说明.md');
+      const content=question(picked.basename);
+      assert.ok(Buffer.byteLength(content)<=note.stat.size);
+      note.content=content+' '.repeat(note.stat.size-Buffer.byteLength(content));
+      assert.equal(Buffer.byteLength(note.content),note.stat.size);
+    },
+    'unselected file removed':(f,picked,other)=>f.remove(other.path),
+    'unselected file renamed':(f,picked,other)=>{
+      const from=other.path;f.nodes.delete(from);
+      other.name='改名.md';other.basename='改名';other.path='题库/'+other.name;
+      f.nodes.set(other.path,other);f.trigger('rename',other,from);
+    },
+    'change while checking the chosen source':(f,picked,other)=>{
+      const read=f.vault.read;let changed=false;
+      f.vault.read=async node=>{
+        const bytes=await read(node);
+        if(node===picked&&!changed){
+          changed=true;other.content+='\n同时修改';
+          other.stat.size=Buffer.byteLength(other.content);other.stat.mtime++;
+          f.trigger('modify',other);
+        }
+        return bytes;
+      };
+    }
+  };
+  for(const [name,change] of Object.entries(changes))await t.test(name,async t=>{
+    const f=await indexedBank(t,{'题库/说明.md':'这不是题卡。'+' '.repeat(250)}),plan=core.createPlan(),bp=blueprint();
+    const candidate=await f.service.generateBlueprintCandidate({plan,blueprint:bp,seed:'warm'});
+    assert.equal(candidate.status,'complete');
+    const selected=new Set(candidate.allocation.assignments.map(row=>row.sourcePath));
+    const picked=f.nodes.get(candidate.allocation.assignments[0].sourcePath);
+    const other=[...f.nodes.values()].find(node=>node.basename?.startsWith('Q')&&!selected.has(node.path));
+    change(f,picked,other);
+    const before=structuredClone(plan),writesBefore=f.writes.length;
+    await assert.rejects(f.service.applyBlueprintCandidate(plan,candidate));
+    assert.deepEqual(plan,before);
+    assert.equal(f.writes.length,writesBefore);
+  });
+});
+
+test('a saved v1 quota record from before index reuse can still be loaded and verified against its sources',async()=>{
+  const legacy=require('./fixtures/assembly-blueprint-run-v1.json'),f=fixture();
+  const runPath='Mathsemble/组卷记录/历史配额.json',raw=JSON.stringify(legacy.run);
+  f.file(legacy.run.planPathHint,JSON.stringify(legacy.plan));f.file(runPath,raw);
+  const plan=await f.service.loadPlan(legacy.run.planPathHint);
+  const run=await f.service.loadBlueprintRun(runPath,plan),verified=await f.service.verifyBlueprintRun(run,plan);
+  assert.deepEqual(verified.bindings,legacy.run.assignments);
+  assert.equal(run.sourceSnapshotDigest,legacy.run.sourceSnapshotDigest);
+  assert.equal(f.nodes.get(runPath).content,raw);
+  assert.equal(f.writes.length,0);
+});

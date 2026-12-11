@@ -8435,7 +8435,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       if (closed || signal?.aborted) throw abortError();
       if (Date.now() >= deadline) throw Object.assign(new Error('来源核对超时，请重试'),{code:'MWB_ASSEMBLY_TIMEOUT',timeoutScope:'scan'});
     };
-    const run = (operation,label) => {
+    const run = (operation,label,resourceLimit = resourceTimeoutMs) => {
       check();
       return new Promise((resolve,reject) => {
         let settled = false;
@@ -8445,9 +8445,9 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
           if (error) reject(error); else resolve(value);
         };
         const onAbort = () => finish(abortError()), cancel = () => finish(abortError());
-        const remaining = deadline-Date.now(), delay = Math.max(1,Math.min(resourceTimeoutMs,remaining));
+        const remaining = deadline-Date.now(), delay = Math.max(1,Math.min(resourceLimit,remaining));
         const timer = setTimeout(() => finish(Object.assign(new Error(label+'超时，请重试'),
-          {code:'MWB_ASSEMBLY_TIMEOUT',timeoutScope:remaining<=resourceTimeoutMs || Date.now()>=deadline ? 'scan' : 'resource'})),delay);
+          {code:'MWB_ASSEMBLY_TIMEOUT',timeoutScope:remaining<=resourceLimit || Date.now()>=deadline ? 'scan' : 'resource'})),delay);
         pending.add(cancel); signal?.addEventListener('abort',onAbort,{once:true});
         Promise.resolve().then(() => {check();return operation();}).then(value => {
           try {check();finish(null,value);} catch(error) {finish(error);}
@@ -8511,9 +8511,9 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     if (file.path !== path || vault.getAbstractFileByPath(path) !== file) throw scanChanged('扫描时文件已改名或替换，请重新扫描');
     let metadata;
     try {metadata = frontmatter(markdown);}
-    catch (error) {return {issue:{code:'read-error',path,message:error.message}};}
+    catch (error) {return {sourceText:markdown,issue:{code:'read-error',path,message:error.message}};}
     const kind = scope.kind(path,file.name,metadata);
-    return kind ? {record:{path,markdown,metadata,kind}} : {};
+    return kind ? {sourceText:markdown,record:{path,markdown,metadata,kind}} : {sourceText:markdown};
   }
   function indexEntries(entries,config) {
     const records = [], issues = [];
@@ -8553,13 +8553,21 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     } finally {if (!options.io) io.close();}
   }
 
-  // The browsing snapshot is private to this service. Formal verification always
-  // calls scan() and reads the sources again, independent of vault events/stats.
+  // Only records read from the live vault carry sourceText, including notes
+  // omitted from the index and files whose frontmatter could not be parsed.
   let browseSnapshot = null, browseQueue = Promise.resolve(), browseGeneration = 0, activeBrowseIO;
+  function copyBrowseIndex(sourceIndex) {
+    const index = structuredClone(sourceIndex);
+    for (const issue of index.issues) {
+      if (issue.code === 'read-error') issue.retryable = true;
+    }
+    return index;
+  }
   function watchBrowse(config) {
     const dirty = new Set(), folders = new Set();
     const watch = {revision:0,
       clear() {dirty.clear(); folders.clear();},
+      invalidate(path) {dirty.add(path); watch.revision++;},
       has(path) {
         if (dirty.has(path)) return true;
         if (!folders.size) return false;
@@ -8595,6 +8603,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
   // Only plain source records go to the per-vault store. TFiles, derived IDs
   // and links belong to the current session; rebuild them from the live scope.
   const browseStoreVersion = 2;
+  const storedRecords = new WeakMap();
   let storeQueue = Promise.resolve(), writeFailed = false;
   async function restoreBrowse(key,io) {
     if (!browseStore?.load) return null;
@@ -8630,7 +8639,11 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     for (const [path,entry] of entries) {
       if (entry.issue || !validStoredStamp(entry)) continue;
       const {mtime,size,ctime,record} = entry;
-      rows.push({path,mtime,size,ctime,record:record || null});
+      // Keep stable row identity for incremental storage without exposing live metadata.
+      if (record && typeof entry.sourceText === 'string' && !storedRecords.has(record)) {
+        storedRecords.set(record,{...record,metadata:structuredClone(record.metadata)});
+      }
+      rows.push({path,mtime,size,ctime,record:storedRecords.get(record) || record || null});
     }
     const snapshot = {version:browseStoreVersion,config,entries:rows};
     // Install saves in publication order. Storage failures never make a
@@ -8653,17 +8666,24 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       io.check();
       const key = JSON.stringify(config), previous = browseSnapshot?.key === key ? browseSnapshot : null;
       const watch = previous?.watch || (temporaryWatch = watchBrowse(config)), revision = watch.revision;
-      const restored = previous ? null : await restoreBrowse(key,io);
+      const restored = previous || options.requireLiveSources ? null : await restoreBrowse(key,io);
       io.check();
       const scope = scanScope(config), files = scope.files(), entries = new Map(), pending = [];
+      let failed = 0;
       for (const file of files) {
         const path = file.path, old = previous?.entries.get(path);
         let reusable;
         if (!watch.has(path)) {
-          if (sameBrowseFile(old,file) && !old.issue?.retryable) reusable = old;
+          // A user refresh retries reported errors even if an external repair kept its timestamp.
+          // Quota reads can reuse a diagnosed parse error; a failed I/O has no verified bytes.
+          if (sameBrowseFile(old,file) &&
+              (options.requireLiveSources ? typeof old.sourceText === 'string' : !old.issue)) reusable = old;
           else if (restored) reusable = restoreEntry(restored.get(path),file,scope);
         }
-        if (reusable) entries.set(path,reusable);
+        if (reusable) {
+          entries.set(path,reusable);
+          if (reusable.issue) failed++;
+        }
         else {
           const entry = {file,...browseFileStamp(file)};
           entries.set(path,entry); pending.push({path,entry});
@@ -8673,7 +8693,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
         io.check();
         if (watch.revision !== revision) throw scanChanged('浏览期间素材已变化，请刷新索引');
       };
-      let processed = files.length - pending.length, failed = 0, lastProgress = 0;
+      let processed = files.length - pending.length, lastProgress = 0;
       const report = force => {
         if (options.onProgress && (force || Date.now() - lastProgress >= 100)) {
           lastProgress = Date.now();
@@ -8692,7 +8712,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       if (processed && pending.length && options.onCachedIndex && (!previous || pending.length>20)) {
         // Only current, matching rows enter the provisional list. A changed or
         // missing question must never masquerade as its previous version.
-        const cached = indexEntries(entries.values(),config);
+        const cached = copyBrowseIndex(indexEntries(entries.values(),config));
         assertRevision();
         options.onCachedIndex(cached);
       }
@@ -8704,9 +8724,13 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
             io.check();
             if (error?.name === 'AbortError' || error?.code === 'MWB_ASSEMBLY_SCAN_CHANGED' ||
                 error?.timeoutScope === 'scan') throw error;
+            if (options.requireLiveSources) {
+              if (error?.code === 'MWB_ASSEMBLY_TIMEOUT') throw error;
+              throw new Error('无法核对来源身份，读取失败：' + path + '。请刷新并重试。' + (error?.message || ''));
+            }
             entry.issue = {code:'read-error',path,message:String(error?.message || error)};
           }
-          if (entry.issue) {entry.issue.retryable = true; failed++;}
+          if (entry.issue) failed++;
         }));
         processed += Math.min(20,pending.length - offset);
         report(processed === files.length);
@@ -8716,11 +8740,12 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       if (current.length !== entries.size || !current.every(file => sameBrowseFile(entries.get(file.path),file))) {
         throw scanChanged('浏览期间素材已变化，请刷新索引');
       }
-      const index = indexEntries(entries.values(),config);
+      const sourceIndex = indexEntries(entries.values(),config);
+      const index = copyBrowseIndex(sourceIndex);
       assertRevision();
       if (!previous) browseSnapshot?.watch.dispose();
       watch.clear();
-      browseSnapshot = {key,entries,index,watch};
+      browseSnapshot = {key,entries,sourceIndex,index,watch};
       temporaryWatch = null;
       if (!restored || pending.length || restored.size !== entries.size) saveBrowse(config,entries);
       return index;
@@ -8947,6 +8972,71 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     if(options.isCurrent && !options.isCurrent()) throw abortError();
   }
   const sourcesFromIndex = index => index.items.map(item=>({path:item.path,markdown:item.markdown,live:vault.getAbstractFileByPath(item.path)}));
+  const quotaIndexes = new WeakMap();
+  async function quotaIndex(config,io,options) {
+    const key=JSON.stringify(config);
+    // Callers without an active, stat-backed browse session keep the independent scan.
+    if (browseSnapshot?.key===key && [...browseSnapshot.entries.values()].every(validStoredStamp)) {
+      const visible=await io.run(()=>browseIndex(config,{...options,requireLiveSources:true,onCachedIndex:undefined}),
+        '更新配额来源索引',Infinity);
+      const snapshot=browseSnapshot;
+      if (snapshot?.index===visible && snapshot.key===key && [...snapshot.entries.values()].every(validStoredStamp)) {
+        const revision=snapshot.watch.revision;
+        let verified=quotaIndexes.get(snapshot);
+        if (!verified) {
+          // The view and candidate can edit their own copies; neither supplies allocation evidence.
+          const index=snapshot.sourceIndex;
+          verified={index,digest:await indexDigest(index,io)};
+          quotaIndexes.set(snapshot,verified);
+        }
+        return {...verified,snapshot,revision};
+      }
+    }
+    const index=await scanAdvanced(config,io,options);
+    return {index,digest:await indexDigest(index,io)};
+  }
+  function checkQuotaInventory(source,config,guard,io) {
+    io.check();guard.assertCurrent();
+    const {snapshot,revision}=source;
+    if (!snapshot) return;
+    const files=scanScope(config).files();
+    if (snapshot.watch.revision!==revision || files.length!==snapshot.entries.size ||
+        !files.every(file=>sameBrowseFile(snapshot.entries.get(file.path),file))) {
+      throw new Error('题库来源或目录已变化，请重新生成候选');
+    }
+  }
+  function quotaPaths(plan,allocation,index) {
+    const paths=new Set((allocation?.assignments || []).map(row=>row.sourcePath));
+    for (const row of core.resolvePlan(plan,index).entries) if (row.item) paths.add(row.item.path);
+    return [...paths];
+  }
+  async function checkQuotaBytes(snapshot,paths,io,guard,onProgress) {
+    let changedPath,lastProgress=0;
+    for (let i=0;i<paths.length;i+=20) {
+      io.check();guard.assertCurrent();
+      await Promise.all(paths.slice(i,i+20).map(async path=>{
+        const entry=snapshot.entries.get(path),file=vault.getAbstractFileByPath(path);
+        let matches=entry && file && sameBrowseFile(entry,file);
+        if (matches) {
+          try {
+            const current=await io.run(()=>vault.read(file),'核对配额原文 '+path);
+            matches=current===entry.sourceText && vault.getAbstractFileByPath(path)===file && sameBrowseFile(entry,file);
+          } catch (error) {
+            snapshot.watch.invalidate(path);
+            if (error?.name==='AbortError' || error?.code==='MWB_ASSEMBLY_TIMEOUT') throw error;
+            throw new Error('配额来源读取失败：'+path+'。请刷新并重试。'+(error?.message || ''));
+          }
+        }
+        if (!matches) {snapshot.watch.invalidate(path);changedPath ||= path;}
+      }));
+      const processed=Math.min(i+20,paths.length);
+      if (onProgress && (processed===paths.length || Date.now()-lastProgress>=150)) {
+        onProgress({processed,total:paths.length});lastProgress=Date.now();
+      }
+    }
+    io.check();guard.assertCurrent();
+    if (changedPath) throw new Error('来源内容或题库身份已变化，请重新生成蓝图候选：'+changedPath);
+  }
   async function generateBlueprintCandidate(input,options={}) {
     const api=engine(),plan=core.validatePlan(input.plan),blueprint=api.validateBlueprint(input.blueprint);
     const locks=plainData(input.locks || []),excludedKeys=plainData(input.excludedKeys || []);
@@ -8955,11 +9045,13 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       originCheck(options);io.check();
       const config=normalizeSettings(options.config || await io.run(loadSettings,'读取素材目录'));
       guard=beginSourceCheck(config);
-      const index=await scanAdvanced(config,io,options),sourceSnapshotDigest=await indexDigest(index,io),sources=sourcesFromIndex(index);
+      const source=await quotaIndex(config,io,options),{index,snapshot,digest:sourceSnapshotDigest}=source;
       const prepared=api.prepareAllocation({index,plan,blueprint,locks,excludedKeys});
       const allocation=prepared.status==='ready' ? api.allocateQuestions(prepared.problem,{seed:input.seed,limits:options.limits,signal:options.signal}) : null;
-      await recheckSources(sources,io,guard);originCheck(options);guard.assertCurrent();
-      return {schemaVersion:1,status:allocation?.status || prepared.status,index,blueprint,locks:allocation ? plainData(allocation.locks) : locks,excludedKeys,
+      if (snapshot) await checkQuotaBytes(snapshot,quotaPaths(plan,allocation,index),io,guard);
+      else await recheckSources(sourcesFromIndex(index),io,guard);
+      originCheck(options);checkQuotaInventory(source,config,guard,io);
+      return {schemaVersion:1,status:allocation?.status || prepared.status,index:snapshot?structuredClone(index):index,blueprint,locks:allocation ? plainData(allocation.locks) : locks,excludedKeys,
         allocation,context:prepared.context || null,issues:prepared.issues || [],config,
         basePlanSnapshot:plan,basePlanSnapshotDigest:planDigest(plan),sourceSnapshotDigest};
     } finally {guard?.dispose();io.close();}
@@ -9001,18 +9093,23 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       const currentConfig=normalizeSettings(options.config || await io.run(loadSettings,'读取素材目录'));
       if(JSON.stringify(currentConfig)!==JSON.stringify(config)) throw new Error('素材目录设置已变化，请重新生成蓝图候选');
       guard=beginSourceCheck(config);
-      const index=await scanAdvanced(config,io,options),sources=sourcesFromIndex(index);
-      if(await indexDigest(index,io)!==candidate.sourceSnapshotDigest) throw new Error('来源内容或题库身份已变化，请重新生成蓝图候选');
+      const source=await quotaIndex(config,io,options),{index,snapshot}=source;
+      if(source.digest!==candidate.sourceSnapshotDigest) throw new Error('来源内容或题库身份已变化，请重新生成蓝图候选');
+      // An unannounced edit, even to an ignored note, can introduce a duplicate ID.
+      // Compare live bytes with the private inventory without reparsing unchanged Markdown.
+      if (snapshot) await checkQuotaBytes(snapshot,[...snapshot.entries.keys()],io,guard,options.onProgress);
       const entryIdsBySlot=Object.fromEntries(allocation.assignments.filter(row=>row.origin==='candidate').map(row=>[row.slotId,newId()]));
       const applied=api.applyAllocation({freshIndex:index,plan,blueprint,locks,excludedKeys,allocation,expectedContext:candidate.context,entryIdsBySlot});
-      await recheckSources(sources,io,guard);originCheck(options);guard.assertCurrent();
+      if (snapshot) await checkQuotaBytes(snapshot,quotaPaths(plan,allocation,index),io,guard);
+      else await recheckSources(sourcesFromIndex(index),io,guard);
+      originCheck(options);checkQuotaInventory(source,config,guard,io);
       if(planDigest(rawPlan)!==candidate.basePlanSnapshotDigest) throw new Error('方案已变化，请重新生成蓝图候选');
       const next=core.validatePlan(applied.plan);
       const run=validateBlueprintRun({schemaVersion:1,kind:'mathsemble-blueprint-run',runId:newId(),createdAt:new Date().toISOString(),
         blueprintSnapshot:blueprint,basePlanSnapshotDigest:candidate.basePlanSnapshotDigest,resultPlanDigest:planDigest(next),
         planPathHint:null,seed:allocation.seed,algorithmVersion:allocation.algorithmVersion,locks,assignments:applied.bindings,
         sourceSnapshotDigest:candidate.sourceSnapshotDigest});
-      return {plan:next,index,run};
+      return {plan:next,index:snapshot?structuredClone(index):index,run};
     } finally {guard?.dispose();io.close();}
   }
   function validateBlueprintRun(raw) {
@@ -10357,6 +10454,7 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
       }
     }
     changed() {
+      this.candidateWatch?.dispose();this.candidateWatch=null;
       this.candidate=null;this.closePreviews();this.results?.replaceChildren();
       if(this.blueprintPath)this.blueprint.revision=this.baseRevision+1;
       this.status('条件已更新，请生成候选。');this.updateApply();
@@ -10547,7 +10645,14 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
       await this.action('按配额生成',async options=>{
         if(redraw)this.seed=uid();
         const value=await service.generateBlueprintCandidate({plan:clone(this.view.plan),blueprint:clone(this.blueprint),locks:clone(this.locks),excludedKeys:[],seed:this.seed},options);
-        if(this.closed)return;this.candidate=value;this.visible=50;this.renderCandidate();
+        if(this.closed)return;
+        this.candidateWatch?.dispose();
+        this.candidateWatch=service.beginSourceCheck?.(options.config,()=>{
+          if(this.closed || !this.candidate)return;
+          this.candidate=null;this.renderCandidate();
+          this.status('题库来源已变化，请重新生成候选。',true);
+        });
+        this.candidate=value;this.visible=50;this.renderCandidate();
       });
     }
     updateApply() {if(this.applyButton){this.applyButton.dataset.unavailable=String(this.candidate?.allocation?.status!=='complete');this.applyButton.disabled=this.busy||this.applyButton.dataset.unavailable==='true';}}
@@ -10624,6 +10729,7 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
       });
     }
     onClose() {
+      this.candidateWatch?.dispose();this.candidateWatch=null;
       this.closed=true;this.controller?.abort(Object.assign(new Error('蓝图窗口已关闭'),{name:'AbortError'}));this.controller=null;
       this.closePreviews();const owner=this.lifecycleOwner;this.lifecycleOwner=null;if(owner)this.plugin.removeChild?.(owner);
       this.candidate=null;if(this.view.blueprintModal===this)this.view.blueprintModal=null;this.contentEl.replaceChildren();

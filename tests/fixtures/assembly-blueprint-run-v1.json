@@ -1,0 +1,127 @@
+{
+  "sourceRevision": "b8ed91e925b654c4c8bab155959b287150226318",
+  "plan": {
+    "schemaVersion": 3,
+    "title": "讲义",
+    "entries": [
+      {
+        "entryId": "3e4f6d58-1d42-4f43-8996-29071e41df9e",
+        "kind": "question",
+        "sourceId": "F",
+        "sourcePath": "题库/fill.md",
+        "sourceFingerprint": "68c7b4823befc762",
+        "title": "fill",
+        "role": "训练"
+      },
+      {
+        "entryId": "0bb6fb3c-7574-447c-bb17-06c97eb2de29",
+        "kind": "question",
+        "sourceId": "C",
+        "sourcePath": "题库/choice.md",
+        "sourceFingerprint": "efc12af428baf132",
+        "title": "choice",
+        "role": "训练"
+      }
+    ],
+    "course": {
+      "teacher": "",
+      "student": "",
+      "time": "",
+      "subject": "",
+      "grade": "",
+      "title": null,
+      "objectives": ""
+    },
+    "output": {
+      "layout": "default",
+      "mode": "document",
+      "spaceSettings": {
+        "ratio": 100,
+        "minimumCm": 0
+      },
+      "solutionOptions": {
+        "studentBlankCallouts": [],
+        "teacherVisibleCallouts": []
+      }
+    }
+  },
+  "run": {
+    "algorithmVersion": "blueprint-maxflow-v1",
+    "assignments": [
+      {
+        "entryId": "3e4f6d58-1d42-4f43-8996-29071e41df9e",
+        "origin": "candidate",
+        "rowId": "A",
+        "slotId": "A:1",
+        "sourceFingerprint": "68c7b4823befc762",
+        "sourceId": "F",
+        "sourcePath": "题库/fill.md"
+      },
+      {
+        "entryId": "0bb6fb3c-7574-447c-bb17-06c97eb2de29",
+        "origin": "candidate",
+        "rowId": "B",
+        "slotId": "B:1",
+        "sourceFingerprint": "efc12af428baf132",
+        "sourceId": "C",
+        "sourcePath": "题库/choice.md"
+      }
+    ],
+    "basePlanSnapshotDigest": "bc00b5c732ac0db8384a3488c27b9d11705a86bbba3032033a96690c88ac2d72",
+    "blueprintSnapshot": {
+      "schemaVersion": 1,
+      "blueprintId": "bp-test",
+      "revision": 1,
+      "title": "配额方案",
+      "rows": [
+        {
+          "rowId": "A",
+          "label": "任意",
+          "filters": {
+            "query": "",
+            "subject": [],
+            "questionType": [],
+            "difficulty": [],
+            "tier": [],
+            "role": [],
+            "method": [],
+            "source": [],
+            "knowledge": []
+          },
+          "count": 1
+        },
+        {
+          "rowId": "B",
+          "label": "选择",
+          "filters": {
+            "query": "",
+            "subject": [],
+            "questionType": [
+              "choice"
+            ],
+            "difficulty": [],
+            "tier": [],
+            "role": [],
+            "method": [],
+            "source": [],
+            "knowledge": []
+          },
+          "count": 1
+        }
+      ],
+      "constraints": {
+        "uniqueQuestion": true,
+        "maxPerFamily": null
+      }
+    },
+    "createdAt": "2026-12-11T03:48:16.200Z",
+    "kind": "mathsemble-blueprint-run",
+    "locks": [],
+    "planPathHint": "Mathsemble/组题方案/讲义_2026-12-11T03-48-16-203Z.json",
+    "resultPlanDigest": "c4965f36be0ef25402fd2da541d4ff499690d33761c7b451971cb25bea462ef9",
+    "runId": "aa7d1495-25e6-458c-9a95-43557e0d286c",
+    "schemaVersion": 1,
+    "seed": "repeatable",
+    "sourceSnapshotDigest": "9ab2f2193cab14c5bd00acbc15a7f2990e61101aa0cca16f3104c2a7196a17c0"
+  }
+}
