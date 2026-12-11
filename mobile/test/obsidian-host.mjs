@@ -1,5 +1,5 @@
 /** Runs in Chromium. The Obsidian adapter is simulated; all DOM, timers and IndexedDB are real. */
-export async function runCases(extraCases) {
+export async function runCases(extraCases,manifest) {
   const code = await (await fetch('/main.js')).text();
   const results = [];
   HTMLElement.prototype.createEl = function(tag,{text,cls,attr,type}={}) {
@@ -50,6 +50,30 @@ export async function runCases(extraCases) {
     close() { this.onClose(); this.modalEl.remove(); }
     setTitle(title) { this.modalEl.setAttribute('aria-label',title); }
   }
+  class SuggestModal extends Modal {
+    constructor(app) {
+      super(app);
+      this.modalEl.classList.add('prompt');
+      this.inputEl=this.contentEl.createEl('input');
+      this.rows=this.contentEl.createDiv();
+      this.inputEl.addEventListener('input',()=>this.update());
+      this.inputEl.addEventListener('keydown',event=>{if(event.key==='Escape')this.close();});
+    }
+    setPlaceholder(value) { this.inputEl.placeholder=value; }
+    onOpen() { this.update(); }
+    onClose() {}
+    update() {
+      this.rows.replaceChildren();
+      for(const item of this.getSuggestions(this.inputEl.value)) {
+        const row=this.rows.createEl('button',{cls:'suggestion-item'});
+        this.renderSuggestion(item,row);
+        row.addEventListener('click',event=>{
+          // Obsidian can close the modal before delivering the chosen item.
+          this.close(); this.onChooseSuggestion(item,event);
+        });
+      }
+    }
+  }
   class ItemView extends Component {
     constructor(leaf) { super(); this.app=leaf.app; this.contentEl=document.createElement('div'); document.body.append(this.contentEl); }
   }
@@ -95,7 +119,7 @@ export async function runCases(extraCases) {
         getLeaf:()=>({app, async setViewState({type}) {this.type=type; this.view=views.get(type)(this); activeLeaf=this; await this.view.onOpen();}}),
         revealLeaf:async()=>{}}};
     class Plugin extends Component {
-      constructor() {super();this.app=app;this.manifest={version:'0.1.0'};}
+      constructor() {super();this.app=app;this.manifest={...manifest};}
       loadData() {return Promise.resolve(data);}
       async saveData(value) {data=structuredClone(value);}
       registerView(type,create) {views.set(type,create);}
@@ -107,8 +131,9 @@ export async function runCases(extraCases) {
         target.addEventListener(event,callback);this.register(()=>target.removeEventListener(event,callback));
       }
     }
-    const required=[];
-    const api={Plugin,Platform:{isAndroidApp:android},Component,ItemView,Modal,Notice:class {},parseYaml,
+    const required=[],notices=[];
+    const api={Plugin,Platform:{isAndroidApp:android,isIosApp:!android,isMobileApp:true,isDesktopApp:false},Component,ItemView,Modal,SuggestModal,MarkdownView:class {},
+      Notice:class {constructor(message){notices.push(message);}},parseYaml,
       MarkdownRenderer:{render:renderMarkdown || (async (app,md,node)=>{node.textContent=md;})}};
     const module={exports:{}};
     new Function('module','exports','require',code)(module,module.exports,name=>{
@@ -117,7 +142,7 @@ export async function runCases(extraCases) {
     const instance=new module.exports();
     instance.onload();
     const addCard=(id,metadata={},body=id)=>file('题库/'+id+'.md','---\n'+JSON.stringify({id,question_type:'fill_blank',role:'训练',...metadata})+'\n---\n'+body);
-    return {instance,commands,nodes,watchers,required,app,file,remove,addCard,reads,reader,
+    return {instance,commands,nodes,watchers,required,app,file,remove,addCard,reads,reader,notices,MarkdownView:api.MarkdownView,
       async open() { await commands.get('open-knowledge-assembly').callback(); return activeLeaf.view; },
       async close() {if(activeLeaf) {await activeLeaf.view.onClose(); activeLeaf.view.contentEl.remove();} instance.unload();}};
   }
@@ -131,12 +156,12 @@ export async function runCases(extraCases) {
   }
   const button=(row,label)=>[...row.querySelectorAll('button')].find(x=>x.textContent===label);
   const ids=(view)=>[...view.results.querySelectorAll('[data-source-path]')].map(x=>x.dataset.sourcePath);
-  await run('desktop registers no commands, service or reading styles',{android:false},async h=>{
-    equal(h.required,['obsidian'],'required modules');equal(h.commands.size,0,'commands');
-    ok(!h.instance.assemblyService&&!document.body.classList.contains('mathsemble-mobile-active'),'desktop startup');
+  await run('unsupported iOS registers no commands, service or reading styles',{android:false},async h=>{
+    equal([...new Set(h.required)],['obsidian'],'required modules');equal(h.commands.size,0,'commands');
+    ok(!h.instance.assemblyService&&!document.body.classList.contains('mathsemble-mobile-active'),'iOS startup');
   });
   await run('Android without a durable vault key starts offline and cleans up its listeners',{},async h=>{
-    equal(h.required,['obsidian'],'required modules');
+    equal([...new Set(h.required)],['obsidian'],'required modules');
     ok(typeof process==='undefined' && typeof Buffer==='undefined','browser must lack Node');
     ok(h.commands.has('open-knowledge-assembly')&&!h.commands.has('clear-local-browse-index'),'available commands');
     ok(document.body.classList.contains('mathsemble-mobile-active'),'active class');

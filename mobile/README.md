@@ -1,16 +1,17 @@
 # Mathsemble Mobile
 
-Android 试点包与桌面 Mathsemble 共用题卡、组题方案和讲义格式。移动插件 ID 为 `mathsemble-mobile`，桌面插件 ID 为 `mathsemble`。课堂逐题展示默认隐藏答案，点“揭示当前答案”显示教师内容，切题恢复学生态。
+Android 与 Windows 可以安装同一份 **Mathsemble**（ID 为 `mathsemble`），共用题卡、组题方案和讲义编辑命令。原 Android 试点包仍以 `mathsemble-mobile` 单独提供。课堂逐题展示默认隐藏答案，点“揭示当前答案”显示教师内容，切题恢复学生态。
 
 关于两端如何共用题库、同步方案和生成师生卷，见[跨端设计说明](../docs/ANDROID_DESIGN.md)。
 
 ## 安装与使用
 
-1. 将试点 ZIP 中的 `mathsemble-mobile` 文件夹放在 Android 库的 `.obsidian/plugins/` 下。在 Obsidian 的第三方插件设置中启用 **Mathsemble Mobile**。保留已有的桌面 Mathsemble 目录。
-2. 在命令面板执行“Mathsemble Mobile: 打开选材与编排”。在“筛选 → 内容目录”填入本库的题库与知识目录，点“应用目录并刷新”。首次扫描显示进度。工作区关闭会取消扫描，之后重开可重试。
+1. 在 Obsidian 1.15.1 及以上版本，将统一 ZIP 中 `mathsemble/` 的三个插件文件放入库的 `.obsidian/plugins/mathsemble/`，保留该目录中已有的 `data.json`。Android 上先停用旧版 **Mathsemble Mobile**，再启用或重新加载 **Mathsemble**。已有题卡、讲义、蓝图和方案可以直接打开。
+2. 在命令面板执行“Mathsemble: 打开选材与编排”。设置优先使用 `mathsemble` 已保存的题库和知识目录。如果尚未配置目录，Android 统一包会尝试读取旧版 `mathsemble-mobile/data.json` 的目录配置。可在“筛选 → 内容目录”核对，然后点“应用目录并刷新”保存。保留旧插件目录可供回查。
 3. 选题后可切到“预览编排”，用上下移或指定位置调整，点“保存方案”。顶部“逐题投影”进入课堂展示，切到后台会关闭展示。需要 Markdown 时在“方案操作”保存引用讲义或展开副本。
 4. 等库内同步完成，在电脑的“选材与编排 → 方案操作 → 已保存方案”重开。核对顺序与来源，在“预览 A4”分别导出学生版和教师版。两端离线调整同一份方案时用“另存方案”保留两份。关闭插件不会移除已写入库内的方案。
 5. 题库浏览通过 Vault API 读取。宿主提供稳定的绝对库标识且支持 IndexedDB 时启用本机索引，可在命令面板执行“清除本机选材索引”。正式讲义与投影会复读题卡。
+6. 在编辑视图打开已有讲义并运行“编辑当前讲义（加题、换题、调序）”。要将例题连同点拨和变式移动，选择“移动整组题目”，点选首题和最后一道变式，核对范围后选择目标位置。[讲义编辑说明](../README.md#修改已有讲义)
 
 ## A4 预览和独立 HTML
 
@@ -43,7 +44,10 @@ npm --prefix mobile ci
 npm --prefix mobile run build
 npm --prefix mobile test
 npm --prefix mobile run package
+npm --prefix mobile run package:unified
 ```
+
+统一安装件和同名 SHA-256 校验单位于 `mobile/dist/unified/`。电脑和平板安装同一个 `mathsemble-<版本>-<摘要>.zip`。
 
 安装件生成在 `mobile/dist/mathsemble-mobile/`。移动入口复用定制版的选材视图、基础服务、方案编译与师生投影。链接时排除桌面操作和 PDF 宿主，生成包仅向宿主请求 `obsidian` 模块。移动样式限定在已启用 Android 插件的页面内。Windows 使用原桌面安装件即可接续。
 

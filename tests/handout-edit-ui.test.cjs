@@ -150,3 +150,47 @@ test('展开的手写讲义可以按行号或正文定位，选中的题干和�
   assert.equal(result.calls,1);
   assert.equal(result.lists,0);
 });
+
+test('触控从例题选到末道变式，移动标题、方法与点拨；末题后的独立知识和教师注留在原处',async()=>{
+  const first=['### 例1　必要条件','先写箭头。','![[甲]]','> [!method] 方法','> 写出两个方向。'];
+  const variant=['#### 变式1　指定范围','![[乙]]','> [!teacher]- 点拨','> 否定逆向时要取反例。'];
+  const independent=['![[知识#反例]]','> [!teacher]- 独立知识说明','> 供全班回看。'];
+  const target=['### 例2　真包含','先画集合。','![[丙]]'];
+  const source=[...first,...variant,...independent,...target,'后一段'].join('\n');
+  const h=handout(source,2,['移动整组题目','甲',items=>{
+    assert.deepEqual(items.map(item=>item.label),['甲','乙']);
+    assert.match(items[1].detail,/第 1–9 行.*2 道.*甲 → 乙.*取反例/);
+    return items[1];
+  },items=>items.find(item=>item.group?.question.label==='丙'),'放到这道题及其后续文字之后']);
+  const result=await h.run();
+  const expected=core.moveLines(source,0,8,source.split('\n').length-1,true);
+  assert.equal(result.text,source.slice(0,expected.from)+expected.insert+source.slice(expected.to));
+  assert.match(result.text,/!\[\[知识#反例\]\]\n> \[!teacher\]- 独立知识说明\n> 供全班回看。/);
+  assert.match(h.menus.at(-1).title,/丙/);
+  assert.match(h.menus.at(-1).items[0].detail,/第 1–9 行.*甲 → 乙.*落点/);
+  assert.equal(result.calls,1);
+});
+
+test('同层 H5 的例题与变式可用触控一起移动，目标和源题各自的 HTML 锚点与教师说明保持原位关系',async()=>{
+  const a=['<a id="a"></a>','','##### 【例 1】集合','![[甲]]'];
+  const b=['<a id="b"></a>','','##### 【例 2】判向','![[乙]]'];
+  const c=['<a id="c"></a>','','##### 【变式 2-1】反例','![[丙]]','> [!teacher]- 变式关系','> 判断相切与无理数平方。'];
+  const source=['参见 [例2](#b) 和 [变式](#c)。',...a,...b,...c].join('\n');
+  const choices=['移动整组题目','乙','丙','【例 1】集合','放到标题之前'];
+  for(let stop=1;stop<choices.length;stop++){
+    const h=handout(source,8,[...choices.slice(0,stop),null]);
+    const result=await h.run();assert.deepEqual([result.text,result.calls],[source,0]);
+  }
+  const h=handout(source,8,choices);
+  const {text}=await h.run();
+  assert.equal(text,['参见 [例2](#b) 和 [变式](#c)。',...b,...c,'',...a].join('\n'));
+  assert.match(h.menus[1].items[0].detail,/光标所在题/);
+});
+
+test('移动引用中的教学题时，题组包含完整 callout、内嵌锚点和标题',async()=>{
+  const q=['> [!question]- 思考','> <a id="think"></a>','>','> ##### 思考与追问','> ![[甲]]'];
+  const original=['### 目标','![[乙]]','',...q,'','原处提示'].join('\n');
+  const h=handout(original,7,['移动整组题目','甲','甲','目标','放到标题之前']);
+  const {text}=await h.run();
+  assert.ok(text.startsWith(q.join('\n')+'\n'));assert.equal(text.endsWith('原处提示'),true);
+});

@@ -1,8 +1,8 @@
 # Mathsemble｜数课工坊
 
-Mathsemble 是 Obsidian 桌面端数学教学插件，用一份 Markdown 制作讲义、题卡和试卷，预览并导出 A4 学生版／教师版 PDF、打印稿及 HTML。
+Mathsemble 是 Obsidian 数学教学插件。Windows 和 Android 可以用同一个插件编辑 Markdown 讲义、选题和编排，Windows 支持正式的 A4 学生版／教师版 PDF 和打印。
 
-此分支基于教学库定制版 `0.7.1-sum002.3`，另含 **Mathsemble Mobile 0.1.0** Android 试点包。已在 TB321FU 平板完成选题、编排、逐题展示和保存，并在 Windows 接续导出学生卷与教师卷。手机真机验收待补。两个插件使用独立安装目录。[Android 安装与使用](mobile/README.md) · [试点验收记录](docs/ANDROID_M0_M3_ACCEPTANCE.md)
+**跨端安装**使用统一 ZIP 中的 `mathsemble/` 文件夹。两端都在第三方插件列表启用 **Mathsemble**。统一包要求 Obsidian 1.15.1 或以上。之前使用 **Mathsemble Mobile** 的平板，请先停用旧插件并保留其目录。旧试点包的平板实测记录覆盖选题、编排、投影及传回 Windows 出卷。[安装与设置衔接](mobile/README.md) · [试点验收记录](docs/ANDROID_M0_M3_ACCEPTANCE.md)
 
 **桌面公开基线为 0.7.1。** 修复 TikZ 渐变图在 A4 预览和 PDF 导出中的越界误报，调整讲义题号与所选字段的位置，支持自动简写较长的题目来源。[下载 0.7.1](https://github.com/sunsimilarsun/Mathsemble/releases/tag/0.7.1) · [发布与升级说明](docs/RELEASE_NOTES_0.7.1.md)
 
@@ -33,9 +33,9 @@ Mathsemble 是 Obsidian 桌面端数学教学插件，用一份 Markdown 制作�
 
 - **加题**。把光标放在想加题的空行，按题名、题干关键词或文件名搜索题库。在已有题目处运行时，可选择放在该题之前或之后。候选来自“选材与编排”设置中的题库目录。
 - **换题**。选择讲义中具体的一处整题引用，再选择新题。若原题后有点拨，可在替换时对照原文，随后在讲义里修改讲解。同一题在其他位置的引用独立保留。
-- **调序**。只移动一道题时选择它的引用。要移动“例题＋方法＋变式”，先在编辑器中选中整组，再选目标标题或题位。带导航锚点的题组要把开头的锚点也选进去。移动按完整行处理，手写的“例 2”“变式 2”和讲首路线可在原稿中一起核对。
+- **调序**。可以只移一处引用。要移动“例题＋点拨＋变式”，选“移动整组题目”，点选例题和最后一道变式，核对首末题与行号，再选目标位置。也可以在原稿中选中完整行，连同选区内的锚点、知识说明和点拨移动。手写的“例 2”“变式 2”和讲首路线可在原稿中一起核对。
 
-修改直接进入当前讲义，可用 Obsidian 原生撤销。整题换题支持独立成行的 `![[题卡]]`，包括引用块里的整题。展开副本中的手写题可整组移动，或直接编辑题干。保存后，在 A4 窗口选择“重新读取源文”即可查看学生版和教师版。
+修改直接进入当前讲义，可用 Obsidian 原生撤销。整题换题支持独立成行的 `![[题卡]]`，包括引用块里的整题。展开副本中的手写题可整组移动，或直接编辑题干。保存并同步后，可以在电脑的 A4 窗口选择“重新读取源文”，查看学生版和教师版。
 
 ### 预览编排
 
@@ -183,7 +183,7 @@ A4 讲义的五级题名单独占一行，题号放在下一行的题干开头�
 
 ## 安装
 
-从发布页下载同一版本的 `main.js`、`manifest.json` 和 `styles.css`。升级前备份原插件文件、组题方案、使用账本、入库批次与导出归档。[下载 0.7.1](https://github.com/sunsimilarsun/Mathsemble/releases/tag/0.7.1)
+本分支的跨端版使用统一 ZIP，解压后 `mathsemble/` 中有 `main.js`、`manifest.json` 和 `styles.css`。升级前备份原插件文件、组题方案、使用账本、入库批次与导出归档。[统一包构建说明](mobile/README.md#从源码构建) · [桌面发布版 0.7.1](https://github.com/sunsimilarsun/Mathsemble/releases/tag/0.7.1)
 
 1. 将三个同版本文件放入 `<vault>/.obsidian/plugins/mathsemble/`。
 2. 重启 Obsidian，在社区插件设置中启用 Mathsemble。

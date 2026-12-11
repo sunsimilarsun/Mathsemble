@@ -18,17 +18,18 @@ flowchart LR
 
 《随机事件与概率的意义》的平板实测方案包含一个分区、两道例题和一条知识。Windows 收到方案后按原序读回两题 `MATH-CH28-002`、`MATH-CH28-005`，并沿用教师版显示解析的设置。学生卷 2 页、教师卷 3 页，与直接在 Windows 从头编排的对照卷逐页文本和 100 dpi 渲染一致。[跨端验收记录](ANDROID_M0_M3_ACCEPTANCE.md)
 
-## 为什么使用两个插件
+## 同一个插件如何在两端运行
 
-教学库定制版 `0.7.1-sum002.3` 声明仅限桌面，入口加载时就需要 Node 的 `fs`；正式 PDF 还依赖 Electron 的窗口和打印引擎。Android 入口通过 Obsidian 的 Vault API 读写教学库。构建时两端复用题卡解析、定制筛选、方案校验、讲义编译及师生版内容选择，移动安装包运行时只向宿主加载 `obsidian`。[移动入口](../mobile/plugin.mjs) · [构建边界](../mobile/build.mjs)
+统一安装包使用 ID `mathsemble`。启动时先识别 Obsidian 所在平台。桌面端随后加载 Node 文件接口和 Electron 打印，Android 端通过 Obsidian 的 Vault API 读写库。两端引用同一份讲义编辑命令、选题界面和文本修改逻辑，也共享题卡解析、筛选、方案校验、讲义编译和师生版内容选择。[移动入口](../mobile/plugin.mjs) · [构建边界](../mobile/build.mjs)
 
-| 教师操作 | Android 独立插件 `mathsemble-mobile` | Windows 定制插件 `mathsemble` |
+| 教师操作 | Android | Windows |
 | --- | --- | --- |
 | 备课组卷 | 筛选、手选、加分区、调序、配额组卷、受约束换题、分值和稳定片段编辑 | 重开同一份方案，继续编排与编辑 |
+| 编辑已有讲义 | 加题、原位换题、点选首末题整组移动，点拨和变式随组移动 | 同一命令和行为，也可用鼠标选中原稿的完整行 |
 | 课堂与讲义 | 阅读原卡、逐题展示，可保存引用原卡的 Markdown 讲义或展开副本 | 按同一方案和师生版设置核对正式卷面 |
 | 交付 | A4 预览、独立师生版 HTML、试验版图像 PDF、媒体归档与材料包 | 预览 A4，导出正式学生版和教师版 PDF，处理打印 |
 
-两个插件有独立的 ID、安装目录和启用状态。即使移动插件随库同步到 Windows，也只在 Android 注册入口。Windows 可以继续运行原定制安装件。[安装说明](../mobile/README.md)
+旧 Android 试点包的 ID 为 `mathsemble-mobile`。切换到统一包前先停用它。已有题卡、组题方案和蓝图沿用原来的库内路径。[安装与设置衔接](../mobile/README.md)
 
 ## 数据归属与写入规则
 

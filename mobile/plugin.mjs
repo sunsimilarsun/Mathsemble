@@ -9,7 +9,7 @@ import {
   mwbAssemblyPresentation, mwbAssemblyBrowseStore, handoutPlan, mwbInlineQuestionNumber,
   mwbAssemblyBlueprint, mwbAssemblyBlueprintUi, mwbAssemblyFamily, mwbAssemblyFamilyUi,
   mwbAssemblySimilarity, mwbAssemblySimilarityUi, mwbAssemblyLibrary, mwbAssemblyLibraryUi,
-  mwbDecorateReadingTypedSlots, MwbReadingAnswerController, isQuestion
+  mwbDecorateReadingTypedSlots, MwbReadingAnswerController, isQuestion, mwbRegisterHandoutEditorCommand
 } from 'mathsemble:shared';
 
 const viewType = 'mathsemble-assembly';
@@ -155,6 +155,7 @@ export default class MathsembleMobile extends Plugin {
       await workspace.revealLeaf(leaf);
     };
     this.addCommand({id:'open-knowledge-assembly',name:'打开选材与编排',callback:openAssembly});
+    mwbRegisterHandoutEditorCommand(this,service);
     this.addRibbonIcon('library','选材与编排',openAssembly);
     if (browseStore) this.addCommand({id:'clear-local-browse-index',name:'清除本机选材索引',callback:async () => {
       service.disposeBrowseIndex();

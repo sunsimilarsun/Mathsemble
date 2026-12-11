@@ -18,8 +18,15 @@ function anchorBefore(lines, line) {
 }
 
 function questionGroups(lines, embeds, headings, resolveQuestion) {
-  const breaks = new Set(headings.filter(heading => heading.level <= 5).map(heading => heading.first));
-  for (let i = 0; i < lines.length; i++) if (anchor.test(lines[i])) breaks.add(i);
+  const breaks = new Set(headings.map(heading => heading.first));
+  const embedLine = /^\s*(?:>\s*)*!\[\[[^\]]+\]\]\s*$/;
+  const sectionNote = /^\s*>\s*\[!teacher\][-+]?\s*(?:独立(?:教师)?(?:注|说明)|全(?:章|节|课|班))/;
+  for (let i = 0; i < lines.length; i++) {
+    // A standalone knowledge fragment can have a #subheading and therefore
+    // never appear in the list of whole-note question links.
+    if (anchor.test(lines[i]) || embedLine.test(lines[i]) || sectionNote.test(lines[i]) ||
+        /^\s*>\s*\[!(?:question|knowledge)\]/i.test(lines[i])) breaks.add(i);
+  }
   const groups = [];
   let headingIndex = -1;
   for (const embed of embeds) {
@@ -59,12 +66,30 @@ function questionGroups(lines, embeds, headings, resolveQuestion) {
   return groups;
 }
 
+function movableGroups(lines, groups) {
+  const quoted = /^ {0,3}>/;
+  const callout = /^ {0,3}>\s*\[![^\]]+\]/;
+  const result = [];
+  for (let i = 0; i < groups.length; i++) {
+    const group = groups[i];
+    if (!quoted.test(lines[group.line])) {result.push(group);continue;}
+    // Quoted cards in M02 carry the anchor and title inside the callout.
+    let first = group.line, last = group.line;
+    while (first > 0 && !callout.test(lines[first]) && quoted.test(lines[first - 1])) first--;
+    while (quoted.test(lines[last + 1] || '') && !callout.test(lines[last + 1])) last++;
+    if (groups[i - 1]?.line >= first || groups[i + 1]?.line <= last) continue;
+    result.push({...group, first:anchorBefore(lines, first), last});
+  }
+  return result;
+}
+
 async function openHandoutEditor(context) {
   const {text, line, selection, core, choose, notice} = context;
   const lines = text.split(/\r\n|\n|\r/);
   const headings = core.listHeadings(text).map(heading => ({...heading, first:anchorBefore(lines, heading.line)}));
   const embeds = context.listEmbeds ? await context.listEmbeds() : core.listEmbeds(text);
   const groups = questionGroups(lines, embeds, headings, context.resolveQuestion);
+  const wholeGroups = movableGroups(lines, groups);
   const current = groups.find(group => group.line === line);
   const lineText = i => '第 ' + (i + 1) + ' 行 · ' + (excerpt(lines[i]) || '空行');
 
@@ -113,6 +138,7 @@ async function openHandoutEditor(context) {
   if (selection || groups.length) actions.push({id:'move', label:selection ? '移动选中的完整行' : '移动一处题卡引用',
     detail:selection ? '第 ' + (selection.startLine + 1) + '–' + (selection.endLine + 1) + ' 行，连同选中的题号和点拨移动' :
       '要连同手写题号、点拨一起移动，可先在编辑器中选中完整题组'});
+  if (wholeGroups.length) actions.push({id:'move-group', label:'移动整组题目', detail:'选择首题和末题，连同题号、点拨和变式一起移动'});
   const action = await choose('编辑讲义', actions);
   if (!action) return false;
 
@@ -144,8 +170,28 @@ async function openHandoutEditor(context) {
     return true;
   }
 
-  let range = selection;
-  if (!range) {
+  let range = selection, groupSummary = '';
+  if (action.id === 'move-group') {
+    const atCursor = wholeGroups.find(group => group.first <= line && line <= group.last);
+    const ordered = atCursor ? [atCursor,...wholeGroups.filter(group => group !== atCursor)] : wholeGroups;
+    const first = (await choose('选择要移动的第一道题',ordered.map(sourceItem)))?.group;
+    if (!first) return false;
+    const endings = [];
+    let previous;
+    for (const group of wholeGroups.slice(wholeGroups.indexOf(first))) {
+      // A knowledge embed, an unrelated heading or another independent section
+      // in the gap stays put. Only adjacent question blocks form one range.
+      if (previous && lines.slice(previous.last + 1,group.first).some(value => value.trim())) break;
+      const number = endings.length + 1;
+      const summary = '第 ' + (first.first + 1) + '–' + (group.last + 1) + ' 行 · '+number+' 道 · '+first.question.label+' → '+group.question.label;
+      endings.push({...sourceItem(group),summary,detail:[summary,group.title,'末行：'+excerpt(lines[group.last])].filter(Boolean).join(' · ')});
+      previous = group;
+    }
+    const last = await choose('选择本组最后一道题或变式',endings);
+    if (!last) return false;
+    range = {startLine:first.first,endLine:last.group.last};
+    groupSummary = last.summary;
+  } else if (!range) {
     const group = await chooseSource('选择要移动的题卡引用；随题点拨可在编辑器中一并选中');
     if (!group) return false;
     range = {startLine:group.line, endLine:group.line};
@@ -164,7 +210,7 @@ async function openHandoutEditor(context) {
     if (!outside(heading.line)) continue;
     addTarget({label:heading.title, detail:'标题 · ' + lineText(heading.line)}, headingSides(i));
   }
-  for (const group of groups) {
+  for (const group of action.id === 'move-group' ? wholeGroups : groups) {
     if (outside(group.line)) addTarget(sourceItem(group), questionSides(group));
   }
   const count = lines.length - (text.endsWith('\n') ? 1 : 0);
@@ -192,7 +238,10 @@ async function openHandoutEditor(context) {
     notice('所选内容已包含全部正文。请缩小选区后再移动。');
     return false;
   }
-  const side = await choose('移动第 ' + (startLine + 1) + '–' + (endLine + 1) + ' 行；请核对手写题号和点拨', target.positions);
+  const prompt = groupSummary ? '将题组移动到「'+target.label+'」' :
+    '移动第 ' + (startLine + 1) + '–' + (endLine + 1) + ' 行；请核对手写题号和点拨';
+  const positions = groupSummary ? target.positions.map(side => ({...side,detail:groupSummary+' · 落点：'+side.detail})) : target.positions;
+  const side = await choose(prompt, positions);
   if (!side) return false;
   await context.apply(core.moveLines(text, startLine, endLine, side.line, side.after));
   return true;

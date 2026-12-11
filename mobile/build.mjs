@@ -12,7 +12,7 @@ const shared = 'mathsemble:shared';
 const sharedNames = [
   'mwbAssemblyCore', 'mwbAssemblyMarkdown', 'mwbAssemblyService', 'mwbAssemblyView',
   'mwbAssemblyPresentation', 'mwbAssemblyBrowseStore', 'handoutPlan', 'mwbInlineQuestionNumber',
-  'mwbDecorateReadingTypedSlots', 'MwbReadingAnswerController', 'isQuestion',
+  'mwbDecorateReadingTypedSlots', 'MwbReadingAnswerController', 'isQuestion', 'mwbRegisterHandoutEditorCommand',
   'typographyCss', 'paginatePrintDocument', 'mwbPrintScriptDiagnostic', 'mwbBeforeDeadline',
   'mwbCreateRenderOwner', 'mwbReleaseRenderOwner', 'mwbRenderMarkdown',
   'mwbRenderColumnMath', 'mwbRenderSignalFor', 'mwbRenderDeadlineFor',
