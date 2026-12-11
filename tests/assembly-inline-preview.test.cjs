@@ -237,7 +237,7 @@ async function browserCases(sources,css) {
     const f=await fixture({manual:true}),view=f.view;
     search(f,'待清除');button(view.left,'清除筛选').click();await pause(160);
     ok(!view.filters.query&&!view.searchInput.value,'clearing filters revived the pending query');
-    search(f,'未提交');button(view.tabs,'知识').click();await pause(160);
+    search(f,'未提交');button(view.tabs,'知识点').click();await pause(160);
     ok(view.filters.kind==='knowledge'&&!view.filters.query&&!view.searchInput.value,'tab change applied an obsolete query');
     search(f,'旧搜索框');const old=view.searchInput;view.render();
     old.dispatchEvent(new f.win.Event('input'));await pause(160);

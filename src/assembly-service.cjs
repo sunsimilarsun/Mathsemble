@@ -14,19 +14,25 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       throw new Error('目录必须为库内相对路径，不能留空或包含 ..');
     return path;
   };
-  const rootKeys = ['questionRoots','knowledgeRoots'];
+  const rootKeys = ['questionRoots','knowledgeRoots','methodRoots'];
+  const hasMethodRoots = raw => Object.hasOwn(raw || {},'methodRoots') ||
+    Object.values(raw?.subjectRoots || {}).some(group=>Object.hasOwn(group || {},'methodRoots'));
   const readRoots = (raw,key) => [...new Set((Array.isArray(raw?.[key]) ? raw[key] : []).filter(Boolean).map(cleanPath))];
   function legacySubject(root) {
-    const folder = root.split('/').findLast(name=>/^(?:初中|高中)(?:数学|题库|知识)?$/.test(name));
+    const folder = root.split('/').findLast(name=>/^(?:初中|高中)(?:数学|题库|知识|方法)?$/.test(name));
     return folder ? folder.slice(0,2)+'数学' : null;
   }
   function normalizeSettings(raw,previous) {
-    const config = {questionRoots:readRoots(raw,'questionRoots'),knowledgeRoots:readRoots(raw,'knowledgeRoots'),
-      recursive:raw?.recursive !== false,subjectRoots:{}};
+    // Older callers editing only the original two kinds have no method field.
+    const sources = key => key==='methodRoots' && previous && !hasMethodRoots(raw) ? previous : raw;
+    const config = {recursive:raw?.recursive !== false,subjectRoots:{}};
+    for (const key of rootKeys) config[key] = readRoots(sources(key),key);
     for (const subject of core.MATH_SUBJECTS) {
       const group = config.subjectRoots[subject] = {};
       for (const key of rootKeys) {
-        group[key] = raw?.subjectRoots ? readRoots(raw.subjectRoots[subject],key) : config[key].filter(root=>{
+        const source = sources(key);
+        group[key] = source?.subjectRoots && (key!=='methodRoots' || Object.hasOwn(source.subjectRoots[subject] || {},key))
+          ? readRoots(source.subjectRoots[subject],key) : config[key].filter(root=>{
           const saved = previous && core.MATH_SUBJECTS.find(name=>previous.subjectRoots[name][key].includes(root));
           return (saved || legacySubject(root))===subject;
         });
@@ -36,10 +42,35 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     return config;
   }
   function settingsFrom(data) {
-    if (data?.assemblySettings) return normalizeSettings(data.assemblySettings);
     const existing = paths => paths.filter(path=>Array.isArray(vault.getAbstractFileByPath(path)?.children));
-    return normalizeSettings({questionRoots:existing(['数学教学/初中题库','数学教学/高中题库']),
-      knowledgeRoots:existing(['数学教学/高中知识','数学教学/初中知识'])});
+    const raw = data?.assemblySettings || {questionRoots:existing(['数学教学/初中题库','数学教学/高中题库']),
+      knowledgeRoots:existing(['数学教学/高中知识','数学教学/初中知识'])};
+    const config = normalizeSettings(raw);
+    if (hasMethodRoots(raw)) return config;
+    // A vault may have mounted its method folder as knowledge before the
+    // dedicated category existed. Preserve any narrower configured subfolder.
+    for (const key of ['questionRoots','knowledgeRoots']) {
+      for (const path of [...config[key]]) {
+        const named = path.split('/').findLast(name=>/^(初中|高中)方法$/.test(name));
+        if (!named) continue;
+        const subject = core.MATH_SUBJECTS.find(s=>config.subjectRoots[s][key].includes(path)) || named.slice(0,2)+'数学';
+        config[key]=config[key].filter(root=>root!==path);
+        const group=config.subjectRoots[subject];
+        group[key]=group[key].filter(root=>root!==path);
+        if(!group.methodRoots.includes(path))group.methodRoots.push(path);
+      }
+    }
+    for(const subject of core.MATH_SUBJECTS) {
+      const group=config.subjectRoots[subject];
+      if(!group.methodRoots.length){
+        const path='数学教学/'+subject.slice(0,2)+'方法';
+        const other=core.MATH_SUBJECTS.find(s=>s!==subject);
+        if(!rootKeys.some(key=>config.subjectRoots[other][key].some(root=>overlaps(root,path))))
+          group.methodRoots=existing([path]);
+      }
+      config.methodRoots.push(...group.methodRoots);
+    }
+    return config;
   }
   async function loadSettings() {
     if (!settings) {
@@ -49,14 +80,15 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     return normalizeSettings(settings);
   }
   function verifyFolders(group) {
-    for (const path of [...group.questionRoots,...group.knowledgeRoots]) {
+    for (const path of rootKeys.flatMap(key=>group[key] || [])) {
       if (!Array.isArray(vault.getAbstractFileByPath(path)?.children)) throw new Error('目录不存在：' + path);
     }
   }
+  function overlaps(a,b) {return a===b || a.startsWith(b+'/') || b.startsWith(a+'/');}
   function verifySubjectRoots(groups) {
     const [junior,senior] = core.MATH_SUBJECTS.map(subject=>rootKeys.flatMap(key=>groups[subject][key]));
     for (const a of junior) for (const b of senior) {
-      if (a===b || a.startsWith(b+'/') || b.startsWith(a+'/'))
+      if (overlaps(a,b))
         throw new Error('初中数学与高中数学的内容目录重叠：'+a+'、'+b+'。请为两个学段选择独立目录。');
     }
   }
@@ -73,6 +105,9 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     return queuePreference(async data=>{
       const next = update(settingsFrom(data));
       verifySubjectRoots(next.subjectRoots);
+      const other = new Set([...next.knowledgeRoots,...next.questionRoots]);
+      const ambiguous = next.methodRoots.find(root=>other.has(root));
+      if (ambiguous) throw new Error('同一目录不能同时挂载为方法与题库或知识点：'+ambiguous);
       await plugin.saveData({...data,assemblySettings:next});
       settings = next;
       return normalizeSettings(next);
@@ -85,12 +120,12 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       return next;
     });
   }
-  function saveSubjectRoots(subject,raw) {
+  function updateSubjectRoots(subject,raw,keys) {
     return updateSettings(current=>{
       if (subject!=='' && !core.MATH_SUBJECTS.includes(subject)) throw new Error('请选择有效的学段学科');
-      const group = {questionRoots:readRoots(raw,'questionRoots'),knowledgeRoots:readRoots(raw,'knowledgeRoots')};
+      const group = Object.fromEntries(keys.map(key=>[key,readRoots(raw,key)]));
       verifyFolders(group);
-      for (const key of rootKeys) {
+      for (const key of keys) {
         if (subject) {
           const removed = new Set(current.subjectRoots[subject][key].filter(path=>!group[key].includes(path)));
           current[key] = [...new Set([...current[key].filter(path=>!removed.has(path)),...group[key]])];
@@ -101,10 +136,18 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
           current[key] = [...current[key].filter(path=>bound.has(path)),...group[key]];
         }
       }
-      if (subject) current.subjectRoots[subject] = group;
+      if (subject) Object.assign(current.subjectRoots[subject],group);
       if (typeof raw?.recursive==='boolean') current.recursive = raw.recursive;
       return current;
     });
+  }
+  function saveSubjectRoots(subject,raw) {
+    return updateSubjectRoots(subject,raw,hasMethodRoots(raw) ? rootKeys : ['questionRoots','knowledgeRoots']);
+  }
+  async function saveCategoryRoots(subject,category,paths,{recursive}={}) {
+    const key = category+'Roots';
+    if (!rootKeys.includes(key) || !Array.isArray(paths)) throw new Error('请选择有效的内容类别并填写目录列表');
+    return updateSubjectRoots(subject,{[key]:paths,recursive},[key]);
   }
   const validLastSubject = value => value==='' || core.MATH_SUBJECTS.includes(value);
   async function loadLastSubject() {
@@ -157,7 +200,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     return {check,run,close:() => {closed=true;for (const cancel of [...pending]) cancel();}};
   }
   function beginSourceCheck(raw,onChange,extraPaths=[]) {
-    const config = normalizeSettings(raw), roots = [...config.questionRoots,...config.knowledgeRoots];
+    const config = normalizeSettings(raw), roots = rootKeys.flatMap(key=>config[key]);
     let changed = false, disposed = false;
     const refs = [];
     const relevant = (path,folder) => {
@@ -192,11 +235,29 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
   function scanScope(config) {
     const inside = (path, roots) => roots.some(root => path.startsWith(root + '/') &&
       (config.recursive || !path.slice(root.length + 1).includes('/')));
+    const methods = new Set(config.methodRoots),others = new Set([...config.questionRoots,...config.knowledgeRoots]);
+    // A narrower mount overrides its ancestor. Shared legacy question and
+    // knowledge folders continue using the original metadata classifier.
+    const isMethodPath = path => {
+      if (!methods.size) return false;
+      for (let end=path.lastIndexOf('/');end>=0;end=path.lastIndexOf('/',end-1)) {
+        const folder=path.slice(0,end);
+        if (methods.has(folder)) return true;
+        if (others.has(folder) || !config.recursive) return false;
+      }
+      return false;
+    };
+    const methodAdmin = file => /(^|\/)(?:规范|维护记录)(\/|$)/.test(file.path) ||
+      /^(README|方法导航|方法单元|(?:初中|高中)方法标签|模型讲义模板使用说明|章节导航|待补清单)\.md$/i.test(file.name);
     return {
       files:() => vault.getMarkdownFiles().filter(file => !excluded(file.path) &&
-        (inside(file.path,config.questionRoots) || inside(file.path,config.knowledgeRoots))),
+        rootKeys.some(key=>inside(file.path,config[key])) && !(isMethodPath(file.path) && methodAdmin(file))),
       kind(path,name,metadata) {
         const type = String(metadata.question_type || metadata.type || '').toLowerCase();
+        if (isMethodPath(path)) {
+          if (['索引','规范'].includes(metadata.type)) return null;
+          return 'method';
+        }
         const question = Object.hasOwn(core.questionTypeLabels,type) ||
           /^(?:single_choice|单选题?|多选题?|填空题?|判断题?|解答题?|思考|概念辨析|条件转化)$/.test(type);
         if (question && inside(path,config.questionRoots)) return 'question';
@@ -307,7 +368,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
   let storeQueue = Promise.resolve(), writeFailed = false;
   // Stored rows contain unmodified source metadata. Reassigning a root only
   // changes the derived index while the files and their kinds stay reusable.
-  const sourceScopeKey = config => JSON.stringify([config.recursive,[...config.questionRoots].sort(),[...config.knowledgeRoots].sort()]);
+  const sourceScopeKey = config => JSON.stringify([config.recursive,...rootKeys.map(key=>[...config[key]].sort())]);
   async function restoreBrowse(scopeKey,io) {
     if (!browseStore?.load) return null;
     try {
@@ -333,7 +394,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     const record = row.record;
     if (record !== null && (!record || record.path !== file.path || typeof record.markdown !== 'string' ||
         !record.metadata || typeof record.metadata !== 'object' || Array.isArray(record.metadata) ||
-        !['question','knowledge'].includes(record.kind) || scope.kind(file.path,file.name,record.metadata) !== record.kind)) return null;
+        !['question','knowledge','method'].includes(record.kind) || scope.kind(file.path,file.name,record.metadata) !== record.kind)) return null;
     return {file,...browseFileStamp(file),record};
   }
   function saveBrowse(config,entries) {
@@ -557,7 +618,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     };
   }
   const {savePlan,loadPlan} = createPlanSession();
-  const basicService = {loadSettings,saveSettings,saveSubjectRoots,loadLastSubject,saveLastSubject,beginSourceCheck,scan,browseIndex,disposeBrowseIndex,
+  const basicService = {loadSettings,saveSettings,saveSubjectRoots,saveCategoryRoots,loadLastSubject,saveLastSubject,beginSourceCheck,scan,browseIndex,disposeBrowseIndex,
     flushBrowseStore:()=>storeQueue,listPlans,createPlanSession,savePlan,loadPlan,compile,exportMarkdown,openSource};
   // Sidecars have their own schema and I/O session. Neither loading an old
   // plan nor using the existing selection/preview routes needs this engine.
@@ -1104,7 +1165,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     const plan = core.validatePlan(raw), io = readContext(options);
     let guard;
     try {
-      if (!plan.entries.some(entry=>entry.kind !== 'section')) throw new Error('请先加入知识或题目');
+      if (!plan.entries.some(entry=>entry.kind !== 'section')) throw new Error('请先加入题目、知识点或方法');
       const config = normalizeSettings(options.config || await io.run(loadSettings,'读取素材目录'));
       guard = beginSourceCheck(config);
       const {result,sources} = await readResolvedSources(plan,config,io,options.onProgress);

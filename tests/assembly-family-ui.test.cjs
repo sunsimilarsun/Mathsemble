@@ -319,16 +319,48 @@ async function browserCases(sources) {
     ok(view.filters.familyId==='同族甲'&&questionCards(view).length===1,'shared family selector lost its new subject membership');
     assertNoNavigationWrite(f,before);
   });
+  await check('method notes stay separate from knowledge references, field choices and arrangement labels',async()=>{
+    const f=await fixture({open:false}),subject='高中数学';
+    const note=metadata=>'---\n'+JSON.stringify(metadata)+'\n---\n笔记正文';
+    f.file('概念/同名.md',note({id:'K',title:'同名',source:'知识来源',knowledge_nodes:['知识标签']}));
+    f.file('策略/同名.md',note({id:'M',title:'同名',source:'方法来源',knowledge_nodes:['方法标签']}));
+    f.file('题库/练习.md',question('Q',{source:'试卷',knowledge_nodes:['[[同名]]']}));
+    await f.service.saveSettings({subjectRoots:{[subject]:{questionRoots:['题库'],knowledgeRoots:['概念'],methodRoots:['策略']}}});
+    const view=await openNavigationView(f);view.setPlan(core.createPlan());
+    const category=async label=>{button(view.tabs,label).click();await pause();};
+    const paths=()=>questionCards(view).map(row=>row.dataset.sourcePath);
+    const options=key=>[...view.filterSelects[key].options].map(option=>option.value);
+    change(view.filterSelects.source,'试卷');
+    eq(view.relatedKnowledge(view.index.items.find(item=>item.id==='Q')).map(item=>item.id),['K'],'same-named method note contaminated knowledge reference');
+    await category('方法');
+    eq(paths(),['策略/同名.md'],'question filter hid method note or another category leaked into the results');
+    ok(view.filterSelects.source.value==='' && !view.activeFilters.querySelector('[data-filter-key="source"]'),'question-only source was shown as an active method filter');
+    ok(options('source').includes('方法来源') && !options('source').includes('知识来源') &&
+      options('knowledge').includes('方法标签') && !options('knowledge').includes('知识标签'),'method field options leaked across categories');
+    ok(view.tree.querySelector('h3').textContent==='方法目录' && !button(view.tree,'关联题'),'method note was presented as a knowledge point');
+    ok(view.resultsSummary.textContent.includes('1 篇方法'),'method result total has the wrong label');
+    button(questionCards(view)[0],'加入').click();await pause();
+    ok(view.summaryEl.textContent.includes('1 篇方法') && !view.summaryEl.textContent.includes('篇知识'),'plan summary counted the method as knowledge');
+    view.switchWorkspaceMode('arrangement');
+    eq(view.arrangementList.querySelector('.mwb-assembly-arrangement-position').textContent,'方法','arrangement row lost method identity');
+    view.switchWorkspaceMode('library');await category('知识点');
+    eq(paths(),['概念/同名.md'],'method file appeared as knowledge');
+    button(view.tree,'关联题').click();await pause();
+    ok(view.contentCategory()==='question' && view.categoryRootsInput.value==='题库' && view.filters.knowledge==='id:K',
+      'related questions did not update the selected category and mounted directory');
+    eq(paths(),['题库/练习.md'],'knowledge navigation returned the wrong questions');
+  });
   await check('desktop buttons switch bound folders without rescanning and persist edited folder lists on reopen',async()=>{
     const f=await fixture({open:false});
     const junior='初中数学',senior='高中数学';
-    const juniorRoots={questionRoots:['资料/甲卷'],knowledgeRoots:['资料/甲册']};
-    const seniorRoots={questionRoots:['备课/乙卷'],knowledgeRoots:['备课/乙册']};
-    const extraRoots={questionRoots:['补编/新卷'],knowledgeRoots:['补编/新册']};
+    const juniorRoots={questionRoots:['资料/甲卷'],knowledgeRoots:['资料/甲册'],methodRoots:['资料/甲法']};
+    const seniorRoots={questionRoots:['备课/乙卷'],knowledgeRoots:['备课/乙册'],methodRoots:['备课/乙法']};
+    const extraRoots={questionRoots:['补编/新卷'],knowledgeRoots:['补编/新册'],methodRoots:['补编/新法']};
     for(const [roots,id,wrongSubject] of [[juniorRoots,'J',senior],[seniorRoots,'S',junior],[extraRoots,'J2',senior]]) {
       f.file(roots.questionRoots[0]+'/'+id+'.md',question(id,{subject:wrongSubject}));
       const note={id:'K-'+id,title:id+'知识'};
       f.file(roots.knowledgeRoots[0]+'/'+id+'.md','---\n'+JSON.stringify(note)+'\n---\n知识正文');
+      f.file(roots.methodRoots[0]+'/'+id+'.md','---\n'+JSON.stringify({id:'M-'+id,title:id+'方法'})+'\n---\n方法正文');
     }
     await f.service.saveSettings({subjectRoots:{[junior]:juniorRoots,[senior]:seniorRoots},recursive:true});
     const calls={scan:0,browseIndex:0};
@@ -346,31 +378,35 @@ async function browserCases(sources) {
       eq(calls,before,'switch triggered a source scan');
       ok(button(view.subjectButtons,subject).getAttribute('aria-pressed')==='true','new subject was not selected');
     };
-    const directories=()=>[view.questionRootsInput.value,view.knowledgeRootsInput.value];
+    const directory=()=>view.categoryRootsInput.value;
     const questionPath=(roots,id)=>roots.questionRoots[0]+'/'+id+'.md';
     const paths=()=>questionCards(view).map(card=>card.dataset.sourcePath).sort();
     eq([...view.subjectButtons.children].map(el=>el.textContent),[junior,senior],'standard school switch had an extra scope');
-    eq([...view.left.querySelectorAll('button,textarea,input,select,summary')].slice(0,2).map(el=>el.textContent),[junior,senior],'subject buttons must precede the content directories and the other filters');
+    eq([...view.left.querySelectorAll('button,textarea,input,select,summary')].slice(0,5).map(el=>el.textContent),[junior,senior,'知识点','方法','题库'],'school, then category controls must precede the directory mount');
+    eq(view.configDetails.querySelectorAll('textarea').length,1,'exactly one category mount is editable');
     ok(!view.configDetails.open&&view.filters.subject===senior,'initial high school context or collapsed settings lost');
-    eq(directories(),[...seniorRoots.questionRoots,...seniorRoots.knowledgeRoots],'senior folder values');
+    eq(directory(),seniorRoots.questionRoots[0],'senior question folder');
     eq(paths(),[questionPath(seniorRoots,'S')],'mislabelled question was not owned by its configured directory');
     questionCards(view)[0].querySelector('.mwb-assembly-add').click();await pause();
     const selected=clone(view.plan);
     ok(selected.entries.length===1&&selected.entries[0].sourceId==='S','senior question was not added before switching');
-    await click(view.tabs,'知识');eq(paths(),[seniorRoots.knowledgeRoots[0]+'/S.md'],'senior knowledge folder');
+    await click(view.tabs,'方法');eq(paths(),[seniorRoots.methodRoots[0]+'/S.md'],'senior method folder');
+    eq(directory(),seniorRoots.methodRoots[0],'method mount');
+    await click(view.tabs,'知识点');eq(paths(),[seniorRoots.knowledgeRoots[0]+'/S.md'],'senior knowledge folder');
     await switchTo(junior);eq(paths(),[juniorRoots.knowledgeRoots[0]+'/J.md'],'junior knowledge folder');
-    eq(directories(),[...juniorRoots.questionRoots,...juniorRoots.knowledgeRoots],'junior folder values');
+    eq(directory(),juniorRoots.knowledgeRoots[0],'junior knowledge folder');
     eq(view.plan,selected,'switch or knowledge tab changed the selected senior question');
-    await click(view.tabs,'题目');eq(paths(),[questionPath(juniorRoots,'J')],'junior question folder');
+    await click(view.tabs,'题库');eq(paths(),[questionPath(juniorRoots,'J')],'junior question folder');
     change(view.filterSelects.questionType,'choice');await click(view.left,'清除筛选');
     ok(!view.filters.questionType&&view.filters.subject===junior,'clear filters removed school or failed to clear question type');
     view.configDetails.open=true;
-    const draft=[juniorRoots.questionRoots[0]+'\n'+extraRoots.questionRoots[0],juniorRoots.knowledgeRoots[0]+'\n'+extraRoots.knowledgeRoots[0]];
-    for(const [input,value] of [[view.questionRootsInput,draft[0]],[view.knowledgeRootsInput,draft[1]]]){
-      input.value=value;input.dispatchEvent(new Event('input',{bubbles:true}));
-    }
-    await switchTo(senior);eq(directories(),[...seniorRoots.questionRoots,...seniorRoots.knowledgeRoots],'junior draft leaked into senior settings');
-    await switchTo(junior);eq(directories(),draft,'switch away and back lost the directory draft');
+    const draft=juniorRoots.questionRoots[0]+'\n'+extraRoots.questionRoots[0];
+    view.categoryRootsInput.value=draft;view.categoryRootsInput.dispatchEvent(new Event('input',{bubbles:true}));
+    await click(view.tabs,'方法');eq(directory(),juniorRoots.methodRoots[0],'draft leaked into method settings');
+    eq(paths(),[juniorRoots.methodRoots[0]+'/J.md'],'junior method folder');
+    await click(view.tabs,'题库');eq(directory(),draft,'category switch lost the draft');
+    await switchTo(senior);eq(directory(),seniorRoots.questionRoots[0],'junior draft leaked into senior settings');
+    await switchTo(junior);eq(directory(),draft,'switch away and back lost the directory draft');
     eq(paths(),[questionPath(juniorRoots,'J')],'unapplied directory draft changed the index');
     const priorScans=calls.browseIndex;
     view.configDetails.open=true;await click(view.configDetails,'应用目录并刷新');
@@ -384,11 +420,11 @@ async function browserCases(sources) {
     const Type=createView({ItemView,Component,Notice:class{},core,service:freshService,renderMarkdown:f.renderMarkdown});
     view=new Type({app:f.app},f.plugin);await view.onOpen();
     ok(view.filters.subject===junior,'fresh view did not remember the last selected school');
-    eq(directories(),draft,'fresh service/view did not load the saved directories');
+    eq(directory(),draft,'fresh service/view did not load the saved directories');
     eq(paths(),[questionPath(juniorRoots,'J'),questionPath(extraRoots,'J2')].sort(),'reopened view lost updated junior questions');
-    await click(view.tabs,'知识');eq(paths(),[juniorRoots.knowledgeRoots[0]+'/J.md',extraRoots.knowledgeRoots[0]+'/J2.md'].sort(),'reopened view lost updated junior knowledge');
+    await click(view.tabs,'知识点');eq(paths(),[juniorRoots.knowledgeRoots[0]+'/J.md'],'saving the question mount changed the knowledge mount');
     await click(view.subjectButtons,senior);
-    eq(directories(),[...seniorRoots.questionRoots,...seniorRoots.knowledgeRoots],'saving junior roots erased the senior binding');
+    eq(directory(),seniorRoots.knowledgeRoots[0],'saving junior roots erased the senior binding');
   });
   const output=document.createElement('pre');output.id='mwb-test-results';output.textContent=JSON.stringify(results);document.body.append(output);
 }

@@ -141,14 +141,14 @@ test('conditional selection UI keeps review separate from atomic insertion and r
    'clearing the section chip restores the chapter scope');
  check(!options('questionType').includes('知识点')&&!options('source').includes('知识手册'),'question lists omit knowledge metadata');
  filter('section','表示');filter('questionType','choice');filter('difficulty','3');filter('role','训练');filter('familyId','id:函数图象');
- await click(view.tabs,'知识');
+ await click(view.tabs,'知识点');
  check(results()==='知识/集合.md'&&!view.results.querySelector('.mwb-assembly-family-overview'),'question-only constraints leave the knowledge note visible');
  check(['chapter','section','questionType','familyId','role','difficulty'].every(key=>view.filterSelects[key].parentElement.hidden)&&
    !view.activeFilters.childElementCount,'inactive question conditions have neither controls nor chips on the knowledge tab');
  check(options('source').includes('知识手册')&&!options('source').includes('教材')&&!view.filterSelects.source.parentElement.hidden,'knowledge notes with source metadata keep their own source options');
  filter('source','知识手册');
  check(results()==='知识/集合.md'&&view.activeFilters.querySelector('[data-filter-key="source"]'),'custom knowledge metadata can still filter notes');
- filter('source','');await click(view.tabs,'题目');
+ filter('source','');await click(view.tabs,'题库');
  check(results()==='题库/Q2.md'&&view.filters.section==='表示'&&view.filterSelects.familyId.value==='id:函数图象'&&
    view.filterSelects.difficulty.value==='3'&&view.activeFilters.querySelector('[data-filter-key="role"]'),'returning to questions restores the suspended conditions');
  await click(view.left,'清除筛选');
@@ -197,7 +197,7 @@ test('conditional selection UI keeps review separate from atomic insertion and r
  check(!view.selection,'select filters invalidate candidates');
  view.drawSelection();await click(view.left,'清除筛选');
  check(!view.selection,'clear filters invalidates candidates');
- view.drawSelection();await click(view.tabs,'知识');
+ view.drawSelection();await click(view.tabs,'知识点');
  check(!view.selection&&view.selectionPanel.hidden,'knowledge tab cannot apply old question candidates');
  await click(view.tree,'关联题');
  check(view.filters.knowledge==='id:K1'&&view.filters.kind==='question','knowledge-tree selection uses existing related-question filter');

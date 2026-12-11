@@ -50,8 +50,8 @@ function fixture(initial={},saved={}) {
   };
 }
 const roots={questionRoots:['题库'],knowledgeRoots:['知识'],recursive:true};
-const emptyGroup={questionRoots:[],knowledgeRoots:[]};
-const unboundSettings={...roots,subjectRoots:{'初中数学':emptyGroup,'高中数学':emptyGroup}};
+const emptyGroup={questionRoots:[],knowledgeRoots:[],methodRoots:[]};
+const unboundSettings={...roots,methodRoots:[],subjectRoots:{'初中数学':emptyGroup,'高中数学':emptyGroup}};
 test('restored browsing reconciles edits, moves and deletions, while compiling still verifies original text',async t=>{
   const a='题库/A.md',b='题库/B.md',c='题库/C.md',d='题库/D.md';
   const f=fixture({[a]:q('A','甲题'),[b]:source({id:'B',question_type:'choice',教学阶段:['高二下','总复习']},'乙题'),[c]:q('C'),[d]:q('D')},{assemblySettings:roots});
@@ -396,15 +396,15 @@ test('concurrent embedded-card and assembly preferences survive each other and p
 });
 
 test('subject directories discover existing teaching folders and migrate only recognizable legacy roots',async()=>{
-  const junior={questionRoots:['数学教学/初中题库'],knowledgeRoots:['数学教学/初中知识']};
-  const senior={questionRoots:['数学教学/高中题库'],knowledgeRoots:['数学教学/高中知识']};
+  const junior={questionRoots:['数学教学/初中题库'],knowledgeRoots:['数学教学/初中知识'],methodRoots:[]};
+  const senior={questionRoots:['数学教学/高中题库'],knowledgeRoots:['数学教学/高中知识'],methodRoots:[]};
   const f=fixture();
   for(const group of [junior,senior])for(const root of [...group.questionRoots,...group.knowledgeRoots])f.folder(root);
   assert.deepEqual((await f.service.loadSettings()).subjectRoots,{'初中数学':junior,'高中数学':senior});
   const old={questionRoots:['自选/高中数学/晚练','数学教学/初中题库/章节题','讲座高中题库'],knowledgeRoots:['未分类'],recursive:false};
   const saved=fixture({}, {assemblySettings:old});
   const config=await saved.service.loadSettings();
-  assert.deepEqual(config,{...old,subjectRoots:{
+  assert.deepEqual(config,{...old,methodRoots:[],subjectRoots:{
     '初中数学':{...emptyGroup,questionRoots:['数学教学/初中题库/章节题']},
     '高中数学':{...emptyGroup,questionRoots:['自选/高中数学/晚练']}}});
   assert.deepEqual(saved.getStored().assemblySettings,old);
@@ -414,8 +414,8 @@ test('editing one subject keeps other bindings and legacy folders, including con
   const f=fixture({}, {keep:42,assemblySettings:roots});
   for(const root of ['题库','知识','七年级/周测','高一/题卡','高一/知识','混合题'])f.folder(root);
   assert.equal(await f.service.loadLastSubject(),null);
-  const junior={questionRoots:['七年级/周测','题库'],knowledgeRoots:[]};
-  const senior={questionRoots:['高一/题卡'],knowledgeRoots:['高一/知识']};
+  const junior={questionRoots:['七年级/周测','题库'],knowledgeRoots:[],methodRoots:[]};
+  const senior={questionRoots:['高一/题卡'],knowledgeRoots:['高一/知识'],methodRoots:[]};
   await Promise.all([f.service.saveSubjectRoots('高中数学',senior),f.service.saveSubjectRoots('初中数学',junior),
     f.service.saveLastSubject('高中数学')]);
   const config=await f.service.loadSettings();
@@ -439,6 +439,69 @@ test('editing one subject keeps other bindings and legacy folders, including con
   await assert.rejects(f.service.saveLastSubject('未知'));
   assert.equal(f.getStored().keep,42);
   assert.deepEqual(await createService(f.plugin,f.deps).loadSettings(),cleared);
+});
+
+test('existing libraries discover or migrate method mounts while remembering explicitly cleared folders',async()=>{
+  const legacy={...roots,knowledgeRoots:['知识','数学教学/初中方法/通用']};
+  const f=fixture({}, {assemblySettings:legacy});
+  for(const root of ['知识','题库','数学教学/初中方法/通用','数学教学/高中方法','我的方法'])f.folder(root);
+  const before=await f.service.loadSettings();
+  assert.deepEqual(before.knowledgeRoots,['知识']);
+  assert.deepEqual(before.methodRoots,['数学教学/初中方法/通用','数学教学/高中方法']);
+  assert.deepEqual(before.subjectRoots['初中数学'].methodRoots,['数学教学/初中方法/通用']);
+  assert.deepEqual(f.getStored().assemblySettings,legacy);
+  await Promise.all([f.service.saveCategoryRoots('初中数学','method',[]),
+    f.service.saveCategoryRoots('高中数学','method',['我的方法']),
+    f.service.saveCategoryRoots('高中数学','knowledge',['知识'])]);
+  const reopened=createService(f.plugin,f.deps),updated=await reopened.loadSettings();
+  assert.deepEqual(updated.methodRoots,['我的方法']);
+  assert.deepEqual(updated.subjectRoots['初中数学'].methodRoots,[]);
+  assert.deepEqual(updated.subjectRoots['高中数学'].knowledgeRoots,['知识']);
+  await reopened.saveSubjectRoots('高中数学',{questionRoots:['题库'],knowledgeRoots:['知识']});
+  assert.deepEqual((await reopened.loadSettings()).subjectRoots['高中数学'].methodRoots,['我的方法']);
+});
+
+test('the closest nested category mount wins and an identical method mount leaves previous settings intact',async()=>{
+  const f=fixture({'材料/A.md':k('K0'),'材料/策略/B.md':k('M'),'材料/策略/题卡/C.md':q('Q'),
+    '材料/策略/知识/D.md':k('K')});
+  const save=(category,roots)=>f.service.saveCategoryRoots('高中数学',category,roots);
+  await save('knowledge',['材料','材料/策略/知识']);
+  await save('method',['材料/策略']);
+  const before=await save('question',['材料/策略/题卡']);
+  await assert.rejects(save('method',['材料/策略/题卡']),/同一目录/);
+  await assert.rejects(save('knowledge',['材料/策略']),/同一目录/);
+  assert.deepEqual(await f.service.loadSettings(),before);
+  const items=(await f.service.scan()).items;
+  assert.deepEqual(Object.fromEntries(items.map(item=>[item.id,item.contentCategory])),{K0:'knowledge',M:'method',Q:'question',K:'knowledge'});
+});
+
+test('methods are independently browsable and compilable without becoming knowledge nodes, including after a cached restart',async t=>{
+  const folder='数学教学/高中方法',path=folder+'/数学归纳法.md';
+  const f=fixture({[path]:source({id:'M',type:'讲义',subject:'初中数学',title:'集合',知识点:['[[集合]]'],方法:['[[分类讨论法]]']},'完整方法步骤'),
+    [folder+'/README.md']:'---\ninvalid\n---',[folder+'/维护记录/旧稿.md']:'旧稿',
+    [folder+'/规范/甲.md']:'规范',[folder+'/其他索引.md']:source({type:'索引'},'导航'),
+    '知识/集合.md':k(),'题库/A.md':q('A')},{assemblySettings:roots});
+  let snapshot;
+  const open=()=>{
+    const service=createService(f.plugin,{...f.deps,browseStore:{load:async()=>snapshot,save:async value=>{snapshot=structuredClone(value);}}});
+    t.after(()=>service.disposeBrowseIndex());return service;
+  };
+  const service=open(),index=await service.browseIndex();
+  const methods=core.filterItems(index,{subject:'高中数学',kind:'knowledge',contentCategory:'method'});
+  assert.deepEqual(methods.map(item=>[item.id,item.kind,item.contentCategory,item.subject]),[['M','knowledge','method','高中数学']]);
+  assert.equal(methods[0].knowledgeRefs[0].nodeKey,'id:K1');
+  assert.deepEqual(methods[0].methods,['[[分类讨论法]]']);
+  assert.deepEqual(core.filterItems(index,{kind:'knowledge'}).map(item=>item.id),['K1']);
+  assert.deepEqual(core.filterItems(index,{kind:'question',subject:'高中数学'}).map(item=>item.id),['A']);
+  assert.equal(index.items.find(item=>item.id==='A').knowledgeRefs[0].nodeKey,'id:K1');
+  assert.deepEqual(index.issues,[]);
+  assert.equal(f.reads.some(path=>path.includes('维护记录') || path.includes('规范') || path.endsWith('README.md')),false);
+  const plan=core.addItem(core.createPlan('方法选材'),methods[0]);
+  assert.match((await service.compile(plan,index)).markdown,/完整方法步骤/);
+  await service.flushBrowseStore();f.reads.length=0;
+  const restored=await open().browseIndex();
+  assert.deepEqual(core.filterItems(restored,{contentCategory:'method'}).map(item=>item.path),[path]);
+  assert.deepEqual(f.reads,[]);
 });
 
 test('a directory binding overrides missing or conflicting metadata for browse and full scan, including restored source rows',async t=>{

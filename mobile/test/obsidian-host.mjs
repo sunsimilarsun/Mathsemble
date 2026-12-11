@@ -162,7 +162,8 @@ export async function runCases(extraCases,manifest) {
   const ids=(view)=>[...view.results.querySelectorAll('[data-source-path]')].map(x=>x.dataset.sourcePath);
   const juniorQuestions='数学教学/初中题库', seniorQuestions='数学教学/高中题库';
   const juniorKnowledge='数学教学/初中知识', seniorKnowledge='数学教学/高中知识';
-  await run('mobile subject buttons scope questions, knowledge and directories while retaining the arrangement and restored layout',{
+  const juniorMethods='数学教学/初中方法', seniorMethods='数学教学/高中方法';
+  await run('mobile subject and category buttons scope mounted directories, results and the restored arrangement',{
     assemblySettings:{questionRoots:[juniorQuestions,seniorQuestions],knowledgeRoots:[seniorKnowledge,juniorKnowledge],recursive:true}
   },async h=>{
     const source=(path,metadata)=>h.file(path,'---\n'+JSON.stringify(metadata)+'\n---\n'+metadata.title).path;
@@ -170,48 +171,75 @@ export async function runCases(extraCases,manifest) {
     const low=source(juniorQuestions+'/三角形/QJ.md',{id:'QJ',title:'三角形内角',question_type:'fill_blank'});
     const highNote=source(seniorKnowledge+'/KH.md',{id:'KH',title:'数列通项'});
     const lowNote=source(juniorKnowledge+'/KJ.md',{id:'KJ',title:'三角形内角和'});
+    const highMethod=source(seniorMethods+'/MH.md',{id:'MH',title:'错位相减',type:'方法'});
+    const lowMethod=source(juniorMethods+'/MJ.md',{id:'MJ',title:'角平分线辅助线',type:'方法'});
+    const anotherRoot='备课/方法资料';
+    const otherMethod=source(anotherRoot+'/M2.md',{id:'M2',title:'添辅助线',type:'方法'});
     let view=await h.open();
-    const checkSubject=(name,qRoot,kRoot)=>{
+    const checkScope=(name,category,path)=>{
       for(const subject of ['初中数学','高中数学'])
         equal(button(view.left,subject)?.getAttribute('aria-pressed'),String(subject===name),'active subject '+subject);
-      equal(view.questionRootsInput.value,qRoot,'question directory for '+name);
-      equal(view.knowledgeRootsInput.value,kRoot,'knowledge directory for '+name);
+      for(const label of ['知识点','方法','题库'])
+        equal(button(view.left,label)?.getAttribute('aria-pressed'),String(label===category),'active category '+label);
+      equal(view.configDetails.querySelectorAll('textarea').length,1,'only the selected category has a directory editor');
+      equal(view.categoryRootsInput.value,path,'mounted directory for '+name+category);
     };
     const resultIs=path=>ids(view).length===1&&ids(view)[0]===path;
-    equal([...view.left.querySelectorAll('button,input,summary,select,textarea')].slice(0,2).map(el=>el.textContent).sort(),
-      ['初中数学','高中数学'],'subject buttons precede the directory editor and all other filters');
-    checkSubject('高中数学',seniorQuestions,seniorKnowledge);
+    equal([...view.left.querySelectorAll('button,input,summary,select,textarea')].slice(0,5).map(el=>el.textContent),
+      ['初中数学','高中数学','知识点','方法','题库'],'subject and category buttons precede the directory editor');
+    checkScope('高中数学','题库',seniorQuestions);
     equal(ids(view),[high],'initial high-school questions');
     button(view.results,'加入').click();
     await until(()=>view.plan.entries.length===1,'added high-school question');
-    button(view.tabs,'知识').click();
+    button(view.left,'方法').click();
+    await until(()=>resultIs(highMethod),'existing two-category settings discover the standard senior method folder');
+    checkScope('高中数学','方法',seniorMethods);
+    button(view.left,'知识点').click();
     await until(()=>resultIs(highNote),'high-school knowledge tab');
+    checkScope('高中数学','知识点',seniorKnowledge);
     button(view.left,'初中数学').click();
     await until(()=>resultIs(lowNote),'switching school updates the open knowledge tab');
-    checkSubject('初中数学',juniorQuestions,juniorKnowledge);
+    checkScope('初中数学','知识点',juniorKnowledge);
     ok(button(view.tree,'三角形内角和')&&!button(view.tree,'数列通项'),'knowledge tree follows the subject');
-    button(view.tabs,'题目').click();
+    button(view.left,'题库').click();
     await until(()=>resultIs(low),'junior questions in their nested question directory');
     view.searchInput.value='无此题';
     view.searchInput.dispatchEvent(new Event('input',{bubbles:true}));
     await until(()=>!ids(view).length,'junior search with no matches');
     button(view.left,'清除筛选').click();
     await until(()=>resultIs(low),'clearing criteria recovers only junior questions');
-    checkSubject('初中数学',juniorQuestions,juniorKnowledge);
+    checkScope('初中数学','题库',juniorQuestions);
     button(view.results,'加入').click();
     await until(()=>view.plan.entries.length===2,'added junior question');
+    button(view.left,'方法').click();
+    await until(()=>resultIs(lowMethod),'junior method tab');
+    checkScope('初中数学','方法',juniorMethods);
+    view.categoryRootsInput.value=anotherRoot;
+    view.categoryRootsInput.dispatchEvent(new Event('input',{bubbles:true}));
+    button(view.configDetails,'应用目录并刷新').click();
+    await until(()=>!view.scanBusy&&resultIs(otherMethod),'replacing the junior method mount refreshes its results');
+    button(view.results,'加入').click();
+    await until(()=>view.plan.entries.length===3,'added method from a custom mount');
     const state=JSON.parse(JSON.stringify(view.getState())), type=view.getViewType();
     await view.onClose();
     view.contentEl.remove();
     const leaf=h.app.workspace.getLeaf();
     await leaf.setViewState({type,state});
     view=leaf.view;
-    checkSubject('初中数学',juniorQuestions,juniorKnowledge);
-    equal(ids(view),[low],'restored question list');
-    equal(view.plan.entries.map(entry=>entry.sourceId),['QH','QJ'],'plan across a subject change and reopen');
+    checkScope('初中数学','方法',anotherRoot);
+    equal(ids(view),[otherMethod],'restored method list');
+    equal(view.plan.entries.map(entry=>entry.sourceId),['QH','QJ','M2'],'plan across subject and category changes and reopen');
+    button(view.left,'知识点').click();
+    await until(()=>resultIs(lowNote),'remounting methods preserves the sibling knowledge directory');
+    checkScope('初中数学','知识点',juniorKnowledge);
+    button(view.left,'题库').click();
+    await until(()=>resultIs(low),'remounting methods preserves the sibling question directory');
     button(view.left,'高中数学').click();
     await until(()=>resultIs(high),'switch back to high-school questions');
     ok(button(view.results,'已加入')?.disabled,'high-school question remains in arrangement');
+    button(view.left,'方法').click();
+    await until(()=>resultIs(highMethod),'remounting junior methods preserves the senior method directory');
+    checkScope('高中数学','方法',seniorMethods);
   });
   await run('mobile starts in junior mathematics when only junior directories are configured',{
     assemblySettings:{questionRoots:[juniorQuestions],knowledgeRoots:[],recursive:true}
@@ -274,10 +302,10 @@ export async function runCases(extraCases,manifest) {
     option('id:FAM-0202-02').click();
     await until(()=>view.filters.familyId==='FAM-0202-02','touch selection commits the secondary family');
     equal(ids(view),['题库/A.md'],'specific secondary family selected through the combined mobile control');
-    button(view.tabs,'知识').click();
+    button(view.left,'知识点').click();
     await until(()=>view.filters.kind==='knowledge','switch to knowledge');
     ok(family.parentElement.hidden&&!view.results.querySelector('.mwb-assembly-family-overview'),'family filter suspended on the knowledge tab');
-    button(view.tabs,'题目').click();
+    button(view.left,'题库').click();
     await until(()=>view.filters.kind==='question','switch back to questions');
     equal(ids(view),['题库/A.md'],'active family restored on mobile');
     view.filters={kind:'question',chapter:'一章',section:'乙节',familyId:'FAM-0202-02',role:'例题',teachingStage:['总复习'],tier:'培优'};

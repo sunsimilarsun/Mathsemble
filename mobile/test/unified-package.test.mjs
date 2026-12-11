@@ -105,7 +105,7 @@ test('one installation ZIP starts with the correct host and preserves existing s
   await t.test('Android imports custom subject directories and the last selection from the pilot',async () => {
     const subjectRoots = {
       '初中数学':{questionRoots:['分校/甲'],knowledgeRoots:[]},
-      '高中数学':{questionRoots:['分校/乙'],knowledgeRoots:['知识/上册']}
+      '高中数学':{questionRoots:['分校/乙'],knowledgeRoots:['知识/上册'],methodRoots:['备课/演算']}
     };
     const old = {oldOnly:true,assemblyLastSubject:'初中数学',assemblySettings:{recursive:false,subjectRoots}};
     const legacy = loadPackage(source,manifest,'android',{old,current:{keep:true}});
@@ -121,7 +121,10 @@ test('one installation ZIP starts with the correct host and preserves existing s
     });
     const all = loadPackage(source,manifest,'android',{old:{assemblySettings:directories,assemblyLastSubject:''}});
     assert.equal((await all.plugin.loadData()).assemblyLastSubject,'');
-    old.assemblySettings.subjectRoots['初中数学'].questionRoots=['../其他库'];
+    const onlyMethods = loadPackage(source,manifest,'android',{old:{assemblySettings:{methodRoots:['专项/方法']}}});
+    assert.deepEqual(JSON.parse(JSON.stringify((await onlyMethods.plugin.loadData()).assemblySettings)),
+      {questionRoots:[],knowledgeRoots:[],methodRoots:['专项/方法'],recursive:true});
+    old.assemblySettings.subjectRoots['初中数学'].methodRoots=['../其他库'];
     const invalid = loadPackage(source,manifest,'android',{old,current:{keep:true}});
     assert.deepEqual(JSON.parse(JSON.stringify(await invalid.plugin.loadData())),{keep:true});
   });

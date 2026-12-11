@@ -321,7 +321,7 @@ async function mapTarget(raw, sourcePath, options, image, wiki = false) {
   }
   if (!resolved.path || typeof resolved.path !== 'string') throw new Error('链接解析器未返回有效路径');
   const ext = String(resolved.extension || resolved.path.split('.').pop()).toLowerCase();
-  if (image && ['md','markdown'].includes(ext)) throw new Error(`暂不支持嵌入 Markdown 笔记：${raw}；请将该知识笔记整篇加入编排`);
+  if (image && ['md','markdown'].includes(ext)) throw new Error(`暂不支持嵌入 Markdown 笔记：${raw}。请将该笔记整篇加入编排`);
   const path = normalizePath(resolved.path);
   if (wiki && /[\[\]|\r\n]/.test(path)) throw new Error('Wiki 链接目标含无法安全表示的字符：' + path);
   return wiki ? path + suffix : encodePath(relativePath(path, options.outputPath)) + suffix;
@@ -584,7 +584,7 @@ async function questionEmbed(path, config) {
 async function compileMarkdown(plan, resolved, options = {}) {
   if (!plan || !Array.isArray(plan.entries) || !Array.isArray(resolved)) throw new Error('组题方案无效');
   if (resolved.length !== plan.entries.length) throw new Error('组题引用数量不一致');
-  if (!plan.entries.some(entry => entry.kind !== 'section')) throw new Error('请先加入题目或知识正文');
+  if (!plan.entries.some(entry => entry.kind !== 'section')) throw new Error('请先加入题目、知识点或方法');
   const config = {outputPath:'Mathsemble/讲义/讲义.md',...options};
   if (typeof config.resolveLink !== 'function') config.resolveLink = async () => null;
   const title = String(plan.title || '新讲义').replace(/[\r\n]+/g,' ').trim();

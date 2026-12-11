@@ -158,7 +158,7 @@ function knowledgeLookup(items) {
     else if (matches.at(-1) !== node) matches.push(node);
   }
   for (const node of items) {
-    if (node.kind !== 'knowledge') continue;
+    if (node.kind !== 'knowledge' || node.contentCategory === 'method') continue;
     order.set(node, order.size);
     if (node.id) {
       add(byId, node.id, node);
@@ -242,13 +242,14 @@ function buildIndex(records, {questionRoots = [],subjectRoots = {},recursive = t
   if (!Array.isArray(records)) throw new TypeError('索引输入必须为列表');
   const items = [], issues = [], paths = new Set(), ids = new Map();
   const roots = questionRoots.map(normalizePath).sort((a,b) => a.length - b.length);
-  const directorySubjects = {question:new Map(),knowledge:new Map()};
+  const directorySubjects = {question:new Map(),knowledge:new Map(),method:new Map()};
   const boundSubjects = new Set();
+  const methodSubjects = new Set();
   for (const subject of MATH_SUBJECTS) {
     for (const [kind,map] of Object.entries(directorySubjects)) {
       for (const root of subjectRoots[subject]?.[kind+'Roots'] || []) {
         map.set(root,subject);
-        boundSubjects.add(subject);
+        (kind==='method'?methodSubjects:boundSubjects).add(subject);
       }
     }
   }
@@ -262,7 +263,7 @@ function buildIndex(records, {questionRoots = [],subjectRoots = {},recursive = t
     }
   }
   for (const record of records) {
-    if (!record || !['question','knowledge'].includes(record.kind) || typeof record.markdown !== 'string' ||
+    if (!record || !['question','knowledge','method'].includes(record.kind) || typeof record.markdown !== 'string' ||
       !text(record.path) || !/\.md$/i.test(record.path)) {
       issues.push({code:'invalid-record',message:'忽略无效的知识或题卡记录',path:text(record?.path)});
       continue;
@@ -275,25 +276,30 @@ function buildIndex(records, {questionRoots = [],subjectRoots = {},recursive = t
     const metadata = record.metadata && typeof record.metadata === 'object' && !Array.isArray(record.metadata)
       ? {...record.metadata} : {};
     const id = text(metadata.id);
-    const directorySubject = subjectFor(path,record.kind);
+    const contentCategory = record.kind==='knowledge' && record.contentCategory==='method' ? 'method' : record.kind;
+    // Plans already represent whole notes as knowledge entries; keep that
+    // on-disk identity while browsing knowledge and methods independently.
+    const kind = contentCategory==='method' ? 'knowledge' : contentCategory;
+    const directorySubject = subjectFor(path,contentCategory);
     const subject = directorySubject || text(metadata.subject);
-    const question = record.kind === 'question' ? questionScope(path,metadata,roots) : {};
+    const question = kind === 'question' ? questionScope(path,metadata,roots) : {};
     const contexts = question.stageTierContexts;
-    const tiers = contexts?.length ? TIERS.filter(tier => contexts.some(row => row.tier === tier)) : normalizeTiers(metadata,record.kind);
-    const item = {key:'path:' + path, id, path, kind:record.kind,...normalizeFamilyMetadata(metadata),
+    const tiers = contexts?.length ? TIERS.filter(tier => contexts.some(row => row.tier === tier)) : normalizeTiers(metadata,kind);
+    const item = {key:'path:' + path, id, path, kind,contentCategory,...normalizeFamilyMetadata(metadata),
       ...question,
       title:text(metadata.title) || basename(path), markdown:record.markdown, metadata,
-      aliases:labels(metadata.aliases), knowledgeNodes:labels(metadata.knowledge_nodes),
+      aliases:labels(metadata.aliases), knowledgeNodes:labels(metadata.knowledge_nodes ?? (contentCategory==='method'?metadata.知识点:null)),
       subject, questionType:text(metadata.question_type || metadata.type),
       difficulty:metadata.difficulty !== null && metadata.difficulty !== '' &&
         Number.isInteger(Number(metadata.difficulty)) && Number(metadata.difficulty) >= 1 && Number(metadata.difficulty) <= 5
         ? Number(metadata.difficulty) : null,
       tiers, tier:tiers.join(' / '), role:normalizeRole(metadata.role || metadata.teaching_role),
       roles:[...new Set([...list(metadata.roles),...list(metadata.role || metadata.teaching_role)].map(normalizeRole))],
-      methods:labels(metadata.methods), source:text(metadata.source), fingerprint:fingerprint(record.markdown)};
+      methods:labels(metadata.methods ?? (contentCategory==='method'?metadata.方法:null)),
+      source:text(metadata.source), fingerprint:fingerprint(record.markdown)};
     // Keep the original subject available for links and the full library. Once
     // a subject has explicit roots, unbound notes belong only to the legacy view.
-    if (!directorySubject && boundSubjects.has(subject)) item.outsideSubjectRoots = true;
+    if (!directorySubject && (contentCategory==='method'?methodSubjects:boundSubjects).has(subject)) item.outsideSubjectRoots = true;
     items.push(item);
     if (id) { if (!ids.has(id)) ids.set(id, []); ids.get(id).push(item); }
   }
@@ -354,6 +360,7 @@ function filterItems(index, filters = {}) {
   const options = value => (Array.isArray(value) ? value : [value]).filter(value => value !== null && value !== undefined && String(value).trim() !== '' && value !== 'all');
   const foldedOptions = value => new Set(options(value).map(fold));
   const kinds = foldedOptions(filters.kind), subjects = foldedOptions(filters.subject);
+  const categories = foldedOptions(filters.contentCategory ?? (filters.kind==='knowledge'?'knowledge':null));
   const types = foldedOptions(filters.questionType), difficulty = foldedOptions(filters.difficulty);
   const tiers = foldedOptions(filters.tier), roles = foldedOptions(filters.role);
   const sources = options(filters.source).map(fold);
@@ -364,6 +371,7 @@ function filterItems(index, filters = {}) {
   const methodTargets=new Set(options(filters.method).map(value=>fold(parseKnowledgeRef(value).target)));
   const chapters = list(filters.chapter), sections = list(filters.section), stages = list(filters.teachingStage);
   return items.filter(item => {
+    if (categories.size && !categories.has(item.contentCategory || item.kind)) return false;
     if (filters.kind !== 'knowledge' &&
       ((chapters.length && !chapters.includes(item.chapter)) || (sections.length && !sections.some(section=>section===item.section || (item.kind==='question' && Array.isArray(item.metadata?.related_section_names) && item.metadata.related_section_names.includes(section)))))) return false;
     const contextual = filters.kind !== 'knowledge' && item.kind === 'question' && !!item.stageTierContexts?.length;

@@ -47,7 +47,7 @@ function vocabulary(raw,dimension,subject) {
   };
 }
 function createNormalizer(index,taxonomy) {
-  const nodes=index.items.filter(item=>item.kind==='knowledge'),vocabCache=new Map();
+  const nodes=index.items.filter(item=>item.kind==='knowledge' && item.contentCategory!=='method'),vocabCache=new Map();
   const nodeIds=new Map(),nodePaths=new Map(),nodeNames=new Map();
   const register=(map,key,node)=>{if(!key)return;if(!map.has(key))map.set(key,new Set());map.get(key).add(node);};
   for(const node of nodes) {

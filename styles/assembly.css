@@ -94,9 +94,7 @@
 .mwb-assembly-tree-row > button:last-child { font-size:11px; padding:3px 5px; flex-shrink:0; }
 .mwb-assembly-search { display:grid; grid-template-columns:auto minmax(0,1fr); align-items:end; gap:6px; flex-shrink:0; }
 .mwb-assembly-search > .mwb-assembly-field > span { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
-.mwb-assembly-tabs { display:flex; gap:4px; padding:3px; border-radius:var(--radius-s,5px); background:var(--background-secondary); }
-.mwb-assembly-tabs button { flex:1; box-shadow:none; background:transparent; color:var(--text-muted); }
-.mwb-assembly-tabs button.is-active { background:var(--background-primary); color:var(--text-accent); font-weight:600; }
+.mwb-assembly-category .mwb-assembly-config summary { overflow-wrap:anywhere; }
 .mwb-assembly-active-filters { display:flex; gap:5px; flex-wrap:wrap; grid-column:1 / -1; }
 .mwb-assembly-filter-chip { height:auto; min-height:25px; padding:3px 7px; white-space:normal; overflow-wrap:anywhere; font-size:11px; box-shadow:none; color:var(--text-accent); background:var(--background-secondary); border:1px solid var(--background-modifier-border); }
 .mwb-assembly-selection { flex-shrink:0; padding:7px 8px; border:1px solid var(--background-modifier-border); border-radius:var(--radius-s,5px); background:var(--background-secondary); display:grid; grid-template-columns:auto minmax(0,1fr); gap:5px 8px; align-items:center; }

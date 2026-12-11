@@ -24,7 +24,7 @@ async function previousAndroidDirectorySettings(vault) {
   try {
     const data = JSON.parse(await vault.adapter.read(path)), previous = data?.assemblySettings;
     const subjects = ['初中数学','高中数学'];
-    const hasRoots = group => Array.isArray(group?.questionRoots) || Array.isArray(group?.knowledgeRoots);
+    const hasRoots = group => ['questionRoots','knowledgeRoots','methodRoots'].some(key=>Array.isArray(group?.[key]));
     const boundSubjects = subjects.filter(subject => hasRoots(previous?.subjectRoots?.[subject]));
     if (!hasRoots(previous) && !boundSubjects.length) return null;
     const roots = value => {
@@ -38,7 +38,8 @@ async function previousAndroidDirectorySettings(vault) {
         return path;
       });
     };
-    const directories = group => ({questionRoots:roots(group.questionRoots),knowledgeRoots:roots(group.knowledgeRoots)});
+    const directories = group => ({questionRoots:roots(group.questionRoots),knowledgeRoots:roots(group.knowledgeRoots),
+      ...(Object.hasOwn(group,'methodRoots') ? {methodRoots:roots(group.methodRoots)} : {})});
     const assemblySettings = {...directories(previous),recursive:previous.recursive !== false};
     if (boundSubjects.length) assemblySettings.subjectRoots = Object.fromEntries(boundSubjects.map(subject =>
       [subject,directories(previous.subjectRoots[subject])]));
