@@ -53,9 +53,9 @@ async function browserCases(sources) {
     {rowId:'A',label:'任意题',count:1,filters:{}},{rowId:'B',label:'选择题',count:1,filters:{questionType:['choice']}}
   ],constraints:{uniqueQuestion:true,maxPerFamily:null}});
 
-  async function fixture({extra=0,previewDeferred=false}={}) {
+  async function fixture({extra=0,previewDeferred=false,materials=records(extra)}={}) {
     const host=document.createElement('section');document.body.append(host);
-    const index=core.buildIndex(records(extra)),owners=[],renderCalls=[],pending=[],named=new Map(),calls={generate:[],apply:[],save:[],load:[],replace:[],lock:[]};
+    const index=core.buildIndex(materials),owners=[],renderCalls=[],pending=[],named=new Map(),calls={generate:[],apply:[],save:[],load:[],replace:[],lock:[]};
     const control={generateGate:null,applyGate:null,ignoreApplyCurrent:false},app={host,workspace:{requestSaveLayout(){}}};
     const plugin={app,addChild(owner){owners.push(owner);owner.load();},removeChild(owner){owner.unload();}};
     const current=options=>{if(options.signal?.aborted||options.isCurrent&&!options.isCurrent())throw Object.assign(Error('操作已取消或上下文变化'),{name:'AbortError'});};
@@ -214,6 +214,27 @@ async function browserCases(sources) {
     await f.modal.generate(false);await f.modal.save(true);ok(f.modal.blueprintPath!==firstPath&&f.modal.blueprint.blueprintId!==firstId&&f.modal.blueprint.revision===1,'save-as reused identity or revision');
     change(f.modal.savedSelect,firstPath);await f.modal.load();ok(f.modal.blueprint.title==='阶段检测修订'&&f.modal.blueprint.revision===2&&!f.modal.candidate&&!f.modal.locks.length,'named load did not reset generated state');
     eq(JSON.stringify(f.view.plan),before,'blueprint persistence modified the current plan');
+  });
+
+  await check('desktop reopens Android chapter, section and teaching-stage selections and preserves them on save',async()=>{
+    const materials=records();
+    Object.assign(materials[0].metadata,{chapter:'集合',section:'集合的表示',related_section_names:['集合关系'],教学阶段:['高一上']});
+    const f=await fixture({materials}),modal=f.modal,path='Mathsemble/组卷蓝图/集合复习.json';
+    const scope={teachingStage:['高一上'],chapter:['集合'],section:['集合关系']};
+    const saved=engine.validateBlueprint({...blueprint(),rows:[{rowId:'A',label:'集合复习',count:1,filters:scope}]});
+    f.named.set(path,clone(saved));await modal.refreshLists();
+    change(modal.savedSelect,path);await modal.load();
+    eq(f.calls.load,[path],'desktop did not load the named blueprint');
+    for(const [key,values] of Object.entries(scope)){
+      const select=modal.rowsEl.querySelector('select[data-filter="'+key+'"]');
+      ok(select,'desktop cannot inspect active '+key);
+      eq([...select.selectedOptions].map(option=>option.value),values,'desktop lost selected '+key);
+    }
+    change(modal.titleInput,'集合复习修订');await modal.save(false);
+    eq(f.named.get(path).rows[0].filters,saved.rows[0].filters,'saving in desktop changed Android row constraints');
+    await modal.generate(false);
+    eq(modal.candidate.allocation.rowStats[0].available,1,'desktop broadened the scoped candidate pool');
+    eq(modal.candidate.allocation.assignments.map(item=>item.sourceId),['C'],'desktop draw lost the related section or stage');
   });
 
   await check('late apply cannot overwrite concurrent plan or directory changes, even if a service returns anyway',async()=>{

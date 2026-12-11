@@ -1,7 +1,17 @@
 /** Runs in Chromium. The Obsidian adapter is simulated; all DOM, timers and IndexedDB are real. */
-export async function runCases() {
+export async function runCases(extraCases) {
   const code = await (await fetch('/main.js')).text();
   const results = [];
+  HTMLElement.prototype.createEl = function(tag,{text,cls,attr,type}={}) {
+    const node=this.ownerDocument.createElement(tag);
+    if(text!==undefined)node.textContent=text;
+    if(cls)node.className=cls;
+    if(type)node.setAttribute('type',type);
+    for(const [name,value] of Object.entries(attr||{}))node.setAttribute(name,value);
+    return this.appendChild(node);
+  };
+  HTMLElement.prototype.createDiv = function(options) { return this.createEl('div',options); };
+  HTMLElement.prototype.createSpan = function(options) { return this.createEl('span',options); };
   function ok(value, message) { if (!value) throw Error(message); }
   function equal(actual,expected,label) {
     if (JSON.stringify(actual) !== JSON.stringify(expected))
@@ -14,11 +24,16 @@ export async function runCases() {
     }
     throw Error('expected rejection: ' + pattern);
   }
-  async function until(predicate,label) {
-    const end = performance.now() + 2000;
+  async function until(predicate,label,timeoutMs=2000) {
+    const end = performance.now() + timeoutMs;
     while(!predicate() && performance.now() < end) await new Promise(resolve => setTimeout(resolve,5));
     ok(predicate(),label);
   }
+  const parseYaml = raw => raw.trimStart().startsWith('{') ? JSON.parse(raw) :
+    Object.fromEntries(raw.trim().split(/\r?\n/).map(line => {
+      const [,key,value]=/^([a-z_]+): (.+)$/.exec(line);
+      return [key,JSON.parse(value)];
+    }));
   class Component {
     load() {}
     unload() { for(const cleanup of (this.cleanups ?? []).splice(0).reverse()) cleanup(); }
@@ -33,12 +48,15 @@ export async function runCases() {
     }
     open() { document.body.append(this.modalEl); this.onOpen(); }
     close() { this.onClose(); this.modalEl.remove(); }
+    setTitle(title) { this.modalEl.setAttribute('aria-label',title); }
   }
   class ItemView extends Component {
     constructor(leaf) { super(); this.app=leaf.app; this.contentEl=document.createElement('div'); document.body.append(this.contentEl); }
   }
-  function createHost({android=true,path,reading=false}={}) {
+  function createHost({android=true,path,reading=false,renderMarkdown}={}) {
     const nodes = new Map(), watchers = new Set(), commands=new Map(), views=new Map(), reads=[];
+    const encoder=new TextEncoder(), decoder=new TextDecoder('utf-8',{ignoreBOM:true});
+    const byteCount=body=>typeof body==='string'?encoder.encode(body).byteLength:body.byteLength;
     let data={assemblySettings:{questionRoots:['题库'],knowledgeRoots:[],recursive:true}}, activeLeaf;
     const emit=(event,node) => { for(const ref of watchers) if(ref.event===event) ref.callback(node); };
     function folder(path) {
@@ -51,7 +69,7 @@ export async function runCases() {
       if(nodes.has(path)) throw Error('File already exists');
       const parent=folder(path.slice(0,path.lastIndexOf('/'))),name=path.split('/').pop();
       const node={path,name,basename:name.replace(/\.[^.]+$/,''),extension:name.split('.').pop(),parent,
-        content,stat:{mtime:123,ctime:120,size:content.length}};
+        content,stat:{mtime:123,ctime:120,size:byteCount(content)}};
       nodes.set(path,node); parent.children.push(node); emit('create',node); return node;
     }
     function remove(path) {
@@ -62,10 +80,14 @@ export async function runCases() {
     readerRoot.innerHTML='<div class="markdown-preview-view"><div class="markdown-preview-sizer"></div></div>';
     const reader={containerEl:readerRoot,file:{path:'题库/A.md'},getMode:()=>'preview',
       addAction(icon,label,callback) {const b=document.createElement('button');b.addEventListener('click',callback);readerRoot.append(b);return b;}};
-    const app={vault:{adapter:path ? {getBasePath:()=>path} : {},getMarkdownFiles:()=>[...nodes.values()].filter(n=>n.extension==='md'),
+    const app={vault:{adapter:path ? {getBasePath:()=>path} : {},getFiles:()=>[...nodes.values()].filter(n=>n.extension),
+      getMarkdownFiles:()=>[...nodes.values()].filter(n=>n.extension==='md'),
       getAbstractFileByPath:path=>nodes.get(path),createFolder:async path=>folder(path),create:async(path,body)=>file(path,body),
-      read:async node=>{reads.push(node.path);return node.content;},
-      modify:async(node,body)=>{node.content=body;node.stat.mtime++;node.stat.size=body.length;emit('modify',node);},
+      createBinary:async(path,body)=>file(path,new Uint8Array(body).slice()),
+      readBinary:async node=>typeof node.content==='string' ? encoder.encode(node.content).buffer : node.content.slice().buffer,
+      delete:async node=>remove(node.path),
+      read:async node=>{reads.push(node.path);return typeof node.content==='string'?node.content:decoder.decode(node.content);},
+      modify:async(node,body)=>{node.content=body;node.stat.mtime++;node.stat.size=byteCount(body);emit('modify',node);},
       on:(event,callback)=>{const row={event,callback};watchers.add(row);return row;},offref:row=>watchers.delete(row)},
       metadataCache:{getCache:()=>({frontmatter:{type:'题卡',question_type:'fill_blank'}}),getFirstLinkpathDest:target=>nodes.get(target) || nodes.get(target+'.md') || null},
       workspace:{layoutReady:true,onLayoutReady:f=>f(),requestSaveLayout(){},on:()=>({}),
@@ -73,21 +95,21 @@ export async function runCases() {
         getLeaf:()=>({app, async setViewState({type}) {this.type=type; this.view=views.get(type)(this); activeLeaf=this; await this.view.onOpen();}}),
         revealLeaf:async()=>{}}};
     class Plugin extends Component {
-      constructor() {super();this.app=app;}
+      constructor() {super();this.app=app;this.manifest={version:'0.1.0'};}
       loadData() {return Promise.resolve(data);}
       async saveData(value) {data=structuredClone(value);}
       registerView(type,create) {views.set(type,create);}
       addCommand(command) {commands.set(command.id,command);}
       addRibbonIcon() {}
-      registerEvent() {}
+      registerEvent(ref) {this.register(()=>watchers.delete(ref));}
       registerMarkdownPostProcessor(fn) {this.readingProcessor=fn;}
       registerDomEvent(target,event,callback) {
         target.addEventListener(event,callback);this.register(()=>target.removeEventListener(event,callback));
       }
     }
     const required=[];
-    const api={Plugin,Platform:{isAndroidApp:android},Component,ItemView,Modal,Notice:class {},parseYaml:JSON.parse,
-      MarkdownRenderer:{async render(app,md,node){node.textContent=md;}}};
+    const api={Plugin,Platform:{isAndroidApp:android},Component,ItemView,Modal,Notice:class {},parseYaml,
+      MarkdownRenderer:{render:renderMarkdown || (async (app,md,node)=>{node.textContent=md;})}};
     const module={exports:{}};
     new Function('module','exports','require',code)(module,module.exports,name=>{
       required.push(name); if(name!=='obsidian') throw Error('Unavailable module: '+name); return api;
@@ -144,10 +166,30 @@ export async function runCases() {
     h.addCard('B');
     const view=await h.open();
     const capabilities=h.instance.assemblyService;
-    ok(!capabilities.preview && !capabilities.generateBlueprintCandidate && !capabilities.registerUsage,'desktop-only service');
-    ok(!button(view.contentEl,'预览 A4') && !!button(view.contentEl,'保存方案'),'mobile actions');
+    ok(capabilities.preview && capabilities.generateBlueprintCandidate && capabilities.updateEntryContent,'mobile assembly operations');
+    ok(button(view.contentEl,'预览 A4') && button(view.contentEl,'保存方案') && button(view.contentEl,'按配额组卷'),'mobile actions');
     await view.setState({...view.getState(),usageFilter:{classId:'legacy',courseId:'example',mode:'unused',days:7}},{});
-    equal(view.usageFilter.mode,'all','unavailable restored ledger filter');
+    equal(view.usageFilter.mode,'unused','restored ledger filter');
+    await until(()=>view.usageState==='ready','restored ledger is available');
+    const family=view.filterSelects.familyId;
+    const picker=family.parentElement.querySelector('details');
+    picker.querySelector('summary').click();
+    const option=value=>picker.querySelector('button[data-option-value="'+value+'"]');
+    await until(()=>option('id:FAM-0101-01')&&option('id:FAM-0202-02'),'show primary and secondary families in touch picker');
+    const search=picker.querySelector('input[type="search"]');
+    search.value='0202-02';search.dispatchEvent(new Event('input',{bubbles:true}));
+    await until(()=>option('id:FAM-0202-02')&&!option('id:FAM-0101-01'),'search narrows the family options');
+    equal(ids(view).sort(),['题库/A.md','题库/B.md'],'typing in the picker preserves the visible questions');
+    ok(!view.filters.familyId,'option search has not committed a family');
+    option('id:FAM-0202-02').click();
+    await until(()=>view.filters.familyId==='FAM-0202-02','touch selection commits the secondary family');
+    equal(ids(view),['题库/A.md'],'specific secondary family selected through the combined mobile control');
+    button(view.tabs,'知识').click();
+    await until(()=>view.filters.kind==='knowledge','switch to knowledge');
+    ok(family.parentElement.hidden&&!view.results.querySelector('.mwb-assembly-family-overview'),'family filter suspended on the knowledge tab');
+    button(view.tabs,'题目').click();
+    await until(()=>view.filters.kind==='question','switch back to questions');
+    equal(ids(view),['题库/A.md'],'active family restored on mobile');
     view.filters={kind:'question',chapter:'一章',section:'乙节',familyId:'FAM-0202-02',role:'例题',teachingStage:['总复习'],tier:'培优'};
     view.renderResults();equal(ids(view),['题库/A.md'],'custom query');
     view.filters.tier='基础';view.renderResults();equal(ids(view),[],'stage/tier pairing');
@@ -178,6 +220,148 @@ export async function runCases() {
         equal(h.nodes.get(path).content,bytes,'v4 promotion preserved original');
       }
     }
+  });
+  await run('mobile touch quota locks survive v4 scoring and constrain family and similarity replacement',{},async h=>{
+    const family='FAM-0101-01';
+    const card={subject:'高中数学',question_type:'choice',family_id:family,difficulty:2};
+    h.addCard('A',card,'A 原题');
+    h.addCard('D',{...card,family_id:'FAM-0202-01'},'另一题族');
+    const view=await h.open(),service=h.instance.assemblyService;
+    button(view.contentEl,'按配额组卷').click();
+    await until(()=>view.blueprintModal && !view.blueprintModal.busy,'mobile blueprint opened');
+    const modal=view.blueprintModal, familyFilter=modal.rowsEl.querySelector('details[data-filter="familyId"]');
+    familyFilter.open=true;
+    await until(()=>familyFilter.querySelector('input[type="checkbox"]'),'touch family filter expanded');
+    [...familyFilter.querySelectorAll('label')].find(label=>label.textContent===family).querySelector('input').click();
+    const typeFilter=modal.rowsEl.querySelector('details[data-filter="questionType"]');
+    typeFilter.open=true;
+    await until(()=>typeFilter.querySelector('input[type="checkbox"]'),'touch question-type filter expanded');
+    [...typeFilter.querySelectorAll('label')].find(label=>label.textContent==='单选').querySelector('input').click();
+    modal.familyLimitInput.value='1';
+    modal.familyLimitInput.dispatchEvent(new Event('change'));
+    button(modal.contentEl,'生成候选').click();
+    await until(()=>modal.candidate?.status==='complete','candidate completed');
+    equal(modal.candidate.allocation.assignments.map(row=>row.sourceId),['A'],'quota candidate');
+    modal.results.querySelector('input[type="checkbox"]').click();
+    await until(()=>modal.candidate?.allocation?.locks.length===1,'quota candidate locked');
+    button(modal.contentEl,'应用完整配额').click();
+    await until(()=>view.plan.entries.length===1 && view.pendingBlueprintRun && modal.closed,'quota applied');
+    const originalRun=view.pendingBlueprintRun, oldPlan=structuredClone(view.plan), entryId=oldPlan.entries[0].entryId;
+    const planPath=await service.savePlan(oldPlan), runPath=await service.saveBlueprintRun(originalRun,{planPath});
+    const oldBytes=h.nodes.get(planPath).content, runBytes=h.nodes.get(runPath).content;
+    h.addCard('B',card,'B 同族可用');
+    h.addCard('C',{...card,question_type:'fill_blank'},'C 同族但题型不符');
+    const scored=await service.updateEntryContent(oldPlan,entryId,{score:8.25});
+    equal(scored.plan.schemaVersion,4,'v4 promotion');
+    equal(scored.run.locks,originalRun.locks,'score edit retained lock');
+    await service.verifyBlueprintRun(scored.run,scored.plan);
+    const request={plan:scored.plan,entryId,run:scored.run};
+    ok((await service.prepareFamilyReplacement(request)).status!=='ready','lock enforced');
+    const familyPool=await service.prepareFamilyReplacement({...request,unlock:true});
+    const ranked=await service.prepareSimilarityReplacement({...request,unlock:true,mode:'family'});
+    for(const pool of [familyPool,ranked])equal(pool.candidates.map(row=>row.id),['B'],'quota-compatible replacement');
+    const sameFamily=await service.applyFamilyReplacement(scored.plan,familyPool,'id:B');
+    const similar=await service.applySimilarityReplacement(scored.plan,ranked,'id:B');
+    for(const result of [sameFamily,similar]) {
+      equal(result.plan.entries.map(row=>[row.entryId,row.sourceId,row.score]),[[entryId,'B',8.25]],'replacement identity and score');
+      equal(result.run.locks,[],'only selected lock removed');
+      await service.verifyBlueprintRun(result.run,result.plan);
+    }
+    equal(h.nodes.get(planPath).content,oldBytes,'v3 plan unchanged');
+    equal(h.nodes.get(runPath).content,runBytes,'old run unchanged');
+    const source=h.nodes.get('题库/B.md');
+    await h.app.vault.modify(source,source.content+'\n外部更新');
+    await rejects(()=>service.applyFamilyReplacement(scored.plan,familyPool,'id:B'),/来源内容或题库身份已变化/);
+  });
+  await run('mobile quota filters retain teaching stages, chapter and related sections after saving and reopening',{},async h=>{
+    const base={chapter:'集合',section:'表示',教学阶段:['总复习']};
+    h.addCard('direct',base);
+    h.addCard('related',{...base,section:'概念',related_section_names:['表示'],教学阶段:['高一下']});
+    h.addCard('wrong-stage',{...base,教学阶段:['高二上']});
+    h.addCard('wrong-chapter',{...base,chapter:'函数'});
+    h.addCard('wrong-section',{...base,section:'运算'});
+    const view=await h.open();
+    const openEditor=async()=>{
+      button(view.contentEl,'按配额组卷').click();
+      await until(()=>view.blueprintModal&&!view.blueprintModal.busy,'open quota editor');
+      return view.blueprintModal;
+    };
+    const stages=['总复习','高一下'];
+    const expectedFilters={teachingStage:stages,chapter:['集合'],section:['表示']};
+    const showFilter=async(editor,key)=>{
+      const filter=editor.rowsEl.querySelector('details[data-filter="'+key+'"]');
+      const more=filter.parentElement.closest('details');
+      if(!more.open)more.querySelector('summary').click();
+      filter.querySelector('summary').click();
+      await until(()=>filter.querySelector('input[type="checkbox"]'),'render touch filter '+key);
+      return [...filter.querySelectorAll('.mwb-blueprint-touch-choice')];
+    };
+    const editor=await openEditor();
+    const count=editor.rowsEl.querySelector('[aria-label="题数"]');
+    count.value='2';count.dispatchEvent(new Event('change'));
+    for(const [key,wanted] of Object.entries(expectedFilters)){
+      const choices=await showFilter(editor,key);
+      for(const value of wanted)choices.find(label=>label.textContent===value).querySelector('input').click();
+    }
+    button(editor.contentEl,'保存蓝图').click();
+    await until(()=>editor.blueprintPath&&!editor.busy,'save quota with all three scope fields');
+    const path=editor.blueprintPath;
+    const saved=JSON.parse(h.nodes.get(path).content).rows[0];
+    equal(saved.count,2,'saved count');
+    for(const [key,wanted] of Object.entries(expectedFilters))
+      equal(saved.filters[key].slice().sort(),wanted.slice().sort(),'saved '+key);
+    editor.close();
+    const restored=await openEditor();
+    restored.savedSelect.value=path;button(restored.contentEl,'打开蓝图').click();
+    await until(()=>restored.blueprintPath===path&&!restored.busy,'reload saved quota');
+    for(const [key,wanted] of Object.entries(expectedFilters)){
+      const choices=await showFilter(restored,key);
+      equal(choices.filter(label=>label.querySelector('input').checked).map(label=>label.textContent).sort(),wanted.slice().sort(),'restored '+key);
+    }
+    button(restored.contentEl,'生成候选').click();
+    await until(()=>restored.candidate?.allocation?.status==='complete','generate using restored filters');
+    const allocation=restored.candidate.allocation;
+    equal(allocation.rowStats[0].available,2,'excluded a nonmatching stage, chapter and section from the pool');
+    equal(allocation.assignments.map(row=>row.sourceId).sort(),['direct','related'],'both primary and related section match');
+    button(restored.contentEl,'应用完整配额').click();
+    await until(()=>restored.closed&&view.pendingBlueprintRun,'apply saved quota');
+    equal(view.plan.entries.map(entry=>entry.sourceId).sort(),['direct','related'],'applied only eligible questions');
+  });
+  await run('mobile arrangement edits stable question parts and compiles only the selected part',{},async h=>{
+    const body=['<!-- mathsemble:stem -->','共同条件','<!-- mathsemble:end -->','','<!-- mathsemble:part one -->',
+      'ONE ?{1}。','<!-- mathsemble:end -->','','<!-- mathsemble:part two -->','TWO ?{2}。','<!-- mathsemble:end -->'].join('\n');
+    const item=h.addCard('A',{},body), original=item.content;
+    const view=await h.open(),service=h.instance.assemblyService;
+    view.add(view.index.items[0]);
+    view.switchWorkspaceMode('arrangement');
+    const content=view.contentEl.querySelector('.mwb-assembly-part-settings');
+    content.open=true;
+    content.querySelector('[data-part-id="one"]').checked=true;
+    content.querySelector('[data-part-score="one"]').value='4.5';
+    button(content,'应用内容与分值').click();
+    await until(()=>view.plan.schemaVersion===4 && !view.actionBusy,'part edit applied');
+    equal(view.plan.entries[0].fragmentRef,{kind:'question-part',ids:['one'],scores:{one:4.5}},'stable selected fragment');
+    equal(view.plan.entries[0].score,4.5,'part score');
+    const {markdown}=await service.compile(view.plan,view.index);
+    ok(markdown.includes('共同条件')&&markdown.includes('ONE')&&!markdown.includes('TWO'),'selected source content');
+    equal(item.content,original,'source bytes preserved');
+  });
+  await run('Android installed blueprints allow more than 10,000 source records with a matching Web Crypto digest',{},async h=>{
+    const first=h.addCard('A',{title:'ONLY_TARGET'},'目标');
+    for(let i=0;i<10000;i++)h.addCard('extra-'+i,{},'合成题库记录');
+    const service=h.instance.assemblyService;
+    const plan={schemaVersion:1,title:'大题库验证',entries:[]};
+    const blueprint={schemaVersion:1,blueprintId:'large-vault',revision:1,title:'大题库配额',
+      rows:[{rowId:'R',label:'目标',count:1,filters:{query:'ONLY_TARGET'}}],
+      constraints:{uniqueQuestion:true,maxPerFamily:null}};
+    const candidate=await service.generateBlueprintCandidate({plan,blueprint,seed:'large'});
+    equal(candidate.status,'complete','large candidate');
+    equal(candidate.index.items.length,10001,'checked inventory');
+    equal(candidate.allocation.assignments[0].sourcePath,first.path,'matched quota');
+    const items=candidate.index.items.map(({kind,markdown,path})=>({kind,markdown,path})).sort((a,b)=>a.path.localeCompare(b.path));
+    const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify({issues:[],items})));
+    const expected=[...new Uint8Array(hash)].map(byte=>byte.toString(16).padStart(2,'0')).join('');
+    equal(candidate.sourceSnapshotDigest,expected,'canonical digest');
   });
   await run('concurrent writes from two loaded sessions retain the winner and permit Save As',{},async h=>{
     h.addCard('A');const view=await h.open();view.add(view.index.items[0]);
@@ -286,5 +470,6 @@ export async function runCases() {
       await reopen.instance.assemblyService.browseIndex();ok(reopen.reads.includes('题库/A.md'),'rebuild after clear');
     } finally {await reopen.close();await other.close();}
   });
+  await extraCases?.({run,ok,equal,rejects,until,button});
   return results;
 }

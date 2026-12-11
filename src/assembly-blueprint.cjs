@@ -5,7 +5,8 @@
 const ALGORITHM = 'blueprint-maxflow-v1';
 const MAX_ENTRIES = 1000, MAX_ROWS = 64;
 const FORBIDDEN = new Set(['__proto__','prototype','constructor']);
-const FILTERS = ['query','subject','questionType','difficulty','tier','role','method','source','knowledge','familyId'];
+const SCOPE_FILTERS = ['teachingStage','chapter','section'];
+const FILTERS = ['query','subject','questionType','difficulty','tier','role','method','source','knowledge','familyId',...SCOPE_FILTERS];
 const compare = (a,b) => a < b ? -1 : a > b ? 1 : 0;
 const error = (code,message,issues) => Object.assign(new Error(message),{code,...(issues ? {issues} : {})});
 const issue = (code,message,extra={}) => ({code,message,...extra});
@@ -48,15 +49,18 @@ function normalizeFilters(raw) {
   for(const name of FILTERS) {
     if(name==='query'){if(Object.hasOwn(raw,name))result.query=string(raw.query,'搜索文字',2000,true).trim();continue;}
     if(name==='familyId'&&!Object.hasOwn(raw,name))continue;
+    const scopeFilter=SCOPE_FILTERS.includes(name);
+    const literalLabel=scopeFilter || name==='familyId';
     const input=raw[name]===undefined?[]:Array.isArray(raw[name])?raw[name]:[raw[name]];
     if(input.length>128)throw error('BLUEPRINT_INVALID','同维度筛选最多 128 项');
     const values=[];
     for(const value of input) {
-      if(value===null||value===''||value==='all')continue;
+      if(value===null||value===''||(!literalLabel&&value==='all'))continue;
       if(name==='difficulty'){const n=typeof value==='string'&&/^[1-5]$/.test(value)?Number(value):value;values.push(integer(n,'难度',1,5));}
       else values.push(string(value,'筛选值',4096).trim());
     }
-    result[name]=[...new Set(values)].sort(name==='difficulty'?(a,b)=>a-b:compare);
+    // Preserve the serialized form used by existing blueprint run digests.
+    if (!scopeFilter || values.length) result[name]=[...new Set(values)].sort(name==='difficulty'?(a,b)=>a-b:compare);
   }
   return result;
 }

@@ -39,6 +39,24 @@ test('knowledge-note filters delegate the existing resolved/shared-tag semantics
   assert.deepEqual(allocate(state).assignments.map(value=>value.sourceId),['x']);
 });
 
+test('empty scope filters preserve historical blueprint bytes and populated scopes are strict lists of labels',()=>{
+  const normalized=filters=>engine.validateBlueprint(blueprint([row('A',1,filters)])).rows[0].filters;
+  const old={query:'',subject:[],questionType:[],difficulty:[],tier:[],role:[],method:[],source:[],knowledge:[]};
+  assert.equal(JSON.stringify(normalized({})),JSON.stringify(old));
+  assert.deepEqual(normalized({teachingStage:[],chapter:null,section:[]}),old);
+  const saved=normalized({teachingStage:['总复习',' 高一上 ','总复习'],chapter:'all',section:'第一节'});
+  assert.deepEqual(saved.teachingStage,['总复习','高一上']);
+  assert.deepEqual(saved.chapter,['all']);
+  assert.deepEqual(saved.section,['第一节']);
+  assert.deepEqual(normalized(saved),saved);
+  const records=[question('wanted',{chapter:'all',family_id:'all'}),question('other',{chapter:'all',family_id:'A'})];
+  const state=setup(records,{blueprint:blueprint([row('A',1,{chapter:'all',familyId:'all'})])});
+  assert.deepEqual(state.problem.candidates.map(item=>item.sourceId),['wanted']);
+  for(const key of ['teachingStage','chapter','section']){
+    for(const invalid of [42,{},Array(129).fill('甲')])assert.throws(()=>normalized({[key]:invalid}));
+  }
+});
+
 test('strict schema rejects unknown fields, versions, invalid counts, IDs and constraints',()=>{
   const good=blueprint();
   for(const patch of [{schemaVersion:2},{blueprintId:'with:colon'},{revision:0},{title:''},{extra:true},{constraints:{uniqueQuestion:false,maxPerFamily:null}},{constraints:{uniqueQuestion:true,maxPerFamily:0}}])assert.throws(()=>engine.validateBlueprint({...good,...patch}));

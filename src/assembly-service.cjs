@@ -461,10 +461,6 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
   const {savePlan,loadPlan} = createPlanSession();
   const basicService = {loadSettings,saveSettings,beginSourceCheck,scan,browseIndex,disposeBrowseIndex,
     flushBrowseStore:()=>storeQueue,listPlans,createPlanSession,savePlan,loadPlan,compile,exportMarkdown,openSource};
-  // The Android entry links this surface only. Rollup removes the desktop
-  // operations and their Node dependencies from the installable mobile bundle.
-  if (typeof MWB_MOBILE_BUILD !== 'undefined' && MWB_MOBILE_BUILD) return basicService;
-
   // Sidecars have their own schema and I/O session. Neither loading an old
   // plan nor using the existing selection/preview routes needs this engine.
   const engine = () => {
@@ -494,11 +490,20 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     if(typeof value!=='string' || value.length>max || (!empty&&!value.trim()) || /[\x00-\x1f\x7f]/.test(value)) throw new Error(label+'无效');
     return value;
   };
-  const strongDigest = value => require('node:crypto').createHash('sha256').update(JSON.stringify(plainData(value))).digest('hex');
-  const newId = () => require('node:crypto').randomUUID();
+  const mobile = typeof MWB_MOBILE_BUILD !== 'undefined' && MWB_MOBILE_BUILD;
+  const hashText = mobile ? mwbPortableSha256 :
+    value => require('node:crypto').createHash('sha256').update(value).digest('hex');
+  const newId = mobile ? mwbPortableRandomUuid : () => require('node:crypto').randomUUID();
+  const strongDigest = value => hashText(JSON.stringify(plainData(value)));
   const planDigest = raw => strongDigest(core.validatePlan(raw));
-  const indexDigest = index => strongDigest({items:index.items.map(item=>({path:item.path,kind:item.kind,markdown:item.markdown}))
-    .sort((a,b)=>a.path.localeCompare(b.path)),issues:index.issues});
+  const indexDigest = (index,io) => io.run(() => {
+    // Inventory is constructed by scan, independently of the size limit for
+    // user-provided sidecar arrays. Keep the original canonical key order.
+    const items=index.items.map(({kind,markdown,path})=>({kind,markdown,path})).sort((a,b)=>a.path.localeCompare(b.path));
+    const source=JSON.stringify({issues:index.issues.map(issue=>plainData(issue)),items});
+    return mobile ? mwbPortableSha256Async(source) : hashText(source);
+  },'核对题库快照');
+  const scanAdvanced = (config,io,options) => scan(config,{io,onProgress:options.onProgress,verifyIdentities:mobile});
   const sidecarPath = (path,folder) => {
     const clean=cleanPath(path);
     if(!clean.startsWith(folder+'/') || clean.slice(folder.length+1).includes('/') || !clean.endsWith('.json')) throw new Error('侧车只能保存在 '+folder+' 中');
@@ -581,7 +586,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       originCheck(options);io.check();
       const config=normalizeSettings(options.config || await io.run(loadSettings,'读取素材目录'));
       guard=beginSourceCheck(config);
-      const index=await scan(config,{io}),sourceSnapshotDigest=indexDigest(index),sources=sourcesFromIndex(index);
+      const index=await scanAdvanced(config,io,options),sourceSnapshotDigest=await indexDigest(index,io),sources=sourcesFromIndex(index);
       const prepared=api.prepareAllocation({index,plan,blueprint,locks,excludedKeys});
       const allocation=prepared.status==='ready' ? api.allocateQuestions(prepared.problem,{seed:input.seed,limits:options.limits,signal:options.signal}) : null;
       await recheckSources(sources,io,guard);originCheck(options);guard.assertCurrent();
@@ -627,8 +632,8 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       const currentConfig=normalizeSettings(options.config || await io.run(loadSettings,'读取素材目录'));
       if(JSON.stringify(currentConfig)!==JSON.stringify(config)) throw new Error('素材目录设置已变化，请重新生成蓝图候选');
       guard=beginSourceCheck(config);
-      const index=await scan(config,{io}),sources=sourcesFromIndex(index);
-      if(indexDigest(index)!==candidate.sourceSnapshotDigest) throw new Error('来源内容或题库身份已变化，请重新生成蓝图候选');
+      const index=await scanAdvanced(config,io,options),sources=sourcesFromIndex(index);
+      if(await indexDigest(index,io)!==candidate.sourceSnapshotDigest) throw new Error('来源内容或题库身份已变化，请重新生成蓝图候选');
       const entryIdsBySlot=Object.fromEntries(allocation.assignments.filter(row=>row.origin==='candidate').map(row=>[row.slotId,newId()]));
       const applied=api.applyAllocation({freshIndex:index,plan,blueprint,locks,excludedKeys,allocation,expectedContext:candidate.context,entryIdsBySlot});
       await recheckSources(sources,io,guard);originCheck(options);guard.assertCurrent();
@@ -728,7 +733,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     try {
       originCheck(options);io.check();
       const config=normalizeSettings(options.config || await io.run(loadSettings,'读取素材目录'));guard=beginSourceCheck(config);
-      const index=await scan(config,{io}),sources=sourcesFromIndex(index);
+      const index=await scanAdvanced(config,io,options),sources=sourcesFromIndex(index);
       verifyRunOnIndex(run,plan,index,options);
       await recheckSources(sources,io,guard);originCheck(options);guard.assertCurrent();matchRunPlan(run,rawPlan);
       return {run,index,bindings:plainData(run.assignments)};
@@ -800,13 +805,13 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       originCheck(options);io.check();
       const config=normalizeSettings(options.config||await io.run(loadSettings,'读取素材目录'));
       guard=beginSourceCheck(config,undefined,taxonomyProbes(config).paths);
-      const taxonomy=await readTaxonomy(config,io),index=await scan(config,{io}),sources=sourcesFromIndex(index);
-      const result=api.search({index,sourceKey,mode,filters,excludedKeys,taxonomy:taxonomy.taxonomy});
+      const taxonomy=await readTaxonomy(config,io),index=await scanAdvanced(config,io,options),sources=sourcesFromIndex(index);
+      const {candidates,...result}=api.search({index,sourceKey,mode,filters,excludedKeys,taxonomy:taxonomy.taxonomy});
       await recheckSources(sources,io,guard);await recheckTaxonomy(config,taxonomy,io,guard);
       const current=normalizeSettings(options.config||await io.run(loadSettings,'核对素材目录'));
       if(JSON.stringify(current)!==JSON.stringify(config))throw new Error('素材目录设置已变化，请刷新相似题候选');
       originCheck(options);io.check();guard.assertCurrent();
-      return {...plainData(result),index,taxonomyDigest:taxonomy.digest};
+      return {...plainData(result),candidates:candidates.map(candidate=>plainData(candidate)),index,taxonomyDigest:taxonomy.digest};
     } finally {guard?.dispose();io.close();}
   }
   function familyConstraints(run,entryId,unlock) {
@@ -835,7 +840,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       const config=normalizeSettings(options.config || await io.run(loadSettings,'读取素材目录'));
       guard=beginSourceCheck(config,undefined,search?taxonomyProbes(config).paths:[]);
       const taxonomy=search?await readTaxonomy(config,io):null;
-      const index=await scan(config,{io}),sources=sourcesFromIndex(index),sourceSnapshotDigest=indexDigest(index);
+      const index=await scanAdvanced(config,io,options),sources=sourcesFromIndex(index),sourceSnapshotDigest=await indexDigest(index,io);
       if(run)verifyRunOnIndex(run,plan,index,options);
       const constraints=familyConstraints(run,entryId,unlock);
       const prepared=api.prepare({index,plan,entryId,filters,...constraints});
@@ -852,7 +857,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       const issues=[...(prepared.issues||[]),...(ranked?.issues||[])];
       if(search&&status==='ready'&&!candidates.length&&!issues.length)issues.push({code:'SIMILARITY_NO_CANDIDATES',message:'没有同时满足相似依据和换题约束的候选题'});
       const algorithmVersion=ranked?.algorithmVersion||api.algorithmVersion;
-      const wrapper={schemaVersion:1,status,candidates:plainData(candidates),context:prepared.context||null,
+      const wrapper={schemaVersion:1,status,candidates:candidates.map(candidate=>plainData(candidate)),context:prepared.context||null,
         issues:plainData(issues),index,entryId,filters:plainData(filters),unlock,run:run?plainData(run):null,
         config:plainData(config),basePlanSnapshotDigest,sourceSnapshotDigest,
         ...(search?{mode,algorithmVersion,taxonomyDigest:taxonomy.digest}:{})};
@@ -875,7 +880,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       if(JSON.stringify(config)!==JSON.stringify(state.config)) throw new Error('素材目录设置已变化，请刷新换题候选');
       guard=beginSourceCheck(config,undefined,state.taxonomy?taxonomyProbes(config).paths:[]);
       if(state.taxonomy)await recheckTaxonomy(config,state.taxonomy,io,guard);
-      const index=await scan(config,{io}),sources=sourcesFromIndex(index),sourceSnapshotDigest=indexDigest(index);
+      const index=await scanAdvanced(config,io,options),sources=sourcesFromIndex(index),sourceSnapshotDigest=await indexDigest(index,io);
       if(sourceSnapshotDigest!==state.sourceSnapshotDigest) throw new Error('来源内容或题库身份已变化，请刷新换题候选');
       if(state.run)verifyRunOnIndex(state.run,plan,index,options);
       const result=api.apply({freshIndex:index,plan,entryId:state.entryId,candidateKey,expectedContext:state.context,
@@ -969,8 +974,9 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     // A source-path context for relative links only; this file is never read,
     // written, or used as a diagnostic destination, even if the path exists.
     const file = Object.freeze({path:`${outputFolder}/__preview__.md`,basename:plan.title,extension:'md'});
-    const prepared = await compile(plan,index,{...timeouts,config,outputPath:file.path,signal:options.signal,forPreview:true});
-    const assemblyPreview = Object.freeze({...prepared,
+    const prepared = await compile(plan,index,{...timeouts,config,outputPath:file.path,signal:options.signal,
+      onProgress:options.onProgress,forPreview:true});
+    const assemblyPreview = Object.freeze({...prepared,assertOrigin,
       getEvidence() {
         if (typeof collectMediaDependencies !== 'function') throw new Error('媒体依赖收集器未配置，无法生成归档证据');
         // Evidence is derived only from the captured text. Never re-read a live
@@ -1039,12 +1045,12 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       } else matchingPaths=[];
       if(previous?.assignments.some(row=>row.entryId===entryId)&&next.entries.find(entry=>entry.entryId===entryId)?.fragmentRef)
         throw Object.assign(new Error('此题已归属整题配额，不能改为部分小问；请先明确重新编排配额'),{code:'BLUEPRINT_FRAGMENT_BINDING_CONFLICT'});
-      const {sources,index}=await readResolvedSources(next,config,io);
+      const {sources,index}=await readResolvedSources(next,config,io,options.onProgress);
       let run;
       if(previous) {
         verifyRunOnIndex(previous,plan,index,options);
         run=validateBlueprintRun({...previous,runId:newId(),createdAt:new Date().toISOString(),planPathHint:null,
-          basePlanSnapshotDigest:baseline,resultPlanDigest:planDigest(next),sourceSnapshotDigest:indexDigest(index),algorithmVersion:'entry-content-edit-v1'});
+          basePlanSnapshotDigest:baseline,resultPlanDigest:planDigest(next),sourceSnapshotDigest:await indexDigest(index,io),algorithmVersion:'entry-content-edit-v1'});
         verifyRunOnIndex(run,next,index,options);
       }
       await recheckSources(previous?sourcesFromIndex(index):sources,io,guard);originCheck(options);

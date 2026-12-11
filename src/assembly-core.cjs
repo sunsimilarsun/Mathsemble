@@ -298,18 +298,26 @@ function buildIndex(records, {questionRoots = []} = {}) {
   return {items, issues};
 }
 
-function knowledgeFilter(items, values) {
-  if (!values.length) return null;
-  const lookup = knowledgeLookup(items), nodeKeys = new Set(), literalTargets = new Set();
-  for (const value of values) {
+function createKnowledgeFilterResolver(items) {
+  const lookup = knowledgeLookup(items);
+  return value => {
     const ref = parseKnowledgeRef(String(value));
     const selected = lookup.byIdentity.get(value);
     const matches = selected || knowledgeCandidates(ref, '', lookup);
     const unique = matches.length === 1 && !matches[0].identityConflict;
-    if (unique) nodeKeys.add(matches[0].key);
     // A literal label can match across subjects. Selecting a concrete note
     // follows only resolved links and its same-subject coverage.
-    if (!selected || !unique) literalTargets.add(fold(ref.target));
+    return {nodeKey:unique ? matches[0].key : null, literalTarget:!selected || !unique ? fold(ref.target) : null};
+  };
+}
+
+function knowledgeFilter(items, values) {
+  if (!values.length) return null;
+  const resolve = createKnowledgeFilterResolver(items), nodeKeys = new Set(), literalTargets = new Set();
+  for (const value of values) {
+    const {nodeKey,literalTarget} = resolve(value);
+    if (nodeKey !== null) nodeKeys.add(nodeKey);
+    if (literalTarget !== null) literalTargets.add(literalTarget);
   }
   return item => nodeKeys.has(item.key) || item.knowledgeRefs.some(ref =>
     nodeKeys.has(ref.nodeKey) || ref.nodeKeys?.some(key => nodeKeys.has(key)) ||
@@ -640,7 +648,7 @@ function resolvePlan(plan,index) {
 
 module.exports={questionTypeLabels,buildIndex,filterItems,selectQuestions,addSelectedQuestions,createPlan,addItem,addSection,removeEntry,moveEntry,getSections,moveSection,updateEntry,
   resolvePlan,validatePlan,defaultCourse,defaultOutputSettings,validateCourse,validateOutputSettings,
-  TEACHING_STAGES,normalizeTeachingStages,normalizeRole,normalizeFamilyMetadata,familyGroups,relatedFamilies,parseKnowledgeRef,fingerprint,
+  TEACHING_STAGES,normalizeTeachingStages,normalizeRole,normalizeFamilyMetadata,familyGroups,relatedFamilies,parseKnowledgeRef,createKnowledgeFilterResolver,fingerprint,
   splitFrontmatter:fragments.splitFrontmatter,
   validateScore:fragments.validateScore,validateFragmentRef:fragments.validateFragmentRef,
   listFragments:fragments.listFragments,resolveFragment:fragments.resolveFragment};

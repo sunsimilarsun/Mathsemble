@@ -2,10 +2,11 @@
 
 // An export observer, not an output writer: existing PDF/HTML saves remain in
 // the host. This service only writes new, run-scoped evidence and archives.
-let nodeCrypto, nodeBuffer;
+const mobile=typeof MWB_MOBILE_BUILD!=='undefined'&&MWB_MOBILE_BUILD;
+let nodeCrypto;
 const crypto = () => nodeCrypto || (nodeCrypto = require('node:crypto'));
-const BufferType = () => nodeBuffer || (nodeBuffer = require('node:buffer').Buffer);
-const digest = value => crypto().createHash('sha256').update(value).digest('hex');
+const digest = value => mobile ? mwbPortableSha256(value) : crypto().createHash('sha256').update(value).digest('hex');
+const randomId = () => mobile ? mwbPortableRandomUuid() : crypto().randomUUID();
 const STATES = new Set(['prepared','saving','saved','unverified','failed','cancelled','not-run']);
 const EDITIONS = new Set(['student','teacher','document']);
 const ORIGINS = new Set(['question','document','folder','assembly']);
@@ -40,10 +41,9 @@ function rootPath(value) {
   return path;
 }
 function bytesOf(value) {
-  const B=BufferType();
-  if (typeof value === 'string') return B.from(value,'utf8');
-  if (value instanceof Uint8Array) return B.from(value);
-  if (value instanceof ArrayBuffer) return B.from(new Uint8Array(value));
+  if (typeof value === 'string') return new TextEncoder().encode(value);
+  if (value instanceof Uint8Array) return new Uint8Array(value);
+  if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0));
   throw failure('ARCHIVE_BYTES_INVALID','产物字节必须为文字、Uint8Array 或 ArrayBuffer');
 }
 function safeErrorMessage(value) {
@@ -68,7 +68,7 @@ function descriptor(value) {
 }
 
 function createExportArchiveService({vault,validatePlan,now = ()=>new Date(),
-  newId = ()=>crypto().randomUUID(),recordsRoot = 'Mathsemble/导出记录',archivesRoot = 'Mathsemble/材料归档'} = {}) {
+  newId = randomId,recordsRoot = 'Mathsemble/导出记录',archivesRoot = 'Mathsemble/材料归档'} = {}) {
   if (!vault || typeof vault.getAbstractFileByPath !== 'function' || typeof vault.create !== 'function' ||
       typeof vault.createFolder !== 'function' || typeof vault.createBinary !== 'function')
     throw failure('ARCHIVE_ADAPTER_INVALID','缺少 Vault 写入适配器');

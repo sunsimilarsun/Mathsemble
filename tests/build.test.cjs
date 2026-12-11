@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, copyFileSync, cpSync, existsSync } = require('node:fs');
 const { tmpdir } = require('node:os');
-const { join, resolve } = require('node:path');
+const { join, resolve, relative, sep } = require('node:path');
 const { spawnSync } = require('node:child_process');
 const build = resolve(__dirname, '../scripts/build.mjs');
 const boundary = "/* Isolate controls and A4 simulation from Obsidian's own note layout. */";
@@ -124,8 +124,10 @@ test('build fails safely for missing CSS or malformed/ambiguous generated bounda
 
 test('verify without build rejects CSS drift even if source equals main.js',()=>{
   const temp=mkdtempSync(join(tmpdir(),'mathsemble-css-verification-'));
+  const project=resolve(__dirname,'..');
   try {
-    cpSync(resolve(__dirname,'..'),temp,{recursive:true,filter:p=>!p.split(pathSeparator()).some(part=>part==='.git'||part==='node_modules'||part==='.local')});
+    cpSync(project,temp,{recursive:true,filter:path=>
+      !relative(project,path).split(sep).some(part=>part==='.git'||part==='node_modules'||part==='.local')});
     const file=join(temp,'styles.css');writeFileSync(file,readFileSync(file,'utf8').replace('#141414','#121212'));
     const verify=()=>spawnSync(process.execPath,[join(temp,'scripts/verify.mjs')],{encoding:'utf8'});
     const stale=verify();assert.notEqual(stale.status,0);assert.match(stale.stderr,/Embedded print CSS is stale/);
@@ -133,4 +135,3 @@ test('verify without build rejects CSS drift even if source equals main.js',()=>
     assert.equal(rebuilt.status,0,rebuilt.stderr);assert.equal(verify().status,0);
   } finally {rmSync(temp,{recursive:true,force:true});}
 });
-function pathSeparator(){return require('node:path').sep;}

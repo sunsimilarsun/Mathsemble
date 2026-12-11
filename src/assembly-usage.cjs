@@ -4,7 +4,9 @@
 // An action is one immutable document, so a plan is never partially registered.
 const queues=new WeakMap(),DEFAULT_ROOT='Mathsemble/使用账本',MAX_BYTES=32*1024*1024;
 const bad=(code,message)=>Object.assign(new Error(message),{code});
-const sha=value=>require('node:crypto').createHash('sha256').update(value).digest('hex');
+const mobileUsage=typeof MWB_MOBILE_BUILD!=='undefined'&&MWB_MOBILE_BUILD;
+const sha=mobileUsage ? mwbPortableSha256 : value=>require('node:crypto').createHash('sha256').update(value).digest('hex');
+const nextActionId=mobileUsage ? mwbPortableRandomUuid : ()=>require('node:crypto').randomUUID();
 const size=value=>new TextEncoder().encode(value).length;
 function data(value,depth=0,budget={count:0}) {
   if(++budget.count>100000||depth>24)throw bad('USAGE_INVALID','使用记录过大或嵌套过深');
@@ -103,20 +105,25 @@ function filterUsage(items,ledger,options={}) {
   return summarizeUsage(items,ledger,{...options,now}).filter(row=>mode==='all'||mode==='unused'&&(!row.lastUsed||Date.parse(row.lastUsed)<cutoff)||mode==='taught-not-assigned'&&row.lastTaught&&(!row.lastAssigned||row.lastTaught>row.lastAssigned)).map(row=>row.item);
 }
 
-function createUsageService({vault,core,scanIndex,now=()=>new Date().toISOString(),newId=()=>require('node:crypto').randomUUID(),root=DEFAULT_ROOT,timeoutMs=15000}={}) {
+function createUsageService({vault,core,scanIndex,now=()=>new Date().toISOString(),newId=nextActionId,
+  root=DEFAULT_ROOT,timeoutMs=15000,scanTimeoutMs=timeoutMs}={}) {
   if(!vault||!core||typeof scanIndex!=='function')throw new TypeError('使用账本需要 Vault、core 和新鲜索引读取器');
-  root=pathOf(root);if(!Number.isSafeInteger(timeoutMs)||timeoutMs<1)throw new TypeError('使用账本超时无效');const candidates=new WeakMap();
+  root=pathOf(root);
+  if([timeoutMs,scanTimeoutMs].some(limit=>!Number.isSafeInteger(limit)||limit<1))
+    throw new TypeError('使用账本超时无效');
+  const candidates=new WeakMap();
   const check=options=>{if(options?.signal?.aborted)throw Object.assign(bad('USAGE_ABORTED','使用记录操作已取消'),{name:'AbortError'});if(options?.isCurrent&&!options.isCurrent())throw bad('USAGE_STALE','方案、班级课程或窗口已变化，请重新核对');};
-  const io=(fn,options={})=>new Promise((resolve,reject)=>{
+  const io=(fn,options={},limit=timeoutMs,timeoutMessage='读取使用记录超时')=>new Promise((resolve,reject)=>{
     try{check(options);}catch(error){reject(error);return;}let settled=false;
     const done=(error,value)=>{if(settled)return;settled=true;clearTimeout(timer);options.signal?.removeEventListener('abort',abort);error?reject(error):resolve(value);};
     const abort=()=>done(Object.assign(bad('USAGE_ABORTED','使用记录操作已取消'),{name:'AbortError'}));
-    const timer=setTimeout(()=>done(bad('USAGE_TIMEOUT','读取使用记录超时')),timeoutMs);options.signal?.addEventListener('abort',abort,{once:true});
+    const timer=setTimeout(()=>done(bad('USAGE_TIMEOUT',timeoutMessage)),limit);options.signal?.addEventListener('abort',abort,{once:true});
     Promise.resolve().then(fn).then(value=>{try{check(options);done(null,value);}catch(error){done(error);}},error=>done(error));
   });
   const serial=fn=>{const previous=queues.get(vault)||Promise.resolve(),task=previous.catch(()=>{}).then(fn);queues.set(vault,task);return task;};
   const folderFor=context=>root+'/'+contextKey(context);
-  const touchesLedger=(context,file,oldPath)=>[file?.path,oldPath].some(path=>typeof path==='string'&&(path===folderFor(context)||path.startsWith(folderFor(context)+'/')));
+  const touchesLedger=(folder,file,oldPath)=>[file?.path,oldPath].some(path=>
+    typeof path==='string'&&(path===folder||path.startsWith(folder+'/')||folder.startsWith(path+'/')));
   function watch(predicate) {
     let changed=false;const refs=[];
     if(vault.on&&vault.offref)for(const event of ['create','modify','delete','rename'])refs.push(vault.on(event,(file,oldPath)=>{if(predicate(file,oldPath))changed=true;}));
@@ -132,7 +139,7 @@ function createUsageService({vault,core,scanIndex,now=()=>new Date().toISOString
   async function loadUsage({context},options={}) {
     context=contextOf(context);check(options);const path=folderFor(context),folder=vault.getAbstractFileByPath(path);
     if(!folder)return ledgerOf([],context,core);if(!Array.isArray(folder.children))throw bad('USAGE_CORRUPT','使用账本目录被文件占用');
-    const guard=watch((file,oldPath)=>[file?.path,oldPath].some(value=>value===path||value?.startsWith(path+'/')));
+    const guard=watch((file,oldPath)=>touchesLedger(path,file,oldPath));
     try {
     const files=folder.children.filter(file=>file.extension==='json');if(files.length>20000)throw bad('USAGE_LIMIT','本班课程使用记录超过读取上限');
     const events=[],budget={bytes:0};for(const file of files){if(!/^[a-f0-9]{64}\.json$/.test(file.name||file.path.split('/').pop()))throw bad('USAGE_CORRUPT','使用账本文件名无效：'+file.path);events.push(await readEvent(file,context,options,budget));}
@@ -148,7 +155,8 @@ function createUsageService({vault,core,scanIndex,now=()=>new Date().toISOString
     const dirty=(file,oldPath)=>{if(/\.md$/i.test(file?.path||'')||/\.md$/i.test(oldPath||'')||Array.isArray(file?.children))changed=true;};
     try {
       if(vault.on&&vault.offref)for(const name of ['create','modify','delete','rename'])refs.push(vault.on(name,dirty));
-      const index=await io(()=>scanIndex(options),options);if(index.issues?.some(issue=>issue.code==='read-error'))throw bad('USAGE_SOURCE_INVALID','存在未能读取的来源，无法确认材料身份');
+      const index=await io(()=>scanIndex(options),options,scanTimeoutMs,'核对使用来源超时，请重试');
+      if(index.issues?.some(issue=>issue.code==='read-error'))throw bad('USAGE_SOURCE_INVALID','存在未能读取的来源，无法确认材料身份');
       const resolved=core.resolvePlan(plan,index),rows=resolved.entries.filter(row=>selected.includes(row.entry.entryId));
       if(rows.some(row=>row.status!=='ok'||!row.item||row.item.identityConflict))throw bad('USAGE_SOURCE_CHANGED','登记来源已变化、缺失或存在冲突，请先在编排中核对');
       const items=[];for(const {entry,item}of rows) {
@@ -177,7 +185,8 @@ function createUsageService({vault,core,scanIndex,now=()=>new Date().toISOString
   async function append(event,options={}) {
     const path=folderFor(event.context)+'/'+event.eventId+'.json',existing=vault.getAbstractFileByPath(path);
     const match=async file=>{const stored=await readEvent(file,event.context,{});if(stored.commandSha256!==event.commandSha256)throw bad('USAGE_ACTION_CONFLICT','动作 ID 已用于不同的登记，请勿重复利用');return {event:stored,path,state:'saved',idempotent:true};};
-    if(existing)return match(existing);await ensureFolder(folderFor(event.context));check(options);
+    if(existing)return match(existing);
+    check(options);await ensureFolder(folderFor(event.context));check(options);
     const content=JSON.stringify(event,null,2)+'\n';if(size(content)>MAX_BYTES)throw bad('USAGE_LIMIT','本次使用记录超过 32 MiB');
     // Vault.create is create-only. Once submitted, do not race cancellation or
     // a timeout against its completion; a possibly persisted event must survive.
@@ -192,10 +201,11 @@ function createUsageService({vault,core,scanIndex,now=()=>new Date().toISOString
     if(canonical(options.config||null)!==canonical(state.config))throw bad('USAGE_STALE','素材目录设置已变化，请重新核对登记');
     const event=makeEvent({context:state.context,action:state.action,occurredAt:state.occurredAt,planSnapshotSha256:state.planSnapshotSha256,planTitle:state.planTitle,items:state.items},actionId);
     return serial(async()=>{
-      check(options);await loadUsage({context:state.context},options);const existing=vault.getAbstractFileByPath(folderFor(state.context)+'/'+event.eventId+'.json');
+      const folder=folderFor(state.context);
+      check(options);await loadUsage({context:state.context},options);const existing=vault.getAbstractFileByPath(folder+'/'+event.eventId+'.json');
       if(existing)return append(event,options); // Retry of a verified commit does not reinterpret a later source revision.
-      await ensureFolder(folderFor(state.context));
-      const guard=watch((file,oldPath)=>/\.md$/i.test(file?.path||'')||/\.md$/i.test(oldPath||'')||Array.isArray(file?.children)||touchesLedger(state.context,file,oldPath));
+      await ensureFolder(folder);
+      const guard=watch((file,oldPath)=>/\.md$/i.test(file?.path||'')||/\.md$/i.test(oldPath||'')||Array.isArray(file?.children)||touchesLedger(folder,file,oldPath));
       const guarded={...options,isCurrent:()=>{check(options);guard.check();return true;}};
       try {
       const fresh=await capture(state.plan,state.selected,options);
@@ -208,7 +218,8 @@ function createUsageService({vault,core,scanIndex,now=()=>new Date().toISOString
     context=contextOf(context);text(reason,'撤销说明',1000,true);
     if(!/^[a-f0-9]{64}$/.test(eventId))throw bad('USAGE_INVALID','撤销目标无效');
     return serial(async()=>{
-      const guard=watch((file,oldPath)=>touchesLedger(context,file,oldPath));
+      const folder=folderFor(context);
+      const guard=watch((file,oldPath)=>touchesLedger(folder,file,oldPath));
       const guarded={...options,isCurrent:()=>{check(options);guard.check();return true;}};
       try {
       check(options);const ledger=await loadUsage({context},options),target=ledger.events.find(event=>event.eventId===eventId);

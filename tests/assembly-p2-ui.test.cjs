@@ -114,11 +114,43 @@ async function browserCases(sources,css) {
     f.view.add(f.view.index.items[0]);const plan=JSON.parse(JSON.stringify(f.view.plan)),context={classId:'甲班',courseId:'数学'};
     const candidate=await f.usage.preparePlanUsage({plan,context,action:'taught'});const recorded=await f.usage.recordPlanUsage(candidate,{actionId:'one-class-use'});
     f.view.plan=core.createPlan();f.view.usageFilter={...context,mode:'unused',days:30};await f.view.refreshUsage();
-    ok(f.view.results.querySelectorAll('[data-source-path]').length===2,'recently used question remains');
+    const visible=[...f.view.results.querySelectorAll('[data-source-path]')].map(row=>row.dataset.sourcePath).sort();
+    ok(visible.join(',')==='题库/Q2.md,题库/Q3.md','recently used question remains');
     f.view.selectionCount='3';f.view.drawSelection();ok(f.view.selection.items.length===2&&!f.view.selection.items.some(x=>x.id==='Q1'),'draw ignored usage filter');
+    ok(f.view.selection.items.map(item=>item.path).sort().join(',')===visible.join(','),'draw and browse disagree');
     f.view.usageFilter.classId='乙班';await f.view.refreshUsage();ok(f.view.results.querySelectorAll('[data-source-path]').length===3,'class scope leaked');
     await f.usage.revokeUsage(recorded.event.eventId,{actionId:'undo-use',context});
     f.view.usageFilter.classId='甲班';await f.view.refreshUsage();ok(f.view.results.querySelectorAll('[data-source-path]').length===3,'revoke did not restore question');
+  });
+  await check('usage controls expose the applicable days, active scope and empty-result recovery',async f=>{
+    const {view}=f,field=key=>view.root.querySelector('[data-usage-field="'+key+'"]');
+    const mode=field('mode'),days=field('days'),chip=()=>view.activeFilters.querySelector('[data-filter-key="usage"]');
+    ok(days.disabled&&days.parentElement.hidden&&!chip(),'unrestricted use shows a day constraint');
+    change(field('classId'),'甲班');change(field('courseId'),'数学');change(mode,'unused');
+    await until(()=>view.usageState==='ready','ledger did not load');
+    ok(!days.disabled&&!days.parentElement.hidden,'unused mode cannot edit the window');
+    change(days,7);await until(()=>view.usageState==='ready','updated window did not load');
+    ok(chip().textContent.includes('7 天')&&chip().textContent.includes('甲班／数学'),'current usage filter is missing its scope or window');
+    view.filters.query='Q1';view.renderResults();chip().click();await tick();
+    ok(!chip()&&mode.value==='all'&&days.disabled&&view.filters.query==='Q1'&&view.results.querySelectorAll('[data-source-path]').length===1,'removing usage cleared the query or left the days enabled');
+    ok(view.usageFilter.days===7&&view.usageFilter.classId==='甲班'&&view.usageFilter.courseId==='数学','removing usage discarded the saved context');
+    delete view.filters.query;change(mode,'taught-not-assigned');await until(()=>view.usageState==='ready','taught ledger did not load');
+    ok(days.disabled&&days.parentElement.hidden&&!chip().textContent.includes('7 天'),'taught mode presents an unused date window');
+    ok(!view.results.querySelector('[data-source-path]')&&button(view.results,'清除筛选'),'no exit from usage-only empty results');
+    button(view.results,'清除筛选').click();await tick();
+    ok(!chip()&&view.results.querySelectorAll('[data-source-path]').length===3,'clearing the empty result list did not restore the questions');
+  });
+  await check('unavailable ledger can be dismissed without losing the content filters',async f=>{
+    const {view}=f;
+    change(view.root.querySelector('[data-usage-field="classId"]'),'甲班');
+    await until(()=>view.usageState==='ready','ledger did not load');
+    f.usage.loadUsage=async()=>{throw Error('账本损坏');};
+    view.filters.query='Q2';
+    change(view.root.querySelector('[data-usage-field="mode"]'),'unused');
+    await until(()=>view.usageState==='error','broken ledger did not report error');
+    ok(view.results.textContent.includes('账本损坏')&&view.activeFilters.querySelector('[data-filter-key="usage"]'),'active condition is missing from the failed ledger state');
+    button(view.results,'清除使用条件').click();await tick();
+    ok(view.usageFilter.mode==='all'&&view.filters.query==='Q2'&&view.results.querySelector('[data-source-path]')?.dataset.sourcePath==='题库/Q2.md','clearing the failed ledger lost the content filter');
   });
   await check('a new usage event after drawing is rechecked before adding candidates',async f=>{
     const context={classId:'甲',courseId:''};f.view.usageFilter={...context,mode:'unused',days:30};await f.view.refreshUsage();f.view.selectionCount='3';f.view.drawSelection();
@@ -145,6 +177,6 @@ test('P2 real service and view integration in Chromium',{skip:!chrome&&!process.
     const html='<!doctype html><body><script>'+script.replace(/<\/script/gi,'<\\/script')+'</script>';
     server=http.createServer((req,res)=>{if(req.method==='POST'){const chunks=[];req.on('data',c=>chunks.push(c));req.on('end',()=>res.end(crypto.createHash('sha256').update(Buffer.concat(chunks)).digest('hex')));}else{res.setHeader('Content-Type','text/html; charset=utf-8');res.end(html);}});
     await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const result=await runChromeDocument(chrome,null,path.join(dir,'profile'),{url:'http://127.0.0.1:'+server.address().port});
-    assert.deepEqual(result.filter(row=>!row.ok),[]);assert.equal(result.length,8);
+    assert.deepEqual(result.filter(row=>!row.ok),[]);assert.equal(result.length,10);
   }finally{await new Promise(resolve=>server?server.close(resolve):resolve());fs.rmSync(dir,{recursive:true,force:true,maxRetries:20,retryDelay:100});}
 });

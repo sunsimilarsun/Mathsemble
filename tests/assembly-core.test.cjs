@@ -95,6 +95,21 @@ test('knowledge filters resolve against the supplied index subset and combine mu
   assert.deepEqual(filtered(usedOnly,['id:K1','id:K2']),['Q2']);
 });
 
+test('knowledge option equivalence includes literal matching as well as the resolved note',()=>{
+  const index=core.buildIndex([
+    knowledge('甲/说明.md','K1'),
+    question('题库/引用.md','Q1',{knowledge_nodes:['[[K1]]']}),
+    question('题库/标签.md','Q2',{knowledge_nodes:['k1']})
+  ]);
+  const resolve=core.createKnowledgeFilterResolver(index.items);
+  assert.deepEqual(resolve('id:K1'),resolve('K1'));
+  assert.deepEqual(resolve('[[K1]]'),resolve('[[K1#条目|另名]]'));
+  assert.notDeepEqual(resolve('K1'),resolve('[[K1]]'));
+  const ids=knowledge=>core.filterItems(index,{kind:'question',knowledge}).map(item=>item.id);
+  assert.deepEqual(ids('id:K1'),['Q1']);
+  assert.deepEqual(ids('[[K1#条目|另名]]'),['Q1','Q2']);
+});
+
 test('metadata filters skip question bodies until the user supplies search terms',()=>{
   const index=core.buildIndex([knowledge(),question()]);
   let reads=0;
