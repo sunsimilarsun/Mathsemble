@@ -38,7 +38,7 @@ async function browserCases(sources){
   const settle=async modal=>until(()=>!modal.busy,'UI operation did not settle');
 
   await check('diagnostics use the real service, expose omitted metadata cards and open the original note',async()=>{
-    const f=await fixture({'题库/missing.md':'---\n{"subject":"数学"}\n---\n待核题干'});await click(f.modal.contentEl,'扫描当前题库');await settle(f.modal);
+    const f=await fixture({'题库/missing.md':'---\n{"subject":"数学"}\n---\n待核题干'});await click(f.modal.contentEl,'只读扫描当前题库');await settle(f.modal);
     ok(f.modal.diagnosticList.textContent.includes('question_type')&&f.modal.diagnosticList.textContent.includes('缺少元信息：id'),'unindexed metadata problems absent');
     await click(f.modal.diagnosticList,'打开原文');await settle(f.modal);ok(f.opened[0]==='题库/missing.md','diagnostic did not open real source');ok(!f.writes.length,'diagnostic wrote files');
   });
@@ -53,22 +53,33 @@ async function browserCases(sources){
     ok(f.modal.batch.issues.some(i=>i.code==='id-conflict'),'actual service conflict missing');f.modal.confirm.click();ok(f.modal.commitButton.disabled,'conflicting batch can be committed');f.modal.commitButton.click();await pause();ok(f.calls.commit===0&&!f.nodes.has('导入题库/incoming.md'),'conflict bypassed confirmation gate');
   });
   await check('current-plan packaging stages into another empty Vault and preserves a resolvable imported plan',async()=>{
-    const source=await fixture({'题库/A.md':question('A','![图](../assets/a.png)'),'assets/a.png':new Uint8Array([0,255,1])});await click(source.modal.contentEl,'材料包');await click(source.modal.contentEl,'封装当前编排');await settle(source.modal);
+    const source=await fixture({'题库/A.md':question('A','![图](../assets/a.png)'),'assets/a.png':new Uint8Array([0,255,1])});await click(source.modal.contentEl,'教师材料包');await click(source.modal.contentEl,'封装当前编排');await settle(source.modal);
     ok(source.calls.pack===1&&source.modal.packageText.value,'package button did not capture current plan');const value=JSON.parse(source.modal.packageText.value);ok(value.files.length===3,'source/image/plan package incomplete');
-    const target=await fixture();await click(target.modal.contentEl,'材料包');target.modal.packageText.value=source.modal.packageText.value;await click(target.modal.contentEl,'将此材料包暂存待入库');await settle(target.modal);
+    const target=await fixture();await click(target.modal.contentEl,'教师材料包');target.modal.packageText.value=source.modal.packageText.value;await click(target.modal.contentEl,'将此材料包暂存待入库');await settle(target.modal);
     ok(target.modal.activePanel==='batch'&&target.modal.batch&&!target.nodes.has('导入题库/题库/A.md'),'package staging skipped review');target.modal.confirm.click();await click(target.modal.contentEl,'确认入库');await settle(target.modal);
     ok(target.nodes.has('导入题库/题库/A.md')&&target.nodes.has('导入题库/assets/a.png'),'package commit lost a source or image');
     const planFile=target.modal.batch.files.find(f=>f.kind==='plan'),plan=JSON.parse(target.nodes.get(planFile.targetPath).bytes.toString()),index=await target.assembly.scan({questionRoots:['导入题库/题库'],knowledgeRoots:[],recursive:true});ok(core.resolvePlan(plan,index).issues.length===0,'imported plan references were not remapped');
   });
+  await check('failed repackaging removes the previous generated output',async()=>{
+    const f=await fixture({'题库/A.md':question('A')});
+    await click(f.modal.contentEl,'教师材料包');
+    ok(f.modal.downloadButton.disabled,'empty package allowed download');
+    await click(f.modal.contentEl,'封装当前编排');await settle(f.modal);
+    ok(f.modal.packageText.value&&!f.modal.downloadButton.disabled,'successful packaging did not enable download');
+    f.service.exportTransfer=async()=>{throw Error('synthetic failure');};
+    await click(f.modal.contentEl,'封装当前编排');await settle(f.modal);
+    ok(!f.modal.transfer&&!f.modal.packageText.value&&f.modal.downloadButton.disabled,'failed retry left a stale package available');
+    ok(f.modal.packageSummary.textContent.includes('未生成'),'failed retry lacks an explanation');
+  });
   await check('unknown schema stays staged as original evidence with submission disabled',async()=>{
-    const f=await fixture();await click(f.modal.contentEl,'材料包');f.modal.packageText.value='{"schemaVersion":99,"format":"mathsemble-transfer-v1"}';await click(f.modal.contentEl,'将此材料包暂存待入库');await settle(f.modal);
+    const f=await fixture();await click(f.modal.contentEl,'教师材料包');f.modal.packageText.value='{"schemaVersion":99,"format":"mathsemble-transfer-v1"}';await click(f.modal.contentEl,'将此材料包暂存待入库');await settle(f.modal);
     ok(f.modal.batch.status==='blocked'&&f.nodes.has(f.modal.batch.originals[0].stagePath),'unknown schema original was not retained');f.modal.confirm.click();ok(f.modal.commitButton.disabled&&f.modal.batchSummary.textContent.includes('不支持'),'unknown schema can be committed or is unexplained');
   });
   await check('switching panels and closing abort operations and prevent late result publication',async()=>{
     for(const close of [false,true]){
       const f=await fixture(),gate=deferred(),actual=f.service.diagnose;let options;
-      f.service.diagnose=async o=>{options=o;const report=await actual(o);await gate.promise;return report;};await click(f.modal.contentEl,'扫描当前题库');await until(()=>!!options,'diagnosis did not start');
-      if(close)f.modal.close();else await click(f.modal.contentEl,'材料包');ok(options.signal.aborted,'navigation/close did not abort signal');gate.resolve();await settle(f.modal);
+      f.service.diagnose=async o=>{options=o;const report=await actual(o);await gate.promise;return report;};await click(f.modal.contentEl,'只读扫描当前题库');await until(()=>!!options,'diagnosis did not start');
+      if(close)f.modal.close();else await click(f.modal.contentEl,'教师材料包');ok(options.signal.aborted,'navigation/close did not abort signal');gate.resolve();await settle(f.modal);
       ok(!f.modal.diagnosticList.childElementCount,'late diagnosis published stale results');if(close)ok(!f.modal.contentEl.childElementCount,'close revived modal content');else ok(f.modal.activePanel==='transfer'&&!f.modal.panels.transfer.hidden,'late operation changed selected panel');
     }
   });

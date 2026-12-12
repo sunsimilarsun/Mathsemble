@@ -53,6 +53,7 @@ test('single and dual PDF export methods both complete when their first mkdir op
   const vault=competingVault(new Error('Folder already exists.')),failures=[];
   const create=(basename)=>({app:{vault},plugin:{manifest:{version:'0.2.4'}},file:{basename},markdown:'题干',
     sourceScope:{path:basename+'.md'},sourceSnapshot:{},sourceRevision:0,exam:null,renderWarnings:[],
+    mode:'student',editionLabel:PreviewModal.prototype.editionLabel,
     status:{setText(){}},beginExport(kind){return {kind,mode:'student',controller:new AbortController(),artifacts:new Map(),
       record:{recordArtifact(){}},mediaSession:{manifest:()=>({resources:[],omissions:[],warnings:[]})}};},
     // This fixture isolates the competing ExamExports mkdir. Evidence storage
@@ -69,6 +70,10 @@ test('single and dual PDF export methods both complete when their first mkdir op
   const [,report]=await Promise.all([PreviewModal.prototype.exportPdf.call(single),PreviewModal.prototype.exportBothPdf.call(dual)]);
   assert.deepEqual(failures,[]);assert.equal(vault.arrivals,2);assert.equal(vault.files.size,3);
   assert.ok(single.lastSavedPdfPath);assert.equal(report.outcome,'complete');
+  const receipt=single.lastDualExportReport;
+  assert.equal(receipt.items.length,1);assert.equal(receipt.items[0].state,'saved');
+  assert.equal(receipt.items[0].savedPath,single.lastSavedPdfPath);
+  assert.equal(receipt.items[0].label,'学生版');assert.ok(receipt.finishedAt);
   assert.equal(report.items.every(item=>item.state==='saved'),true);
   assert.deepEqual(single.recordedArtifacts.map(item=>item.state),['saved']);
   assert.deepEqual(dual.recordedArtifacts.map(item=>item.state),['saved','saved']);

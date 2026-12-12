@@ -75,7 +75,7 @@ module.exports = function createFamilyModal({Modal,Component,core,service,render
         const item=wrapper.index.items.find(value=>value.path===candidate.path&&(value.id||'')===(candidate.id||'')&&value.fingerprint===candidate.fingerprint);if(!item)continue;
         const card=this.el('article',this.results,undefined,'mwb-family-candidate');card.dataset.candidateKey=candidate.key;
         this.el('h3',card,item.title);this.el('p',card,'替换为：'+this.metadata(item));this.el('p',card,item.path,'mwb-assembly-muted');
-        this.button(card,'选用此题',()=>this.apply(candidate.key));
+        this.view.reviewReplacement(this,card,candidate,old,item);
         const content=this.el('div',card,'正在加载题目…','mwb-typography mwb-family-question');scope.queue.push({item,content});
       }
       this.pump(scope);if(candidates.length>this.visible)this.button(this.results,'再显示 30 道',()=>{this.visible+=30;this.renderCandidates();});this.updateBusy();

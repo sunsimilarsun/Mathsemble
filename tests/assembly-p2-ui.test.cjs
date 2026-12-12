@@ -60,8 +60,17 @@ async function browserCases(sources,css) {
     await until(()=>!view.actionBusy&&view.plan.entries[0].score===4.5,'stable part was not committed');
     view.add(view.index.items[1]);
     const before=JSON.stringify(view.plan),writes=f.writes.length;
+    const removeFirst=async()=>{
+      const remove=view.arrangementList.querySelector('[data-arrangement-action="remove"]');
+      remove.closest('details').open=true;
+      remove.click();
+      const confirm=()=>view.arrangementList.querySelector('.mwb-change-review .mod-warning');
+      await until(confirm,'removal did not complete its quota check');
+      ok(JSON.stringify(view.plan)===before,'review changed a scored question before confirmation');
+      confirm().click();await tick();
+    };
     const undo=view.root.querySelector('[data-action="undo-arrangement"]');
-    view.arrangementList.querySelector('[data-arrangement-action="remove"]').click();await tick();
+    await removeFirst();
     ok(view.plan.entries.length===1&&!undo.disabled,'removal did not offer undo');
     undo.click();await tick();
     ok(JSON.stringify(view.plan)===before&&view.dirty,'undo lost earlier edits, position, fragment or score');
@@ -71,7 +80,7 @@ async function browserCases(sources,css) {
     await until(()=>!view.actionBusy&&view.plan.entries[0].score===7,'score edit missing');
     undo.click();await tick();ok(JSON.stringify(view.plan)===before,'undoing score edit lost fragment metadata');
     await view.saveCurrentPlan(true);
-    view.arrangementList.querySelector('[data-arrangement-action="remove"]').click();await tick();await view.saveCurrentPlan();
+    await removeFirst();await view.saveCurrentPlan();
     const persisted=f.nodes.get(view.planPath).content;
     ok(!view.dirty&&JSON.parse(persisted).schemaVersion===3,'saving after removing the last scored entry left a phantom edit');
     undo.click();await tick();

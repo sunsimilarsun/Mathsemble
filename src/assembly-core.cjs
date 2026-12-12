@@ -599,7 +599,7 @@ function resolvePlan(plan,index) {
   return {entries,issues};
 }
 
-module.exports={questionTypeLabels,buildIndex,filterItems,selectQuestions,addSelectedQuestions,createPlan,addItem,addSection,removeEntry,moveEntry,getSections,moveSection,updateEntry,
+module.exports={questionTypeLabels,buildIndex,filterItems,eligibleQuestions,selectQuestions,addSelectedQuestions,createPlan,addItem,addSection,removeEntry,moveEntry,getSections,moveSection,updateEntry,
   resolvePlan,validatePlan,defaultCourse,defaultOutputSettings,validateCourse,validateOutputSettings,
   TEACHING_STAGES,normalizeTeachingStages,normalizeRole,normalizeFamilyMetadata,familyGroups,parseKnowledgeRef,fingerprint,
   splitFrontmatter:fragments.splitFrontmatter,

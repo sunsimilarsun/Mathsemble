@@ -53,7 +53,8 @@ async function browserCases(sources) {
     }else plan=core.addItem(base,index.items[0]);
     file('题库/B.md',question('B'));file('题库/C.md',question('C',{type:'fill_blank',difficulty:4}));file('题库/D.md',question('D',{family:'另一族'}));
     for(let i=0;i<extra;i++)file('题库/X'+i+'.md',question('X'+i));index=await service.scan();
-    const view={plan,settings:clone(stored.assemblySettings),filters:clone(filters),index,closed:false,actionBusy:false,scanBusy:false,
+    const {reviewReplacement,hasSource}=createView({ItemView,Component,core,service}).prototype;
+    const view={reviewReplacement,hasSource,plan,settings:clone(stored.assemblySettings),filters:clone(filters),index,closed:false,actionBusy:false,scanBusy:false,
       pendingBlueprintRun:mode==='pending'?run:null,populateFilters(){},renderTree(){},setPlan(value,_label,run){this.plan=value;this.pendingBlueprintRun=run;this.dirty=true;},setStatus(text){this.status=text;}};
     const calls={list:[],load:[],prepare:[],apply:[],find:[]},control={listGate:null,prepareGate:null,findGate:null,applyGate:null,applyResultReady:false},original={};
     for(const [key,method]of [['list','listMatchingBlueprintRuns'],['load','loadBlueprintRun'],['find','findSimilarQuestions'],['prepare','prepareSimilarityReplacement'],['apply','applySimilarityReplacement']]){
@@ -81,8 +82,21 @@ async function browserCases(sources) {
     ok(chooseCard(f,'B')&&chooseCard(f,'D'),'cross-family knowledge candidates missing');
     ok(cards(f).every(card=>card.querySelector('.mwb-similarity-reasons')?.textContent.includes('匹配依据')),'candidate explanations missing');
     ok(chooseCard(f,'C').querySelector('.mwb-similarity-difficulty').textContent.includes('高 2 级'),'difficulty difference missing');
-    ok(!button(f.modal.results,'选用此题'),'read-only browsing exposed replacement');
+    ok(!f.modal.results.querySelector('.mwb-review-open'),'read-only browsing exposed replacement');
     eq(f.view.plan,before,'browse changed plan');ok(!f.writes.length,'browse wrote content');
+  });
+
+  await check('append rechecks the live source before accepting a similar question',async()=>{
+    const f=await fixture({browse:true}),before=clone(f.view.plan);
+    let added=null;
+    f.view.add=(item,origin)=>{added={item,origin};return true;};
+    const add=chooseCard(f,'B').querySelector('.mwb-similarity-append');
+    ok(add&&!add.disabled,'no append control in browse mode');
+    f.nodes.get('题库/B.md').content+=' changed';
+    add.click();await until(()=>f.calls.find.length===2&&!f.modal.busy,'source was not checked again');
+    ok(!added&&!f.modal.candidate&&!f.modal.closed,'stale result was appended');
+    eq(f.view.plan,before,'stale append changed plan');
+    ok(!f.writes.length,'append wrote content');
   });
 
   await check('mode change invalidates old wrappers and preview owners before recomputing the new relation',async()=>{

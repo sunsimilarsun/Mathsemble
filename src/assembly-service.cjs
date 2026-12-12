@@ -39,10 +39,15 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
   }
   // Both settings screens share data.json. Merge the latest data inside the
   // same write queue so either screen can be edited while the other is open.
-  function savePreference(key,value) {
+  function savePreference(key,value,...expected) {
     const task = saveQueue.catch(() => {}).then(async () => {
       const data = await plugin.loadData();
-      await plugin.saveData({...data,[key]:value});
+      // Check the raw snapshot inside the shared queue, including an absent preference.
+      if (expected.length && JSON.stringify(data?.[key])!==JSON.stringify(expected[0]))
+        throw new Error('显示设置已在别处变化。请重新载入插件后核对。');
+      const updated={...data};
+      if(value===undefined)delete updated[key];else updated[key]=value;
+      await plugin.saveData(updated);
     });
     saveQueue = task;
     return task;
@@ -1042,7 +1047,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       return {plan:next,index,...(run?{run}:{})};
     } finally {guard?.dispose();io.close();}
   }
-  return {loadSettings,saveSettings,saveEmbeddedCardDisplay:value=>savePreference('embeddedCardDisplay',value),beginSourceCheck,scan,browseIndex,disposeBrowseIndex,flushBrowseStore:()=>storeQueue,listPlans,createPlanSession,savePlan,loadPlan,compile,exportMarkdown,preview,openSource,
+  return {loadSettings,saveSettings,saveEmbeddedCardDisplay:(value,...expected)=>savePreference('embeddedCardDisplay',value,...expected),beginSourceCheck,scan,browseIndex,disposeBrowseIndex,flushBrowseStore:()=>storeQueue,listPlans,createPlanSession,savePlan,loadPlan,compile,exportMarkdown,preview,openSource,
     listBlueprints,listBlueprintRuns,createBlueprintSession,saveBlueprint,loadBlueprint,generateBlueprintCandidate,applyBlueprintCandidate,
     replaceBlueprintCandidate,updateBlueprintLocks,validateBlueprintRun,saveBlueprintRun,loadBlueprintRun,verifyBlueprintRun,
     listMatchingBlueprintRuns,prepareFamilyReplacement,applyFamilyReplacement,findSimilarQuestions,

@@ -459,6 +459,11 @@ test('opening a saved PDF checks vault file identity and uses system default vie
   await assert.rejects(ctx.mwbOpenExportedPdf(app,'../secrets.pdf',shell),/仅支持打开/);
   await assert.rejects(ctx.mwbOpenExportedPdf(app,'ExamExports/missing.pdf',shell),/不存在/);
   await assert.rejects(ctx.mwbOpenExportedPdf(app,'ExamExports/valid.pdf',{openPath:async()=> 'No PDF reader'}),/No PDF reader/);
+  const revealed=[],finder={showItemInFolder:full=>revealed.push(full)};
+  await ctx.mwbOpenExportedPdf(app,'ExamExports/valid.pdf',finder,true);
+  await assert.rejects(ctx.mwbOpenExportedPdf(app,'ExamExports/missing.pdf',finder,true),/不存在/);
+  await assert.rejects(ctx.mwbOpenExportedPdf(app,'ExamExports/../other.pdf',finder,true),/仅支持打开/);
+  assert.deepEqual(revealed,opened,'reveal must use the same validated path as open');
   assert.equal(opened.length,1,'invalid files must never invoke the OS opener');
 });
 test('A4 preview maintains source geometry and PDF export path independently',()=>{
@@ -471,7 +476,8 @@ test('A4 preview maintains source geometry and PDF export path independently',()
   assert.match(js,/this\.page\.classList\.remove\('mwb-preview-source'\)/);
   assert.match(js,/return await exportHtml\(this\.rendered, title, typographyCss, this\.rendered\.ownerDocument \|\| document/);
   assert.match(js,/this\.lastSavedPdfPath = savedPath;/);
-  assert.match(js,/openPdfButton\.onclick = async/);
+  assert.match(js,/button\.onclick=async\(\)=>\{[^}]*await openExportedPdf\(this\.app,item\.savedPath,null,reveal\)/);
+  assert.match(js,/shell\.showItemInFolder\(fullPath\)/);
   const css=fs.readFileSync(path.resolve(__dirname,'../styles.css'),'utf8');
   assert.match(css,/\.mwb-modal \.mwb-preview-pages \.mwb-paper \{/);
   assert.match(css,/\.mwb-modal \.mwb-preview-pages \.mwb-paper-footer \{/);

@@ -89,6 +89,14 @@ test('conditional selection UI keeps review separate from atomic insertion and r
  const first=view.selection.items[0];
  button(view.selectionRows,'1. '+first.title).click();await pause();
  check(view.preview.textContent.includes(first.markdown),'candidate can be previewed before inclusion');
+ const orderBeforeClear=view.selection.items.map(x=>x.id).join();
+ await click(view.left,'清除筛选');
+ check(!view.selection&&!view.selectedItem,'clearing filters should also leave the candidate preview');
+ const recover=view.activeFilters.querySelector('.mwb-recover-results');
+ check(recover&&document.activeElement===recover,'recovery is not reachable from the keyboard');
+ recover.click();await pause();await pause();
+ check(view.selection?.items.map(x=>x.id).join()===orderBeforeClear,'recovery redrew the candidates');
+ check(view.selectedItem?.id===first.id&&view.plan.entries.length===0,'recovery must restore preview without editing the plan');
  await click(view.preview,'收起预览');
  check(view.selection.items.length===3,'returning from candidate preview preserves the review batch');
  await click(view.selectionPanel,'移出候选');
@@ -112,6 +120,12 @@ test('conditional selection UI keeps review separate from atomic insertion and r
  check(!view.selection,'select filters invalidate candidates');
  view.drawSelection();await click(view.left,'清除筛选');
  check(!view.selection,'clear filters invalidates candidates');
+ const staleSource=records.find(record=>record.metadata.id==='Q4'),beforeRecovery=JSON.stringify(view.plan);
+ staleSource.markdown+=' changed';
+ await view.recoverResults();
+ check(!view.selection&&JSON.stringify(view.plan)===beforeRecovery,'a changed candidate was restored or added');
+ check(view.selectionNotice.includes('未恢复旧候选'),'stale recovery needs an explicit explanation');
+ await click(view.left,'清除筛选');
  view.drawSelection();await click(view.tabs,'知识');
  check(!view.selection&&view.selectionPanel.hidden,'knowledge tab cannot apply old question candidates');
  await click(view.tree,'关联题');

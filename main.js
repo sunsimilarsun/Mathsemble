@@ -5083,7 +5083,7 @@ const OUTPUT_DIR = 'ExamExports';
 
 // Open only a PDF previously created in this plugin's export directory.
 // Never construct a file:// URL or run a shell command with Markdown content.
-async function openExportedPdf(app, vaultPath, desktopShell = null) {
+async function openExportedPdf(app, vaultPath, desktopShell = null, reveal = false) {
   if (typeof vaultPath !== 'string' || !vaultPath.startsWith(OUTPUT_DIR + '/') ||
       !/\.pdf$/i.test(vaultPath) || vaultPath.includes('..') || vaultPath.includes('\\')) {
     throw new Error('仅支持打开 Mathsemble 已保存的 PDF 文件');
@@ -5095,6 +5095,10 @@ async function openExportedPdf(app, vaultPath, desktopShell = null) {
   }
   const fullPath = app.vault.adapter.getFullPath(vaultPath);
   const shell = desktopShell || require('electron').shell;
+  if (reveal) {
+    if (!shell?.showItemInFolder) throw new Error('无法在文件夹中定位 PDF');
+    return shell.showItemInFolder(fullPath);
+  }
   if (!shell || typeof shell.openPath !== 'function') throw new Error('无法使用系统 PDF 阅读器');
   const failure = await shell.openPath(fullPath);
   if (failure) throw new Error('系统无法打开 PDF：' + failure);
@@ -5294,32 +5298,109 @@ function mwbWatchEmbeddedCards(view, app, prefs) {
   };
 }
 
+function mwbDisplayEdits(raw, value) {
+  // Preserve unrecognized fields on compatible objects, including future per-mode choices.
+  const object=x=>!!x&&typeof x==='object'&&!Array.isArray(x);
+  const modes=['reading','student','teacher'],fields=new Set(META_FIELDS.map(f=>f.key));
+  const source=object(raw)?raw:{},selections=object(source.metaSelections)?source.metaSelections:{};
+  const legacy=raw!==undefined&&(!object(raw)||
+    Object.keys(source).some(k=>!['showTitle','showFilename','metaSelections'].includes(k))||
+    ['showTitle','showFilename'].some(k=>Object.hasOwn(source,k)&&typeof source[k]!=='boolean')||
+    (Object.hasOwn(source,'metaSelections')&&!object(source.metaSelections))||
+    Object.entries(selections).some(([mode,row])=>!modes.includes(mode)||!Array.isArray(row)||row.some(k=>!fields.has(k))));
+  if(!value)return legacy;
+  const before=mwbEmbeddedCardDisplay(raw),next={...source};
+  for(const k of ['showTitle','showFilename'])if(value[k]!==before[k])next[k]=value[k];
+  for(const mode of modes){
+    const keys=value.metaSelections[mode];
+    if(JSON.stringify(keys)===JSON.stringify(before.metaSelections[mode]))continue;
+    const extra=Array.isArray(selections[mode])?selections[mode].filter(k=>!fields.has(k)):[];
+    next.metaSelections={...(object(next.metaSelections)?next.metaSelections:{}),[mode]:[...keys,...extra]};
+  }
+  return next;
+}
 function mwbEmbeddedSettingsTab(plugin, save) {
   return new class extends PluginSettingTab {
     display() {
       const root = this.containerEl;
       root.empty();
       root.createEl('h2',{text:'讲义中的嵌入题卡'});
-      const controls = root.createEl('fieldset',{cls:'mwb-embedded-preferences'});
-      const toggle = (parent, name, value, change) => {
-        const box = parent.createEl('input',{type:'checkbox', attr:{'aria-label':name}});
-        box.checked = value;
-        box.onchange = async () => {
-          const next = mwbEmbeddedCardDisplay(plugin.embeddedCardDisplay);
-          change(next, box.checked);
-          controls.disabled = true;
-          try { await save(next); }
-          catch (error) { box.checked = !box.checked; new Notice('嵌入题卡设置保存失败：' + error.message); }
-          finally { controls.disabled = false; }
+      const opening=plugin.rawEmbeddedDisplay,stamp=value=>JSON.stringify(value);
+      root.createEl('p',{cls:'mwb-prefs-caption',text:'这里设置嵌入题卡的默认显示。修改会自动保存。A4 窗口的临时调整只用于本次输出。'});
+      const warning=root.createEl('p',{cls:'mwb-prefs-warning',text:'检测到旧格式或未识别的显示字段，已按兼容值预览。打开本页不会写入。修改后可在离开本页前还原。'});
+      const panel=root.createEl('section',{cls:'mwb-prefs-panel'});
+      const controls = root.createEl('fieldset',{cls:'mwb-embedded-preferences mwb-prefs-matrix'});
+      const modes = [['reading','阅读与实时预览'],['student','A4 学生版'],['teacher','A4 教师版']];
+      const actions=panel.createEl('div',{cls:'mwb-prefs-actions'});
+      const button=(label,fn)=>{const b=actions.createEl('button',{text:label});b.type='button';b.onclick=fn;return b;};
+      const reset=button('恢复默认显示',()=>confirmReset(true));
+      const revert=button('还原本次修改',()=>persist(opening,revert,'已还原打开本页时的显示设置。'));
+      const cancel=button('取消',()=>confirmReset(false));
+      const confirm=button('确认恢复默认',()=>{
+        if(confirm.hidden||busy)return;
+        confirmReset(false);void persist(mwbDisplayEdits(plugin.rawEmbeddedDisplay,mwbEmbeddedCardDisplay()),reset,'已恢复默认显示。仍可还原本次修改。');
+      });
+      const message=panel.createEl('div',{cls:'mwb-prefs-message',text:'只修改显示方式，题卡和方案保持原样。'});
+      message.setAttribute('role','status');
+      const sample=panel.createEl('div',{cls:'mwb-prefs-sample'});
+      sample.setAttribute('aria-label','同一道例题在三个视图中的题卡字段');
+      const rows=modes.map(([key,label])=>{
+        const row=sample.createEl('div');row.createEl('strong',{text:label});
+        const output=row.createEl('span');output.dataset.example=key;return [key,output];
+      });
+      const demo={id:'示例 01',difficulty:3,source:'随堂练习',knowledge_nodes:['古典概型'],methods:['枚举'],role:'example',teaching_tier:'基础',question_type:'choice'};
+      let busy=false;
+      const update=()=>{
+        const prefs=plugin.embeddedCardDisplay;
+        warning.hidden=!mwbDisplayEdits(plugin.rawEmbeddedDisplay);
+        for(const [key,el] of rows){
+          const meta=formatMeta(demo,prefs.metaSelections[key]).map(f=>f.value).join('，');
+          el.textContent=(meta?'（'+meta+'）':'')+'掷一枚骰子，出现偶数的概率是？';
+        }
+        reset.disabled=busy||stamp(prefs)===stamp(mwbEmbeddedCardDisplay());
+        revert.disabled=busy||stamp(opening)===stamp(plugin.rawEmbeddedDisplay);
+        controls.disabled=busy||!confirm.hidden;
+        confirm.disabled=cancel.disabled=confirm.hidden||busy;
+        for(const [box,get] of boxes)box.checked=get(prefs);
+      };
+      const confirmReset=show=>{
+        reset.hidden=revert.hidden=show;cancel.hidden=confirm.hidden=!show;
+        message.classList.remove('is-error');
+        message.textContent=show?'将显示文件名与五级标题，三种视图都不附加题卡字段。':'已取消恢复默认。';
+        update();(show?cancel:reset).focus();
+      };
+      cancel.hidden=confirm.hidden=true;
+      actions.addEventListener('keydown',event=>{
+        if(event.key==='Escape'&&!confirm.hidden){event.preventDefault();event.stopPropagation();confirmReset(false);}
+      });
+      const persist=async(raw,focus,text)=>{
+        if(busy)return;
+        busy=true;controls.disabled=reset.disabled=revert.disabled=true;
+        message.classList.remove('is-error');message.textContent='正在保存显示设置…';
+        try {await save(raw);message.textContent=text;}
+        catch(error){message.classList.add('is-error');message.textContent='未保存本次修改。'+(error?.message||String(error));}
+        finally{
+          busy=false;update();
+          if(focus.isConnected&&focus.ownerDocument.activeElement===focus.ownerDocument.body)
+            (focus.disabled?(revert.disabled?controls.querySelector('input'):revert):focus)?.focus({preventScroll:true});
+        }
+      };
+      const boxes=new Map();
+      const toggle=(parent,name,get,change)=>{
+        const box=parent.createEl('input',{type:'checkbox',attr:{'aria-label':name}});
+        boxes.set(box,get);
+        box.onchange=()=>{
+          const next=mwbEmbeddedCardDisplay(plugin.embeddedCardDisplay);
+          change(next,box.checked);
+          void persist(mwbDisplayEdits(plugin.rawEmbeddedDisplay,next),box,'已保存。可在离开本页前还原本次修改。');
         };
       };
       for (const [key,name] of [['showFilename','显示嵌入框顶部的题卡文件名'],['showTitle','显示嵌入题卡的五级标题']]) {
         const label = controls.createEl('label');
-        toggle(label,name,plugin.embeddedCardDisplay[key],(next,on) => { next[key] = on; });
+        toggle(label,name,prefs=>prefs[key],(next,on) => { next[key] = on; });
         label.appendText(' ' + name);
       }
-      controls.createEl('p',{text:'文件名开关用于阅读与实时预览。下表可为各视图选择题卡字段，A4 窗口可临时调整本次输出。'});
-      const modes = [['reading','阅读与实时预览'],['student','A4 学生版'],['teacher','A4 教师版']];
+      controls.createEl('p',{cls:'mwb-prefs-caption',text:'文件名仅用于阅读与实时预览。下表勾选后会在相应视图附加字段。学生版默认不附加字段。'});
       const table = controls.createEl('table');
       const header = table.createEl('thead').createEl('tr');
       for (const text of ['题卡字段', ...modes.map(([,name])=>name)]) header.createEl('th',{text,attr:{scope:'col'}});
@@ -5328,12 +5409,13 @@ function mwbEmbeddedSettingsTab(plugin, save) {
         const row = body.createEl('tr');
         row.createEl('th',{text:field.label,attr:{scope:'row'}});
         for (const [mode,name] of modes) {
-          toggle(row.createEl('td'),name+'：'+field.label,plugin.embeddedCardDisplay.metaSelections[mode].includes(field.key),(next,on) => {
+          toggle(row.createEl('td'),name+'：'+field.label,prefs=>prefs.metaSelections[mode].includes(field.key),(next,on) => {
             next.metaSelections[mode] = next.metaSelections[mode].filter(key=>key!==field.key);
             if (on) next.metaSelections[mode].push(field.key);
           });
         }
       }
+      update();
     }
   }(plugin.app,plugin);
 }
@@ -6735,7 +6817,7 @@ function resolvePlan(plan,index) {
   return {entries,issues};
 }
 
-module.exports={questionTypeLabels,buildIndex,filterItems,selectQuestions,addSelectedQuestions,createPlan,addItem,addSection,removeEntry,moveEntry,getSections,moveSection,updateEntry,
+module.exports={questionTypeLabels,buildIndex,filterItems,eligibleQuestions,selectQuestions,addSelectedQuestions,createPlan,addItem,addSection,removeEntry,moveEntry,getSections,moveSection,updateEntry,
   resolvePlan,validatePlan,defaultCourse,defaultOutputSettings,validateCourse,validateOutputSettings,
   TEACHING_STAGES,normalizeTeachingStages,normalizeRole,normalizeFamilyMetadata,familyGroups,parseKnowledgeRef,fingerprint,
   splitFrontmatter:fragments.splitFrontmatter,
@@ -8321,10 +8403,15 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
   }
   // Both settings screens share data.json. Merge the latest data inside the
   // same write queue so either screen can be edited while the other is open.
-  function savePreference(key,value) {
+  function savePreference(key,value,...expected) {
     const task = saveQueue.catch(() => {}).then(async () => {
       const data = await plugin.loadData();
-      await plugin.saveData({...data,[key]:value});
+      // Check the raw snapshot inside the shared queue, including an absent preference.
+      if (expected.length && JSON.stringify(data?.[key])!==JSON.stringify(expected[0]))
+        throw new Error('显示设置已在别处变化。请重新载入插件后核对。');
+      const updated={...data};
+      if(value===undefined)delete updated[key];else updated[key]=value;
+      await plugin.saveData(updated);
     });
     saveQueue = task;
     return task;
@@ -9324,7 +9411,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       return {plan:next,index,...(run?{run}:{})};
     } finally {guard?.dispose();io.close();}
   }
-  return {loadSettings,saveSettings,saveEmbeddedCardDisplay:value=>savePreference('embeddedCardDisplay',value),beginSourceCheck,scan,browseIndex,disposeBrowseIndex,flushBrowseStore:()=>storeQueue,listPlans,createPlanSession,savePlan,loadPlan,compile,exportMarkdown,preview,openSource,
+  return {loadSettings,saveSettings,saveEmbeddedCardDisplay:(value,...expected)=>savePreference('embeddedCardDisplay',value,...expected),beginSourceCheck,scan,browseIndex,disposeBrowseIndex,flushBrowseStore:()=>storeQueue,listPlans,createPlanSession,savePlan,loadPlan,compile,exportMarkdown,preview,openSource,
     listBlueprints,listBlueprintRuns,createBlueprintSession,saveBlueprint,loadBlueprint,generateBlueprintCandidate,applyBlueprintCandidate,
     replaceBlueprintCandidate,updateBlueprintLocks,validateBlueprintRun,saveBlueprintRun,loadBlueprintRun,verifyBlueprintRun,
     listMatchingBlueprintRuns,prepareFamilyReplacement,applyFamilyReplacement,findSimilarQuestions,
@@ -9921,13 +10008,13 @@ module.exports=function createLibraryModal({Modal,Notice,service,getPlan}={}) {
       try{return await fn({signal:controller.signal,isCurrent:()=>!this.closed&&this.controller===controller&&!controller.signal.aborted});}
       catch(error){this.message(error.message||String(error),error.name!=='AbortError');}
       finally{if(this.controller===controller)this.controller=null;this.busy=false;if(!this.closed)this.controls();}}
-    controls(){for(const node of this.contentEl.querySelectorAll('input,select,button'))node.disabled=this.busy&&node.dataset.libraryNavigation!=='true';if(this.commitButton)this.commitButton.disabled=this.busy||!this.batch||!this.confirm.checked||this.batch.status==='blocked'||this.batch.issues.some(row=>row.severity==='error');if(this.undoButton)this.undoButton.disabled=this.busy||!this.batch||!this.confirm.checked;}
+    controls(){for(const node of this.contentEl.querySelectorAll('input,select,button,textarea'))node.disabled=this.busy&&node.dataset.libraryNavigation!=='true';if(this.downloadButton)this.downloadButton.disabled=this.busy||!this.packageText.value.trim();if(this.commitButton)this.commitButton.disabled=this.busy||!this.batch||!this.confirm.checked||this.batch.status==='blocked'||this.batch.issues.some(row=>row.severity==='error');if(this.undoButton)this.undoButton.disabled=this.busy||!this.batch||!this.confirm.checked;}
     async onOpen(){this.modalEl.classList.add('mwb-library-modal');this.contentEl.classList.add('mwb-library');this.el('h2',this.contentEl,'题库诊断与待入库');
       this.el('p',this.contentEl,'先核对原件、问题与损耗报告，再确认创建新文件。不会自动合并重复题、改号或覆盖已有材料。');
-      const nav=this.el('div',this.contentEl);this.panels={};for(const [id,label]of [['diagnose','集中诊断'],['batch','待入库批次'],['transfer','材料包']]){const button=this.button(nav,label,async()=>this.show(id));button.dataset.libraryNavigation='true';button.onclick=()=>{if(!this.closed)this.show(id);};const panel=this.el('section',this.contentEl);panel.dataset.libraryPanel=id;this.panels[id]=panel;}
+      const nav=this.el('div',this.contentEl);this.panels={};for(const [id,label]of [['diagnose','集中诊断'],['batch','待入库批次'],['transfer','教师材料包']]){const button=this.button(nav,label,async()=>this.show(id));button.dataset.libraryNavigation='true';button.onclick=()=>{if(!this.closed)this.show(id);};const panel=this.el('section',this.contentEl);panel.dataset.libraryPanel=id;this.panels[id]=panel;}
       this.status=this.el('p',this.contentEl,'选择操作。');this.status.setAttribute('role','status');
-      const diag=this.panels.diagnose;this.button(diag,'扫描当前题库',options=>this.scan(options));this.diagnosticList=this.el('div',diag);
-      const batch=this.panels.batch;this.profile=this.field(batch,'输入 profile','select');for(const [value,label]of [['markdown','Markdown 与本地图片'],['mathsemble-question-json-v1','Mathsemble 结构化 JSON v1'],['mathsemble-transfer-v1','Mathsemble 材料包 v1']])this.el('option',this.profile,label).value=value;
+      const diag=this.panels.diagnose;this.button(diag,'只读扫描当前题库',options=>this.scan(options));this.diagnosticList=this.el('div',diag);
+      const batch=this.panels.batch;this.profile=this.field(batch,'原件格式','select');for(const [value,label]of [['markdown','Markdown 与本地图片'],['mathsemble-question-json-v1','Mathsemble 结构化 JSON v1'],['mathsemble-transfer-v1','Mathsemble 材料包 v1']])this.el('option',this.profile,label).value=value;
       this.el('p',batch,'结构化 JSON v1：{schemaVersion:1,items:[{path,metadata,markdown}],assets?:[{path,base64,sha256?}]}。metadata 原样保留；未映射字段另列报告。未支持 Word／PDF／OCR／QTI。');
       this.inputFiles=this.field(batch,'选择待入库文件');this.inputFiles.type='file';this.inputFiles.multiple=true;
       this.targetRoot=this.field(batch,'源卡目标目录');this.targetRoot.value='导入题库';
@@ -9939,13 +10026,15 @@ module.exports=function createLibraryModal({Modal,Notice,service,getPlan}={}) {
       const transfer=this.panels.transfer;this.el('p',transfer,'导出当前编排所引用源卡、本地图片与方案。含教师答案和隐藏资源，请作为教师私有材料保管。外链、未知依赖及历史旁车内部路径会明确报告；本格式不是 QTI。');
       this.sidecars=this.field(transfer,'另携带旁车路径（每行一个，可留空）','textarea');this.archives=this.field(transfer,'另携带归档目录（每行一个，可留空）','textarea');
       this.button(transfer,'封装当前编排',options=>this.pack(options));this.packageSummary=this.el('div',transfer);this.packageText=this.field(transfer,'材料包 JSON','textarea');this.packageText.rows=10;
-      this.button(transfer,'下载材料包 JSON',()=>this.download());this.button(transfer,'将此材料包暂存待入库',options=>this.stagePackage(options));
+      this.downloadButton=this.button(transfer,'下载材料包 JSON',()=>this.download());
+      this.packageText.addEventListener('input',()=>{this.downloadButton.disabled=this.busy||!this.packageText.value.trim();});
+      this.button(transfer,'将此材料包暂存待入库',options=>this.stagePackage(options));
       this.show('diagnose');await this.action('读取批次列表',options=>this.refresh(options));this.controls();}
     show(id,preserveOperation=false){if(!preserveOperation&&this.activePanel&&this.activePanel!==id)this.controller?.abort();this.activePanel=id;for(const [name,panel]of Object.entries(this.panels))panel.hidden=name!==id;}
     valid(options={}){return !this.closed&&(!options.isCurrent||options.isCurrent());}
     listIssues(parent,issues){const list=this.el('ul',parent);for(const row of issues){const item=this.el('li',list,(row.severity==='error'?'阻断：':'')+row.message+(row.path?' · '+row.path:''));if(row.path?.endsWith('.md'))this.button(item,'打开原文',()=>service.openSource(row.path));}return list;}
     async scan(options){const report=await service.diagnose(options);if(!this.valid(options))return;this.diagnosticList.replaceChildren();this.el('p',this.diagnosticList,report.counts.items+' 份素材，'+report.issues.length+' 项诊断。疑似重复仅为人工核对候选。');this.listIssues(this.diagnosticList,report.issues);this.message('诊断完成，未修改源文。');}
-    async refresh(options={}){const batches=await service.listBatches();if(!this.valid(options))return;const value=this.batchSelect.value;this.batchSelect.replaceChildren();this.el('option',this.batchSelect,'选择批次').value='';for(const batch of batches)this.el('option',this.batchSelect,batch.batchId+' · '+batch.status+' · '+batch.count+' 文件').value=batch.batchId;this.batchSelect.value=this.batch?.batchId||value;}
+    async refresh(options={}){const batches=await service.listBatches();if(!this.valid(options))return;const value=this.batchSelect.value;this.batchSelect.replaceChildren();this.el('option',this.batchSelect,batches.length?'选择批次':'暂无批次，请先暂存原件').value='';for(const batch of batches)this.el('option',this.batchSelect,batch.batchId+' · '+batch.status+' · '+batch.count+' 文件').value=batch.batchId;this.batchSelect.value=this.batch?.batchId||value;}
     async stage(options){if(!this.inputFiles.files.length)throw Error('先选择原件');if([...this.inputFiles.files].reduce((n,file)=>n+file.size,0)>(service.limits?.maxBytes||64*1024*1024)||this.inputFiles.files.length>(service.limits?.maxFiles||2000))throw Error('原件超过文件数量或 64 MiB 字节预算');const files=[];for(const file of this.inputFiles.files){if(!options.isCurrent())throw Object.assign(Error('操作已取消'),{name:'AbortError'});const bytes=new Uint8Array(await file.arrayBuffer());let raw='';for(let i=0;i<bytes.length;i+=32768)raw+=String.fromCharCode(...bytes.subarray(i,i+32768));files.push({path:file.webkitRelativePath||file.name,base64:btoa(raw)});}
       const batch=await service.stageImport({profile:this.profile.value,files,targetRoot:this.targetRoot.value,idMap:this.idMap.value.trim()?JSON.parse(this.idMap.value):{}},options);if(!this.valid(options))return;await this.refresh(options);await this.openBatch(batch.batchId,options);if(this.valid(options))this.message('原件与候选已暂存；尚未进入素材目录。');}
     async openBatch(id,options={}){if(!id)throw Error('先选择批次');const batch=await service.inspectBatch(id,options);if(!this.valid(options))return;this.batch=batch;this.confirm.checked=false;this.show('batch',true);this.batchSummary.replaceChildren();this.el('h3',this.batchSummary,batch.batchId+' · '+batch.status);this.el('p',this.batchSummary,batch.originals.length+' 份原件，'+batch.files.length+' 个候选文件；原件摘要与候选摘要分别保存。');this.listIssues(this.batchSummary,batch.issues);
@@ -9954,7 +10043,22 @@ module.exports=function createLibraryModal({Modal,Notice,service,getPlan}={}) {
       const log=this.el('details',this.batchSummary);this.el('summary',log,'提交与撤销日志');this.el('pre',log,JSON.stringify(batch.commitLog,null,2));this.controls();}
     async commit(options){if(!this.confirm.checked||!this.batch)throw Error('先核对并确认本批材料');const result=await service.commitBatch(this.batch.batchId,{...options,confirmed:true});if(!this.valid(options))return;await this.openBatch(this.batch.batchId,options);if(!this.valid(options))return;this.message(result.status==='complete'?'本批入库完成；仅创建新文件。':'入库未完整完成，请查看冲突／日志；已创建文件保留。',result.status!=='complete');if(result.issues?.length)this.listIssues(this.batchSummary,result.issues);}
     async undo(options){if(!this.confirm.checked||!this.batch)throw Error('先核对并确认撤销');const result=await service.undoBatch(this.batch.batchId,{...options,confirmed:true});if(!this.valid(options))return;await this.openBatch(this.batch.batchId,options);if(!this.valid(options))return;this.message(result.status==='complete'?'已撤销本批确认创建且内容未变的文件；原件与日志保留。':'部分文件无法撤销；已编辑或归属不明的材料未删除。',result.status!=='complete');if(result.issues?.length)this.listIssues(this.batchSummary,result.issues);}
-    async pack(options){const plan=await getPlan?.();if(!plan)throw Error('先打开包含素材的编排方案');const lines=node=>node.value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);const result=await service.exportTransfer({plan,sidecarPaths:lines(this.sidecars),archivePaths:lines(this.archives)},options);if(!this.valid(options))return;this.transfer=result.package;this.packageText.value=JSON.stringify(result.package);this.packageSummary.replaceChildren();this.el('p',this.packageSummary,result.package.files.length+' 个文件；'+(result.status==='complete'?'已捕获范围完整。':'存在未封装依赖或其他缺口，请核对。'));this.listIssues(this.packageSummary,result.issues);this.message('材料包已准备；未写入源文或正式素材目录。');}
+    async pack(options){
+      this.transfer=null;
+      this.packageSummary.replaceChildren();
+      if(this.packageText.value===this.generatedTransferText)this.packageText.value='';
+      this.generatedTransferText=null;
+      try{await this.buildPackage(options);}
+      catch(error){
+        if(this.valid(options)&&error.name!=='AbortError'){
+          this.transfer=null;
+          this.packageSummary.replaceChildren();
+          this.el('p',this.packageSummary,'未生成新材料包。请核对源卡和图片，再重新封装。');
+        }
+        throw error;
+      }
+    }
+    async buildPackage(options){const plan=await getPlan?.();if(!plan)throw Error('先打开包含素材的编排方案');const lines=node=>node.value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);const result=await service.exportTransfer({plan,sidecarPaths:lines(this.sidecars),archivePaths:lines(this.archives)},options);if(!this.valid(options))return;this.transfer=result.package;this.generatedTransferText=this.packageText.value=JSON.stringify(result.package);this.packageSummary.replaceChildren();this.el('p',this.packageSummary,result.package.files.length+' 个文件；'+(result.status==='complete'?'已捕获范围完整。':'存在未封装依赖或其他缺口，请核对。'));this.listIssues(this.packageSummary,result.issues);this.message('材料包已准备；未写入源文或正式素材目录。');}
     download(){if(!this.packageText.value)throw Error('先封装或粘贴材料包');const blob=new Blob([this.packageText.value],{type:'application/json'}),url=URL.createObjectURL(blob),link=this.el('a',this.contentEl,'');link.href=url;link.download='mathsemble-materials.json';link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}
     async stagePackage(options){const value=JSON.parse(this.packageText.value),batch=await service.stageTransfer(value,{...options,targetRoot:this.targetRoot.value,idMap:this.idMap.value.trim()?JSON.parse(this.idMap.value):{}});if(!this.valid(options))return;await this.refresh(options);await this.openBatch(batch.batchId,options);if(this.valid(options))this.message('材料包已校验并暂存，确认前不会创建正式材料。');}
     onClose(){this.closed=true;this.controller?.abort();this.controller=null;this.batch=null;this.transfer=null;this.contentEl.replaceChildren();}
@@ -9993,8 +10097,9 @@ function slidesFromCompilation(plan, prepared, outputPath = 'Mathsemble/讲义/_
 
 function createPresentationModal({Modal,Component,core,service,projectMarkdown,renderMarkdown,inlineQuestionNumber}) {
   return class PresentationModal extends Modal {
-    constructor(app,plugin,view) {
+    constructor(app,plugin,view,origin) {
       super(app); this.plugin=plugin; this.view=view; this.closed=true; this.position=0;
+      this.origin=origin;this.noReveal=new Set();this.setBackgroundOpacity?.(1);
       this.revealed=false; this.generation=0; this.invalid=false; this.slides=[];
     }
     el(tag,parent,className,text) {
@@ -10021,38 +10126,113 @@ function createPresentationModal({Modal,Component,core,service,projectMarkdown,r
       this.invalid=true; this.revealed=false; this.clearRender(); this.body?.replaceChildren();
       this.status.textContent=String(error?.message||error); this.status.classList.add('is-error'); this.controls();
     }
+    onClickOutside() { /* The projection covers the workspace until an explicit exit. */ }
+    onEscapeKey(event) {
+      if(event.defaultPrevented||event.isComposing)return;
+      event.preventDefault();
+      if(event.repeat)return;
+      if(this.isScreen())void this.toggleScreen();
+      else if(this.revealed)this.conceal();
+      else this.close();
+    }
+    isScreen() {return this.modalEl.ownerDocument.fullscreenElement===this.modalEl;}
+    conceal() {
+      if(!this.closed&&this.revealed){
+        this.body.replaceChildren();
+        void this.show(this.position,false).catch(error=>this.fail(error));
+      }
+    }
+    updateScreen() {
+      if(this.closed)return;
+      const active=this.isScreen();
+      this.screen.textContent=active?'退出全屏':'全屏';
+      this.screen.setAttribute('aria-pressed',String(active));
+      this.screen.disabled=!!this.screenBusy;
+      this.hint.textContent='← → 翻页　A '+(this.revealed?'隐藏答案':'显示答案')+'　F 全屏　Esc '+(active?'退出全屏':this.revealed?'收起答案':'返回编排');
+    }
+    restoreSlideFocus() {
+      const doc=this.modalEl.ownerDocument;
+      if(!this.closed&&this.body.isConnected&&(!this.contentEl.contains(doc.activeElement)||doc.activeElement===this.screen))
+        this.body.focus({preventScroll:true});
+    }
+    async toggleScreen() {
+      if(this.closed||this.screenBusy)return;
+      this.conceal();
+      const doc=this.modalEl.ownerDocument;
+      this.screenBusy=true;this.updateScreen();
+      this.screenMsg.hidden=true;
+      try{
+        if(this.isScreen())await doc.exitFullscreen();
+        else if(!doc.fullscreenElement&&doc.fullscreenEnabled&&this.modalEl.requestFullscreen)await this.modalEl.requestFullscreen();
+        else throw Error();
+      }catch{
+        if(!this.closed){
+          this.screenMsg.textContent=this.isScreen()?'请按 Esc 退出全屏。':'当前无法进入全屏，可继续窗口投影。';
+          this.screenMsg.hidden=false;
+        }
+      }finally{
+        this.screenBusy=false;this.updateScreen();this.restoreSlideFocus();
+      }
+    }
     controls() {
       if(!this.previous)return;
       const disabled=this.closed||this.invalid||!this.slides.length;
       this.previous.disabled=disabled||this.position===0;
       this.next.disabled=disabled||this.position===this.slides.length-1;
-      this.reveal.disabled=disabled;
-      this.reveal.textContent=this.revealed?'隐藏答案':'揭示当前答案';
+      const empty=this.noReveal.has(this.position);
+      this.reveal.disabled=disabled||empty;
+      this.reveal.textContent=this.revealed?'隐藏答案':empty?'无可显示答案':'显示答案';
+      this.indicator.textContent=this.revealed?'答案已显示':'学生视图';
+      this.indicator.classList.toggle('is-revealed',this.revealed);
+      this.updateScreen();
       this.reveal.setAttribute('aria-pressed',String(this.revealed));
       this.counter.textContent=this.slides.length?`${this.position+1} / ${this.slides.length}`:'准备中';
     }
     async onOpen() {
       this.closed=false; this.contentEl.replaceChildren(); this.modalEl.classList.add('mwb-presentation-modal');
+      this.containerEl?.classList.add('mwb-presentation-shield');
       const header=this.el('header',this.contentEl,'mwb-presentation-header');
-      this.el('h2',header,'','逐题投影');
-      this.counter=this.el('span',header,'mwb-presentation-counter');
-      this.button(header,'返回编排',()=>this.close());
-      const nav=this.el('nav',this.contentEl,'mwb-presentation-nav'); nav.setAttribute('aria-label','投影控制');
+      const identity=this.el('div',header,'mwb-presentation-identity');
+      this.el('h2',identity,'','逐题投影');
+      this.counter=this.el('span',identity,'mwb-presentation-counter');
+      this.indicator=this.el('strong',identity,'mwb-presentation-state','学生视图');
+      const tools=this.el('div',header,'mwb-presentation-tools');
+      this.screen=this.button(tools,'全屏',()=>this.toggleScreen());
+      this.screen.setAttribute('aria-keyshortcuts','F');
+      this.button(tools,'返回编排',()=>this.close());
+      const nav=this.el('nav',this.contentEl,'mwb-presentation-nav');nav.setAttribute('aria-label','投影控制');
       this.previous=this.button(nav,'上一项',()=>this.move(-1));
-      this.reveal=this.button(nav,'揭示当前答案',()=>this.toggle());
+      this.reveal=this.button(nav,'显示答案',()=>this.toggle());
       this.next=this.button(nav,'下一项',()=>this.move(1));
-      this.el('p',this.contentEl,'mwb-assembly-muted','← / → 翻页，A 揭示或隐藏当前答案；每次换页恢复隐藏。教师内容按方案的教师版选项显示。');
-      this.status=this.el('p',this.contentEl,'mwb-presentation-status','正在核对来源…'); this.status.setAttribute('role','status');
-      this.body=this.el('section',this.contentEl,'mwb-typography mwb-presentation-body'); this.body.tabIndex=0;
+      this.previous.setAttribute('aria-keyshortcuts','ArrowLeft PageUp');
+      this.reveal.setAttribute('aria-keyshortcuts','A');
+      this.next.setAttribute('aria-keyshortcuts','ArrowRight PageDown');
+      this.hint=this.el('span',nav,'mwb-presentation-hint');
+      this.screenMsg=this.el('div',this.contentEl,'mwb-presentation-advice');
+      this.screenMsg.hidden=true;this.screenMsg.setAttribute('role','status');
+      this.status=this.el('p',this.contentEl,'mwb-presentation-status','正在核对来源…');this.status.setAttribute('role','status');
+      this.body=this.el('section',this.contentEl,'mwb-typography mwb-presentation-body');this.body.tabIndex=0;
       this.body.setAttribute('aria-label','当前展示内容');
       this.onKey=event=>{
         if(event.defaultPrevented||event.altKey||event.ctrlKey||event.metaKey||event.isComposing||
-            event.target.closest?.('input,textarea,select,button,a,[contenteditable="true"]'))return;
+            event.target.closest?.('input,textarea,select,a,[contenteditable="true"]'))return;
+        const key=event.key;
+        if(event.repeat&&(['a','A','f','F'].includes(key)||(['Enter',' '].includes(key)&&event.target.closest?.('button')))){
+          event.preventDefault();return;
+        }
         const action={ArrowLeft:()=>this.move(-1),PageUp:()=>this.move(-1),ArrowRight:()=>this.move(1),PageDown:()=>this.move(1),
-          Home:()=>this.show(0),End:()=>this.show(this.slides.length-1),a:()=>this.toggle(),A:()=>this.toggle()}[event.key];
+          Home:()=>this.show(0),End:()=>this.show(this.slides.length-1),a:()=>this.toggle(),A:()=>this.toggle(),
+          f:()=>this.toggleScreen(),F:()=>this.toggleScreen()}[key];
         if(action){event.preventDefault();void Promise.resolve().then(action).catch(error=>this.fail(error));}
       };
-      this.contentEl.addEventListener('keydown',this.onKey); this.controls();
+      const doc=this.modalEl.ownerDocument;
+      this.onScreen=()=>{this.conceal();this.updateScreen();this.restoreSlideFocus();};
+      this.onVisibility=()=>{if(doc.hidden)this.conceal();};
+      this.onBlur=()=>this.conceal();
+      doc.addEventListener('fullscreenchange',this.onScreen);
+      doc.addEventListener('visibilitychange',this.onVisibility);
+      doc.defaultView.addEventListener('blur',this.onBlur);
+      this.contentEl.addEventListener('keydown',this.onKey);this.controls();
       try {
         this.plan=core.validatePlan(this.view.plan); this.planKey=JSON.stringify(this.view.plan);
         this.guard=service.beginSourceCheck(this.view.settings,()=>this.fail(new Error('素材已变化，请返回编排刷新后重新投影。')));
@@ -10063,11 +10243,13 @@ function createPresentationModal({Modal,Component,core,service,projectMarkdown,r
         this.guard.assertCurrent();
         if(!this.samePlan())throw new Error('编排已变化，请重新打开逐题投影');
         this.slides=slidesFromCompilation(this.plan,prepared,outputPath);
-        await this.show(0);
+        const start=this.origin?.entryId?this.slides.findIndex(s=>s.entryId===this.origin.entryId):0;
+        if(start<0)throw new Error('原条目已变化，请返回编排重新投影。');
+        await this.show(start);
       } catch(error){this.fail(error);}
     }
     async move(delta) { return this.show(this.position+delta); }
-    async toggle() { if(!this.invalid&&this.slides.length)return this.show(this.position,!this.revealed); }
+    async toggle() { if(!this.invalid&&!this.noReveal.has(this.position)&&!this.screenBusy&&this.slides.length)return this.show(this.position,!this.revealed); }
     async show(position,revealed=false) {
       if(this.closed||this.invalid||position<0||position>=this.slides.length)return;
       if(!this.samePlan()){this.fail(new Error('编排已变化，请重新打开逐题投影'));return;}
@@ -10087,6 +10269,15 @@ function createPresentationModal({Modal,Component,core,service,projectMarkdown,r
         if(typeof projectMarkdown!=='function'||typeof renderMarkdown!=='function')throw new Error('课堂内容投影器未配置');
         const markdown=await projectMarkdown(slide.markdown,revealed?'teacher':'student',this.plan.output?.solutionOptions||{});
         if(typeof markdown!=='string')throw new Error('课堂内容投影结果无效');
+        if(revealed){
+          const student=await projectMarkdown(slide.markdown,'student',this.plan.output?.solutionOptions||{});
+          if(this.closed||this.invalid||signal?.aborted||generation!==this.generation)return;
+          if(markdown.trim()===student.trim()){
+            this.noReveal.add(position);this.revealed=revealed=false;
+            this.body.dataset.mode='student';this.controls();
+          }
+        }
+        if(this.closed||this.invalid||signal?.aborted||generation!==this.generation)return;
         await renderMarkdown(markdown,staging,slide.renderPath,owner,signal);
         if(this.closed||this.invalid||signal?.aborted||generation!==this.generation)return;
         this.guard.assertCurrent();
@@ -10102,14 +10293,29 @@ function createPresentationModal({Modal,Component,core,service,projectMarkdown,r
           }
         }
         staging.style.removeProperty('visibility'); this.body.scrollTop=0;
-        this.status.textContent=[slide.section,slide.title,revealed?'答案已揭示':'答案已隐藏'].filter(Boolean).join(' · ');
+        const item=slide.kind==='question'?'第 '+this.slides.slice(0,position+1).filter(s=>s.kind==='question').length+' 题':slide.title;
+        this.status.textContent=[slide.section,item,this.noReveal.has(position)?'当前设置下没有可揭示的内容':revealed?'答案已显示':'答案已隐藏'].filter(Boolean).join(' · ');
         this.body.focus({preventScroll:true});
       }catch(error){if(!this.closed&&generation===this.generation&&!signal?.aborted)this.fail(error);}
     }
     onClose() {
+      const doc=this.modalEl.ownerDocument;
+      doc.removeEventListener('fullscreenchange',this.onScreen);
+      doc.removeEventListener('visibilitychange',this.onVisibility);
+      doc.defaultView?.removeEventListener('blur',this.onBlur);
+      this.revealed=false;this.body?.replaceChildren();
+      if(this.isScreen())void doc.exitFullscreen().catch(()=>{});
       this.closed=true; this.prepareController?.abort();this.clearRender();this.guard?.dispose();this.guard=null;
       this.contentEl.removeEventListener('keydown',this.onKey);this.contentEl.replaceChildren();
       this.slides=[];this.plan=null;
+      const origin=this.origin;this.origin=null;
+      if(this.view.closed||!origin)return;
+      queueMicrotask(()=>{
+        if(this.view.closed||this.view.presentationModal!==this||!this.closed||doc.querySelector('.modal-container .modal'))return;
+        const button=origin.button?.isConnected?origin.button:this.view.planMenu?.querySelector('summary');
+        if(!button?.isConnected)return;
+        button.focus({preventScroll:true});button.scrollIntoView({block:'nearest'});
+      });
     }
   };
 }
@@ -10434,7 +10640,7 @@ module.exports = function createFamilyModal({Modal,Component,core,service,render
         const item=wrapper.index.items.find(value=>value.path===candidate.path&&(value.id||'')===(candidate.id||'')&&value.fingerprint===candidate.fingerprint);if(!item)continue;
         const card=this.el('article',this.results,undefined,'mwb-family-candidate');card.dataset.candidateKey=candidate.key;
         this.el('h3',card,item.title);this.el('p',card,'替换为：'+this.metadata(item));this.el('p',card,item.path,'mwb-assembly-muted');
-        this.button(card,'选用此题',()=>this.apply(candidate.key));
+        this.view.reviewReplacement(this,card,candidate,old,item);
         const content=this.el('div',card,'正在加载题目…','mwb-typography mwb-family-question');scope.queue.push({item,content});
       }
       this.pump(scope);if(candidates.length>this.visible)this.button(this.results,'再显示 30 道',()=>{this.visible+=30;this.renderCandidates();});this.updateBusy();
@@ -10561,7 +10767,15 @@ module.exports = function createSimilarityModal({Modal,Component,core,service,re
         const missing=(candidate.missing||[]).filter(value=>typeof value==='string');if(missing.length)this.el('p',card,'信息不足：'+missing.join('；'),'mwb-assembly-muted mwb-similarity-missing');
         const delta=source?.difficulty!=null&&item.difficulty!=null?item.difficulty-source.difficulty:null;
         this.el('p',card,delta===null?'难度差异：有题目未填写难度，需人工核对。':delta===0?'难度差异：登记难度相同。':`难度差异：比参照题${delta>0?'高':'低'} ${Math.abs(delta)} 级。`,'mwb-similarity-difficulty');
-        if(this.entryId)this.button(card,'选用此题',()=>this.apply(candidate.key));
+        if(this.entryId)this.view.reviewReplacement(this,card,candidate,source,item);
+        else {
+          const added=this.view.hasSource(item);
+          const add=this.button(card,added?'已加入':'加入编排',()=>this.appendCandidate(wrapper,item));
+          add.className='mwb-similarity-append';
+          add.dataset.unavailable=String(added);
+          add.setAttribute('aria-label',add.textContent+' · '+item.title);
+          add.title=added?'此题已在当前编排中':'追加到编排末尾，保留原题';
+        }
         this.button(card,'打开原文',()=>service.openSource(item.path));
         const content=this.el('div',card,'正在加载题目…','mwb-typography mwb-family-question');scope.queue.push({item,content});
       }
@@ -10569,6 +10783,26 @@ module.exports = function createSimilarityModal({Modal,Component,core,service,re
     }
     pump(scope) {while(!scope.closed&&scope.active<2&&scope.queue.length){const {item,content}=scope.queue.shift();scope.active++;content.replaceChildren();Promise.resolve().then(()=>{if(!scope.closed)return renderMarkdown(body(item.markdown),content,item.path,scope.owner,scope.controller.signal);}).catch(error=>{if(!scope.closed)content.textContent='预览未完成：'+error.message;}).finally(()=>{scope.active--;this.pump(scope);});}}
     closePreviews() {const scope=this.previewScope;if(!scope)return;scope.closed=true;scope.controller.abort();scope.queue.length=0;this.plugin.removeChild?.(scope.owner);this.previewScope=null;}
+    async appendCandidate(wrapper,item) {
+      if(this.entryId||this.candidate!==wrapper||wrapper.status!=='ready')return;
+      if(!this.current(this.candidateSnapshot)){this.invalidate('编排或条件已变化，请刷新候选。');return;}
+      await this.action('正在核对相似题来源',async options=>{
+        const same=(index,expected)=>expected&&index.items.some(value=>value.key===expected.key&&
+          value.path===expected.path&&value.fingerprint===expected.fingerprint&&!value.identityConflict);
+        const source=this.sourceItem(wrapper);
+        const filters=this.useFiltersInput.checked?{...clone(this.view.filters),kind:'question'}:{kind:'question'};
+        const latest=await service.findSimilarQuestions({sourceKey:this.sourceKey,mode:this.modeSelect.value,filters,excludedKeys:[]},options);
+        if(this.closed||this.candidate!==wrapper)return;
+        if(!options.isCurrent()||!this.current(this.candidateSnapshot)||latest.status!=='ready'||
+            latest.taxonomyDigest!==wrapper.taxonomyDigest||!same(latest.index,source)||!same(latest.index,item)||
+            !same(this.view.index,source)||!same(this.view.index,item)||
+            !latest.candidates.some(row=>row.key===item.key&&row.path===item.path&&row.fingerprint===item.fingerprint)){
+          this.invalidate('来源或条件已变化，未加入。请刷新素材后重新查找。');return;
+        }
+        if(this.view.add(item,source.path))this.close();
+        else this.status(this.view.statusEl.textContent||'未加入，请重新核对候选。',true);
+      });
+    }
     async apply(key) {
       const candidate=this.candidate;if(!this.entryId||candidate?.status!=='ready')return;
       if(!this.current(this.candidateSnapshot)){this.invalidate('编排、目录或查找条件已变化，请刷新候选。');return;}
@@ -10587,6 +10821,20 @@ module.exports = function createSimilarityModal({Modal,Component,core,service,re
 return module.exports; })();
 const mwbAssemblyView = (() => { const module = {exports:{}};
 'use strict';
+
+function describeQuotaChange(run,entryId,remove,unlock) {
+  if(!run)return '未采用配额记录。';
+  const binding=run.assignments.find(a=>a.entryId===entryId);
+  const limit=run.blueprintSnapshot.constraints.maxPerFamily;
+  const cap=limit==null?'题族不限量':'每个题族最多 '+limit+' 题';
+  if(!binding)return '本项未计入配额 · '+cap;
+  const row=run.blueprintSnapshot.rows.find(r=>r.rowId===binding.rowId);
+  const count=run.assignments.filter(a=>a.rowId===binding.rowId).length;
+  const locked=run.locks.some(lock=>lock.slotId===binding.slotId);
+  const change=remove?count+' → '+(count-1)+'，目标 '+row.count+' 题':count+'/'+row.count+' 题，归属不变';
+  return '配额「'+row.label+'」 · '+change+' · '+cap+' · '+
+    (locked?(remove?'将移除已锁定题':unlock?'替换后解除此题锁定':'已锁定'):'本题未锁定');
+}
 
 // Native Obsidian view. UI state belongs to the workspace; content writes are
 // delegated to explicit service actions. No source Markdown is mutated here.
@@ -10653,6 +10901,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       return {plan:this.plan,planPath:this.planPath,dirty:this.dirty,filters:this.filters,usageFilter:this.usageFilter,workspaceMode:this.workspaceMode};
     }
     async setState(state, result) {
+      this.previousResults=null;this.legacyFilterNotice='';
       if (state?.plan) {
         try {
           const plan = core.validatePlan(state.plan);
@@ -10670,6 +10919,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
             for (const key of ['kind','query','knowledge','subject','chapter','section','questionType','difficulty','tier','role','method','source','familyId','familyState']) {
               if (typeof state.filters[key] === 'string') this.filters[key] = state.filters[key];
             }
+            this.restoredFilters={chapter:this.filters.chapter,section:this.filters.section,usage:state.usageFilter?.mode};
           }
         } catch (error) { this.notice('无法恢复旧编排：' + errorText(error)); }
       }
@@ -10802,12 +11052,13 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.pendingBlueprintRun = run;
       this.stateChanged();
     }
-    setPlan(plan, label = '编辑编排', run = this.pendingBlueprintRun) {
+    setPlan(plan, label = '编辑编排', run = this.pendingBlueprintRun, appendOnly = false) {
       if (JSON.stringify(plan) === JSON.stringify(this.plan) && run === this.pendingBlueprintRun) return;
       this.recordEdit(plan,label,run);
+      if(appendOnly)this.undoStep.appendOnly=true;
       this.refreshPlanSettings();
       this.renderOutline();
-      this.renderResults();
+      if(appendOnly)this.syncAddedQuestions();else this.renderResults();
     }
     undoLastEdit() {
       const step = this.undoStep;
@@ -10815,6 +11066,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const modals = [this.blueprintModal,this.familyModal,this.similarityModal,this.presentationModal,this.usageModal,this.libraryModal];
       if (modals.some(modal => modal && !modal.closed)) return;
       this.undoStep = null;
+      if(step.label==='加入候选题')this.selectionNotice='';
+      const restoreAddFocus=this.contentEl.ownerDocument.activeElement===this.undoButton;
       // Fresh identity prevents a pre-edit preview from becoming current again.
       this.plan = {...step.plan};
       this.pendingBlueprintRun = step.run;
@@ -10822,7 +11075,17 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.stateChanged(step.dirty);
       this.refreshPlanSettings();
       this.renderOutline();
-      this.renderResults();
+      if(step.appendOnly){
+        this.syncAddedQuestions();
+        const origin=step.addOrigin;
+        if(restoreAddFocus&&origin&&this.workspaceMode==='library'){
+          const row=[...this.results.querySelectorAll('.mwb-assembly-result')].find(node=>node.dataset.sourcePath===origin.path);
+          const button=this.selectedItem?.path===origin.path?this.preview.querySelector('.mwb-assembly-preview-add'):
+            row?.querySelector(origin.similar?'.mwb-assembly-card-similarity':'.mwb-assembly-result-title');
+          const bounds=this.center.getBoundingClientRect(),rect=button?.getBoundingClientRect();
+          if(rect&&rect.height&&rect.top>=bounds.top&&rect.bottom<=bounds.bottom)button.focus({preventScroll:true});
+        }
+      }else this.renderResults();
       this.setStatus('已撤销' + step.label + '。');
     }
     applyPlanSettings(settings, input = null) {
@@ -10966,8 +11229,9 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const available=this.root.getBoundingClientRect().bottom-this.planMenuBody.getBoundingClientRect().top-8;
       this.planMenuBody.style.maxHeight=Math.max(0,Math.min(560,available))+'px';
     }
-    setStatus(message, error = false) {
+    setStatus(message, error = false, candidateNotice = false) {
       if (this.closed || !this.statusEl) return;
+      this.candidateNotice=candidateNotice;
       this.statusEl.textContent = message;
       this.statusEl.title = message;
       this.statusEl.classList.toggle('is-error', error);
@@ -10975,6 +11239,13 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     updateSummary() {
       if(this.actionBusy||this.scanBusy)this.clearArrangementDrag();
       if (!this.summaryEl) return;
+      if(this.runStateEl){
+        const failed=this.pendingBlueprintRun && this.failedRun===this.pendingBlueprintRun;
+        const saved=this.savedRunPlan===this.plan && !this.dirty;
+        this.runStateEl.hidden=!this.pendingBlueprintRun && !saved;
+        this.runStateEl.textContent=failed?'配额记录保存失败，请核对':this.pendingBlueprintRun?'配额记录待保存':saved?'配额记录已保存':'';
+        this.runStateEl.classList.toggle('is-dirty',!!this.pendingBlueprintRun);
+      }
       const questions = this.plan.entries.filter(entry => entry.kind === 'question').length;
       const knowledge = this.plan.entries.filter(entry => entry.kind === 'knowledge').length;
       const sections=this.plan.entries.filter(entry=>entry.kind==='section').length;
@@ -11071,6 +11342,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     async onClose() {
       this.closed = true;
       this.undoStep = null;
+      this.recoveryController?.abort();this.previousResults=null;
       this.resetSearchInput();
       this.blueprintModal?.close();
       this.familyModal?.close();
@@ -11179,7 +11451,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         }
       }finally{
         if(!current())this.releaseInlineOwner(record);
-        else {record.updateOverflow?.();this.restoreWorkspaceAnchor(record.group.name==='arrangement'?'arrangement':'library');}
+        else {record.node.style.removeProperty('min-height');record.updateOverflow?.();this.restoreWorkspaceAnchor(record.group.name==='arrangement'?'arrangement':'library');}
         // Old jobs still occupy their slot until settled, even after a filter
         // rebuild. Never reset this count when a preview group is discarded.
         this.inlinePreviewActive--;
@@ -11187,6 +11459,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       }
     }
     render() {
+      this.familyOrigin=null;
       this.planMenuObserver?.disconnect();this.planMenuObserver=null;
       this.planSettingsInputs=null;
       this.releasePreview();
@@ -11236,9 +11509,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.el('p',menuBody,'mwb-assembly-muted',planSaveHint);
       this.renderPlanSettings(menuBody);
       const menuActions=this.el('div',menuBody,'mwb-assembly-menu-actions');
-      if(openUsage)this.button(menuActions,'实际使用账本',()=>openUsage(this));
-      if(openLibrary)this.button(menuActions,'题库诊断与入库',()=>openLibrary(this));
-      if(openPresentation)this.button(menuActions,'逐题投影',()=>openPresentation(this));
+      this.el('strong',menuBody,'','方案文件');
+      menuBody.appendChild(menuActions);
       this.button(menuActions, '新建', () => {
         if (this.actionBusy || !this.confirmDiscard('new','新建')) return;
         this.plan = core.createPlan(); this.planPath = null; this.dirty = false; this.pendingBlueprintRun=null;this.undoStep=null;
@@ -11248,6 +11520,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.savedSelect = this.field(menuBody, '已保存方案', 'select');
       this.populatePlans();
       this.button(menuBody, '打开方案', () => this.loadSelectedPlan());
+      this.el('strong',menuBody,'','生成讲义');
       for (const [format,label,hint] of [
         ['reference','保存讲义（引用题卡）','整题链接到源题卡；知识和所选小问保存本次正文。'],
         ['expanded','保存展开副本','按当前编排新建 Markdown，保存所有条目的本次正文。']
@@ -11258,6 +11531,11 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         }));
         saveHandout.title=hint;
       }
+      this.el('strong',menuBody,'','授课');
+      const tools=this.el('div',menuBody,'mwb-assembly-menu-actions');
+      if(openPresentation)this.button(tools,'逐题投影',()=>openPresentation(this));
+      if(openUsage)this.button(tools,'登记实际使用',()=>openUsage(this)).title='实际使用账本 · 核对、登记或撤销';
+      if(openLibrary){this.el('strong',menuBody,'','题库管理');this.button(menuBody,'题库诊断与入库',()=>openLibrary(this));}
       menu.addEventListener('keydown',event=>{if(event.key==='Escape'){menu.open=false;menu.querySelector('summary').focus();}});
       menu.addEventListener('toggle',()=>this.resizePlanMenu());
       const MenuObserver=this.contentEl.ownerDocument.defaultView?.ResizeObserver;
@@ -11267,8 +11545,13 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.summaryEl=this.button(overview,'',()=>this.switchWorkspaceMode('arrangement'),'mwb-assembly-selected-count');
       this.saveStateEl=this.el('span',overview,'mwb-assembly-save-state');
       this.saveStateEl.title=planSaveHint;
+      this.runStateEl=this.el('span',overview,'mwb-assembly-save-state');
+      this.runStateEl.setAttribute('role','status');
       this.sourceStateEl=this.el('span',overview,'mwb-assembly-save-state mwb-assembly-source-state');
-      this.statusEl = this.el('div', overview, 'mwb-assembly-status', '请配置目录后刷新素材。');
+      const ready=this.indexState==='ready'&&this.index.items.length;
+      const hints=ready&&this.index.issues?.length?this.index.issues.length+' 项待核对 · ':'';
+      this.statusEl = this.el('div', overview, 'mwb-assembly-status', ready?
+        hints+(this.filters.kind==='question'&&this.workspaceMode==='library'?'↓ 选题 · 回车看全文 · Tab 到加入':'已读取 '+this.index.items.length+' 份素材'):'请配置目录后刷新素材。');
       this.statusEl.setAttribute('role','status'); this.statusEl.setAttribute('aria-live','polite');
       this.paneNav=this.el('nav',this.root,'mwb-assembly-pane-nav');this.paneNav.setAttribute('aria-label','选材面板');
       for(const [pane,label] of [['filters','筛选'],['library','选材']]){
@@ -11337,12 +11620,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const filters = this.el('div', this.left, 'mwb-assembly-filters');
       const filterHeader=this.el('div',filters,'mwb-assembly-section-heading');
       this.el('h4', filterHeader, '', '筛选条件');
-      this.button(filterHeader,'清除筛选',()=>{
-        this.filters={kind:this.filters.kind,query:''};this.limit=100;
-        this.resetUsageFilter();
-        this.resetSearchInput();
-        this.populateFilters();this.renderResults();
-      },'mwb-assembly-text-button');
+      this.button(filterHeader,'清除筛选',()=>this.clearBrowseFilters(),'mwb-assembly-text-button');
       this.filterSelects = {};
       const basics=this.el('div',filters,'mwb-assembly-filter-grid');
       this.advancedFilters=this.el('details',filters,'mwb-assembly-advanced-filters');
@@ -11353,6 +11631,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       for (const [key,label] of specs) {
         const select = this.field(['difficulty','role','method','source'].includes(key)?advanced:basics,label,'select');
         select.addEventListener('change',()=>{
+          if (key==='subject' && select.value!==this.filters.subject)this.previousResults=null;
           if (key==='chapter' && select.value!==this.filters.chapter) delete this.filters.section;
           this.filters[key]=select.value;this.limit=100;
           if (['subject','chapter','section'].includes(key)) this.populateFilters(true);
@@ -11449,11 +11728,121 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         }
         select.value=current;
       }
+      if(ready&&this.restoredFilters){
+        const old=this.restoredFilters;this.restoredFilters=null;
+        const missing=[old.chapter&&!filters.chapter?'章节':'',old.section&&!filters.section?'小节':'',
+          old.usage&&!['all','unused','taught-not-assigned'].includes(old.usage)?'使用条件':''].filter(Boolean);
+        if(missing.length)this.legacyFilterNotice='旧筛选中的'+missing.join('、')+'已不适用，已沿用可识别条件。请核对当前范围。';
+      }
     }
     usageContext() { return {classId:this.usageFilter.classId.trim(),courseId:this.usageFilter.courseId.trim()}; }
+    rememberResults() {
+      if(this.closed||this.actionBusy||this.scanBusy||this.searchComposing)return;
+      if(this.pendingSearch)this.commitSearch();
+      const selected=this.selectedItem,choice=this.selectionIsCurrent()?this.selection:null;
+      const identity=item=>({path:item.path,kind:item.kind,id:item.id,fingerprint:item.fingerprint});
+      const any=Object.entries(this.filters).some(([k,t])=>k!=='kind'&&t);
+      if(!any&&this.usageFilter.mode==='all'&&!selected&&!choice)return;
+      this.previousResults={filters:JSON.parse(JSON.stringify(this.filters)),usage:{...this.usageFilter},
+        category:this.filters.kind,limit:this.limit,count:this.selectionCount,plan:JSON.stringify(this.plan),
+        settings:JSON.stringify(this.settings),anchor:this.captureWorkspaceAnchor('library'),
+        scroll:this.previewReturn?.centerTop??this.center.scrollTop,open:this.resultsDisclosure.open,
+        selected:selected?identity(selected):null,from:this.previewReturn?.candidates?'candidates':this.previewReturn?.footer?'footer':'results',
+        candidates:choice?.items.length?choice.items.map(identity):null,requested:choice?.requested,capacity:choice?.capacity};
+      if(selected)this.clearItemPreview();
+      if(choice)this.selection=null;
+      this.selectionNotice='';
+      this.setStatus('已保留上次筛选。可恢复'+(choice?'并重新核对候选题。':'原条件。'));
+      this.workspaceAnchors.library=null;
+    }
+    async recoverResults() {
+      const prior=this.previousResults;
+      if(!prior||this.closed||this.actionBusy||this.scanBusy||this.searchComposing)return;
+      if(this.pendingSearch)this.commitSearch();
+      const old=this.selectionContext(),category=this.filters.kind,before=this.previewGeneration;
+      const current=()=>!this.closed&&this.workspaceMode==='library'&&this.previousResults===prior&&this.filters.kind===category&&
+        !this.pendingSearch&&!this.searchComposing&&this.previewGeneration===before&&this.selectionContext()===old;
+      let focusAfter=false;
+      await this.runAction('核对上次筛选与候选来源',async()=>{
+        const controller=this.recoveryController=new AbortController();
+        let fresh=null,guard=null;
+        try{
+          if(!current()||category!==prior.category)return;
+          if(prior.selected||prior.candidates){
+            guard=service.beginSourceCheck(this.settings);
+            fresh=await service.scan(this.settings,{signal:controller.signal});
+          }
+          const context={classId:prior.usage.classId.trim(),courseId:prior.usage.courseId.trim()};
+          const ledger=usageService&&(context.classId||context.courseId)?await usageService.loadUsage({context},{signal:controller.signal}):null;
+          if(!current()){if(!this.closed)this.setStatus('条件已经变化，保留当前结果。');return;}
+          guard?.assertCurrent();
+          if(fresh){this.index=fresh;this.indexState='ready';}
+          this.previousResults=null;this.clearItemPreview();this.selection=null;this.selectionNotice='';
+          this.filters=prior.filters;this.usageFilter=prior.usage;this.limit=prior.limit;
+          for(const input of this.root.querySelectorAll('[data-usage-field]'))input.value=String(this.usageFilter[input.dataset.usageField]);
+          this.resetSearchInput();
+          if(usageService){
+            this.usageGeneration++;this.usageState=ledger?'ready':'idle';this.usageLedger=ledger;
+            this.usageNow=new Date().toISOString();
+            this.usageStats=ledger?new Map(usageService.summarizeUsage(this.index.items,ledger,{context,now:this.usageNow}).map(row=>[row.item.key,row])):new Map();
+          }
+          this.populateFilters();this.renderTree();this.switchPane('library');
+          const items=this.usageFilter.mode!=='all'&&!ledger?[]:this.matchingItems();
+          const byPath=new Map(items.map(item=>[item.path,item]));
+          const resolve=old=>{
+            const hit=old&&byPath.get(old.path);
+            return hit&&hit.kind===old.kind&&hit.id===old.id&&hit.fingerprint===old.fingerprint?hit:null;
+          };
+          const samePlan=prior.plan===JSON.stringify(this.plan)&&prior.settings===JSON.stringify(this.settings);
+          if(prior.candidates){
+            const eligible=this.usageFilter.mode!=='all'&&!ledger?[]:core.eligibleQuestions(this.usageIndex(),this.filters,this.plan);
+            const pool=new Set(eligible.map(x=>x.key));
+            const choices=prior.candidates.map(resolve);
+            if(samePlan&&prior.count===this.selectionCount&&choices.every(x=>x&&pool.has(x.key))){
+              this.selection={index:this.index,context:this.selectionContext(),requested:prior.requested,capacity:prior.capacity,
+                available:eligible.length,items:choices};
+            }else this.selectionNotice='来源、条件或编排已变，未恢复旧候选，请重新生成。';
+          }
+          this.workspaceAnchors.library=prior.anchor;this.workspaceScroll.library=prior.scroll;
+          this.renderResults();this.resultsDisclosure.open=this.selection?prior.open:true;
+          this.center.scrollTop=prior.scroll;this.restoreWorkspaceAnchor('library');
+          const selected=resolve(prior.selected);
+          const stale=prior.selected&&!selected;
+          this.setStatus('已恢复上次筛选。'+(this.selection?'已恢复 '+this.selection.items.length+' 道候选，尚未加入编排。':this.selectionNotice)+
+            (stale?'原先查看的内容已变化或不再匹配，请重新选择。':''),!!(stale||this.selectionNotice),!!this.selection&&!stale);
+          this.app.workspace.requestSaveLayout?.();
+          if(selected&&(prior.from!=='candidates'||this.selection?.items.includes(selected)))void this.showItem(selected,prior.from);
+          else focusAfter=true;
+        }finally{guard?.dispose();this.recoveryController=null;}
+      });
+      if(focusAfter&&!this.closed&&this.workspaceMode==='library'&&!this.selectedItem){
+        const target=this.selection?this.selectionRows?.querySelector('.mwb-assembly-result-title'):this.searchInput;
+        (target||this.searchInput)?.focus({preventScroll:true});
+      }
+    }
+    clearBrowseFilters() {
+      this.rememberResults();this.legacyFilterNotice='';
+      this.filters={kind:this.filters.kind,query:''};
+      this.limit=100;
+      this.resetUsageFilter();
+      this.resetSearchInput();
+      this.populateFilters();
+      this.renderTree();
+      this.renderResults();
+      if(this.previousResults){
+        this.switchPane('library');
+        this.activeFilters.querySelector('.mwb-recover-results')?.focus({preventScroll:true});
+      }
+    }
     resetUsageFilter() {
       this.usageFilter.mode='all';const select=this.root?.querySelector('[data-usage-field="mode"]');if(select)select.value='all';
       this.usageGeneration++;this.app.workspace.requestSaveLayout?.();
+    }
+    clearUsageCondition() {
+      this.rememberResults();
+      this.limit=100;
+      this.resetUsageFilter();
+      this.renderResults();
     }
     async refreshUsage({render=true}={}) {
       if(!usageService)return;
@@ -11595,12 +11984,22 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if(!active())return;
         this.cancelSearchTimer();
         if(input.value===(this.filters.query||''))return;
+        if(!input.value&&this.filters.query&&!event.isComposing)this.rememberResults();
         this.clearSelection('搜索条件已变化，请重新生成候选。');
         if(this.searchComposing||event.isComposing)return;
         if(!input.value){this.commitSearch();return;}
         this.pendingSearch={filters:this.filters,timer:setTimeout(()=>this.commitSearch(),120)};
       });
       input.addEventListener('keydown',event=>{
+        if(event.key==='ArrowDown'&&this.filters.kind==='question'&&active()&&!event.isComposing&&
+            !this.searchComposing&&!event.altKey&&!event.metaKey&&!event.ctrlKey&&!event.shiftKey){
+          event.preventDefault();
+          this.commitSearch();
+          this.resultsDisclosure.open=true;
+          const target=this.results.querySelector('.mwb-assembly-result-title')||this.resultsSummary;
+          event.stopPropagation();this.focusSearchResult(target);
+          return;
+        }
         if(active()&&event.key==='Enter'&&!event.isComposing&&!this.searchComposing){
           event.preventDefault();
           this.commitSearch();
@@ -11614,12 +12013,16 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const tools=this.el('div',this.center,'mwb-assembly-search');
       this.tabs=this.el('div',tools,'mwb-assembly-tabs');
       for(const [kind,label] of [['question','题目'],['knowledge','知识']]) {
-        const tab=this.button(this.tabs,label,()=>{this.resetSearchInput();this.filters.kind=kind;this.limit=100;this.populateFilters(true);this.updateTabs();this.renderResults();});
+        const tab=this.button(this.tabs,label,()=>{if(this.filters.kind!==kind){this.previousResults=null;this.legacyFilterNotice='';this.clearItemPreview();}
+          this.resetSearchInput();this.filters.kind=kind;this.limit=100;this.populateFilters(true);this.updateTabs();this.renderResults();});
         tab.dataset.kind=kind;
       }
       this.searchInput=this.field(tools,'搜索名称、正文与标签');this.searchInput.type='search';this.searchInput.value=this.filters.query||'';
       this.searchInput.placeholder='输入关键词查找内容';
+
       this.bindSearchInput(this.searchInput);
+      this.searchInput.title='搜索题库时按 ↓ 到结果，↑↓ 选题，回车看全文，Tab 移到加入按钮';
+      this.searchInput.setAttribute('aria-description',this.searchInput.title);
       this.activeFilters=this.el('div',tools,'mwb-assembly-active-filters');this.activeFilters.setAttribute('aria-label','已选筛选条件');
       this.selectionPanel=this.el('section',this.center,'mwb-assembly-selection');
       this.selectionPanel.setAttribute('aria-label','条件抽题');
@@ -11640,12 +12043,30 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         const select=this.filterSelects?.[key];
         const display=key==='teachingStage'?this.filters.teachingStage.join('、'):select?.selectedOptions?.[0]?.textContent||labelOf(value);
         const chip=this.button(this.activeFilters,`${label}：${display} ×`,()=>{
+          this.rememberResults();
           delete this.filters[key];if (key==='chapter') delete this.filters.section;this.limit=100;
           if(key==='query')this.resetSearchInput();
           this.populateFilters();this.renderResults();
           this.app.workspace.requestSaveLayout?.();
         },'mwb-assembly-filter-chip');
         chip.dataset.filterKey=key;chip.setAttribute('aria-label',`清除${label}筛选`);
+      }
+      if(usageService&&this.usageFilter.mode!=='all'){
+        const {mode,days,classId,courseId}=this.usageFilter;
+        const label=mode==='unused'?`近 ${days} 天未用`:'已讲但尚未布置';
+        const scope=[classId,courseId].filter(Boolean).join('／');
+        const chip=this.button(this.activeFilters,[scope,label].filter(Boolean).join(' · ')+' ×',()=>this.clearUsageCondition(),'mwb-assembly-filter-chip');
+        chip.dataset.filterKey='usage';chip.setAttribute('aria-label','清除实际使用筛选');
+      }
+      if(this.legacyFilterNotice){
+        const note=this.el('div',this.activeFilters,'mwb-legacy-filter',this.legacyFilterNotice);
+        note.setAttribute('role','status');
+        this.button(note,'知道了',()=>{this.legacyFilterNotice='';this.renderActiveFilters();this.searchInput.focus();});
+      }
+      if(this.previousResults){
+        const prior=this.previousResults;
+        const label=prior.candidates?'恢复上次筛选和 '+prior.candidates.length+' 道候选':prior.selected?'恢复上次筛选和预览':'恢复上次筛选';
+        this.button(this.activeFilters,label,()=>this.recoverResults(),'mwb-recover-results');
       }
       this.activeFilters.hidden=!this.activeFilters.childElementCount;
     }
@@ -11663,8 +12084,59 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.center.scrollTop+=target.getBoundingClientRect().top-this.center.getBoundingClientRect().top;
       this.setStatus(message);this.app.workspace.requestSaveLayout?.();
     }
+    async returnToResults() {
+      const previous=this.familyOrigin;
+      if(!previous || this.closed)return;
+      this.familyOrigin=null;
+      this.filters=previous.filters;
+      this.limit=previous.limit;
+      this.usageFilter=previous.usage;
+      for(const input of this.root.querySelectorAll('[data-usage-field]'))
+        input.value=String(this.usageFilter[input.dataset.usageField]);
+
+      this.resetSearchInput();
+      this.clearItemPreview();
+      this.populateFilters();
+      this.renderTree();
+      this.switchPane('library');
+      this.resultsDisclosure.open=true;
+      this.workspaceAnchors.library=previous.anchor;
+      this.workspaceScroll.library=previous.scroll;
+      this.app.workspace.requestSaveLayout?.();
+      if(usageService)await this.refreshUsage();
+      else this.renderResults();
+      if(this.closed || this.filters!==previous.filters || this.workspaceAnchors.library!==previous.anchor)return;
+      const rows=[...this.results.querySelectorAll('.mwb-assembly-result')];
+      const row=rows.find(node=>node.dataset.sourcePath===previous.path);
+      // Keep measured spaces while offscreen summaries await lazy rendering.
+      if(previous.width===this.center.clientWidth){
+        for(const card of rows){
+          const height=previous.heights.get(card.dataset.sourcePath);
+          const snippet=card.querySelector('.mwb-assembly-snippet');
+          if(height && snippet && ['pending','rendering'].includes(snippet.dataset.previewState))
+            snippet.style.minHeight=height+'px';
+        }
+      }
+      this.center.scrollTop=previous.scroll;
+      this.restoreWorkspaceAnchor('library');
+      const target=row?.querySelector('.mwb-assembly-card-family') || row?.querySelector('button') || this.resultsSummary;
+      target.focus({preventScroll:true});
+      if(!row)target.scrollIntoView({block:'nearest'});
+      this.setStatus(row?'已返回上次结果。':'已恢复筛选，原题已不在当前结果中。');
+    }
     showFamily(item) {
       if(item?.kind!=='question'||item.familyState!=='classified')return;
+      if(!this.familyOrigin || this.filters.familyId!==item.familyId){
+        const row=[...this.results.querySelectorAll('.mwb-assembly-result')].find(node=>node.dataset.sourcePath===item.path);
+        const heights=new Map();
+        for(const card of this.results.querySelectorAll('.mwb-assembly-result')){
+          const snippet=card.querySelector('.mwb-assembly-snippet');
+          if(snippet)heights.set(card.dataset.sourcePath,snippet.getBoundingClientRect().height);
+        }
+        this.familyOrigin={heights,width:this.center.clientWidth,filters:JSON.parse(JSON.stringify(this.filters)),usage:{...this.usageFilter},
+          family:item.familyId,path:item.path,limit:this.limit,scroll:this.center.scrollTop,
+          anchor:this.captureWorkspaceAnchor('library',row)};
+      }
       this.navigateQuestionResults({kind:'question',query:'',familyId:item.familyId},'正在查看题族：'+item.familyId+'（全部已收录题）');
     }
     renderFamilyOverview(family,visibleCount) {
@@ -11672,6 +12144,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const title=this.el('strong',panel,'mwb-assembly-family-title','题族：'+family.familyId);
       title.tabIndex=-1;title.setAttribute('role','heading');title.setAttribute('aria-level','3');
       this.el('p',panel,'',family.count===1?'当前仅收录这一题，暂无其他同族题。':`已收录 ${family.count} 道题，当前筛选匹配 ${visibleCount} 道。`);
+      if(this.familyOrigin)this.button(panel,'返回上次结果',()=>this.returnToResults(),'mod-cta');
       this.button(panel,'返回全部题目',()=>this.navigateQuestionResults({kind:'question',query:''},'已返回全部题目'));
     }
     updateTabs() {
@@ -11679,7 +12152,16 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         const active=button.dataset.kind===this.filters.kind;button.classList.toggle('is-active',active);button.setAttribute('aria-pressed',String(active));
       }
     }
+    matchingItems() {
+      const items=core.filterItems(this.usageIndex(),this.filters);
+      if(!usageService || this.usageFilter.mode==='all')return items;
+      return usageService.filterUsage(items,this.usageLedger,
+        {context:this.usageContext(),mode:this.usageFilter.mode,days:this.usageFilter.days,now:this.usageNow});
+    }
     renderResults() {
+      if(this.familyOrigin && (this.filters.familyId!==this.familyOrigin.family ||
+          this.filters.kind!=='question'))
+        this.familyOrigin=null;
       this.similarityModal?.checkWorkspace();
       if(!this.results) return;
       if(this.selectedItem){
@@ -11694,9 +12176,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.results.replaceChildren();
       let items=[];
       try{
-        items=core.filterItems(this.usageIndex(),this.filters);
-        if(usageService&&this.usageFilter.mode!=='all')items=usageService.filterUsage(items,this.usageLedger,
-          {context:this.usageContext(),mode:this.usageFilter.mode,days:this.usageFilter.days,now:this.usageNow});
+        items=this.matchingItems();
       }
       catch(error){this.resultsSummary.textContent='使用筛选未就绪';this.emptyState(this.results,'使用记录待核对',errorText(error));return;}
       let familySummary='';
@@ -11705,11 +12185,18 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if(family){const detail=[...Object.entries(family.tiers),...Object.entries(family.roles)].map(([label,count])=>`${label} ${count}`);familySummary=` · 题族共 ${family.count} 题`+(detail.length?'（'+detail.join('、')+'）':'');this.renderFamilyOverview(family,items.length);}
       }
       if(!items.length){
-        const empty=this.emptyState(this.results,'没有匹配内容',this.index.items.length?'试试减少筛选条件，或更换关键词。':'先在“内容目录”中配置题库或知识目录，再刷新素材。');
-        if(Object.entries(this.filters).some(([key,value])=>key!=='kind'&&value))this.button(empty,'清除筛选',()=>{
-          this.filters={kind:this.filters.kind,query:''};this.limit=100;this.resetUsageFilter();this.resetSearchInput();this.populateFilters();this.renderResults();
+        const filters=this.filters;
+        const hasContentFilter=Object.entries(filters).some(([key,value])=>!['kind'].includes(key)&&value);
+        const filtered=hasContentFilter || (usageService&&this.usageFilter.mode!=='all');
+        const scope=[filters.subject,filters.kind==='question'?'题目':'知识'].filter(Boolean).join(' · ');
+        const detail=filters.query?'未找到「'+String(filters.query).slice(0,60)+'」。可只清除搜索词，保留其他条件。':'可逐项移除条件，或清除本次筛选。';
+        const empty=this.emptyState(this.results,'没有匹配内容',scope+' · '+(filtered?detail:'请核对当前类别挂载的内容目录，再刷新素材。'));
+        if(filters.query)this.button(empty,'仅清除搜索词',()=>{
+          this.activeFilters.querySelector('[data-filter-key="query"]')?.click();this.searchInput.focus();
         });
-        else if(!this.index.items.length)this.button(empty,'配置内容目录',()=>{this.configDetails.open=true;this.switchPane('filters');this.questionRootsInput.focus();});
+        if(filtered)
+          this.button(empty,'清除筛选',()=>this.clearBrowseFilters());
+        else this.button(empty,'配置内容目录',()=>{this.configDetails.open=true;this.switchPane('filters');(filters.kind==='knowledge'?this.knowledgeRootsInput:this.questionRootsInput).focus();});
       }
       this.appendResultPage(items,previews,0,familySummary);
       this.updateSelectedRows();
@@ -11718,6 +12205,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     appendResultPage(items,previews,start,familySummary) {
       const end=Math.min(items.length,this.limit);
       this.resultsSummary.textContent=`找到 ${items.length} ${this.filters.kind==='knowledge'?'篇知识':'道题'}，显示 ${end} 条`+familySummary;
+      this.searchInput.placeholder=this.filters.kind==='question'?'搜索题干或标签　↓ 到结果':'输入关键词查找内容';
       let firstTitle;
       for(const item of items.slice(start,end)) {
         const row=this.el('article',this.results,'mwb-assembly-result');
@@ -11736,13 +12224,28 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if(related.length){const links=this.el('div',row,'mwb-assembly-muted mwb-assembly-card-related','关联知识：'+related.map(node=>node.title).join('、'));links.title=links.textContent;}
         this.addInlinePreview(previews,row,item);
         const footer=this.el('div',row,'mwb-assembly-card-footer');
-        this.el('div',footer,'mwb-assembly-result-path',item.path).title=item.path;
-        this.button(footer,'查看全文',open,'mwb-assembly-card-open');
+        if(item.kind!=='question')this.el('div',footer,'mwb-assembly-result-path',item.path).title=item.path;
+        this.button(footer,'查看全文',()=>this.showItem(item,'footer'),'mwb-assembly-card-open');
         if(item.kind==='question'&&item.familyState==='classified')this.button(footer,'查看题族',()=>this.showFamily(item),'mwb-assembly-card-family').title='查看题族 '+item.familyId;
-        if(item.kind==='question'&&openSimilarity)this.button(footer,'找相似题',()=>openSimilarity(this,{sourceKey:item.key}),'mwb-assembly-card-similarity').title='按题族、考点或方法查找候选题';
-        const added=this.plan.entries.some(entry=>entry.kind!== 'section' && ((item.id && entry.sourceId===item.id)||entry.sourcePath===item.path));
-        row.classList.toggle('is-added',added);
-        const add=this.button(row,added?'已加入':'加入',()=>this.add(item));add.disabled=added||this.scanBusy||this.actionBusy;add.classList.add('mwb-assembly-add');
+        if(item.kind==='question'&&openSimilarity)this.button(footer,'找相似题',()=>{
+          row.querySelector('.mwb-assembly-card-similarity').focus({preventScroll:true});
+          openSimilarity(this,{sourceKey:item.key});
+        },'mwb-assembly-card-similarity').title='按题族、考点或方法查找候选题';
+        const add=this.button(row,'加入',()=>this.add(item),'mwb-assembly-add');
+        if(item.kind==='question'){
+          detail.after(add);
+          add.addEventListener('focus',()=>{this.workspaceAnchors.library=this.captureWorkspaceAnchor('library',row);});
+          row.dataset.sourceId=item.id||'';
+          detail.setAttribute('aria-description','回车查看全文，上下键切换题目，Tab 到下一项操作');
+          detail.addEventListener('keydown',event=>{
+            if(!['ArrowDown','ArrowUp'].includes(event.key)||event.isComposing||event.metaKey||event.altKey||event.ctrlKey||event.shiftKey)return;
+            const down=event.key==='ArrowDown';
+            const near=down?row.nextElementSibling:row.previousElementSibling;
+            const target=near?.querySelector('.mwb-assembly-result-title')||(down?near?.matches('button')&&near:this.searchInput);
+            if(target){event.preventDefault();event.stopPropagation();this.focusSearchResult(target);}
+          });
+        }
+        this.syncAddButton(row,item);
       }
       if(end<items.length){
         const more=this.button(this.results,'再显示 100 条',()=>{
@@ -11768,9 +12271,38 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         add.textContent=added?'已加入':item.kind==='knowledge'?'整篇加入':'加入编排';
       }
     }
-    previewAlreadyAdded() {
-      const item=this.selectedItem;
+    focusSearchResult(target) {
+      const row=target.closest('.mwb-assembly-result');
+      this.workspaceAnchors.library=null;
+      if(!row){target.focus();return;}
+      target.focus({preventScroll:true});
+      const bounds=this.center.getBoundingClientRect(),rect=row.getBoundingClientRect();
+      if(rect.top<bounds.top+4||rect.top+Math.min(420,this.center.clientHeight-16)>bounds.bottom)
+        this.center.scrollTop+=rect.top-bounds.top-8;
+      this.workspaceAnchors.library=this.captureWorkspaceAnchor('library',row);
+    }
+    hasSource(item) {
       return !!item && this.plan.entries.some(entry=>entry.kind!=='section'&&((item.id&&entry.sourceId===item.id)||entry.sourcePath===item.path));
+    }
+    previewAlreadyAdded() {return this.hasSource(this.selectedItem);}
+    syncAddButton(row,item) {
+      const added=this.hasSource(item);
+      const add=row.querySelector('.mwb-assembly-add');
+      row.classList.toggle('is-added',added);
+      add.textContent=added?'已加入':'加入';
+      add.disabled=added||this.scanBusy||this.actionBusy;
+      add.setAttribute('aria-label',add.textContent+' · '+item.title);
+      add.title=added?'此素材已在当前编排中':'追加到编排末尾';
+    }
+    syncAddedQuestions() {
+      // Adding a question changes only membership. Keep the existing lazy previews,
+      // currently loaded batch and focus targets intact across add and undo.
+      for(const row of this.results?.querySelectorAll('.mwb-assembly-result[data-source-id]')||[]){
+        const {sourceId:id,sourcePath:path}=row.dataset;
+        if(row.classList.contains('is-added')!==this.hasSource({id,path}))
+          this.syncAddButton(row,{id,path,title:row.querySelector('.mwb-assembly-result-title').textContent});
+      }
+      this.updateSelectedRows();
     }
     selectionContext() {
       return JSON.stringify({filters:this.filters,usage:this.usageFilter,usageGeneration:this.usageGeneration,plan:this.plan,count:this.selectionCount,scan:this.scanGeneration,settings:this.settings});
@@ -11780,6 +12312,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     }
     clearSelection(message = '') {
       if(this.selection) {
+        if(this.candidateNotice)this.setStatus(message);
         this.selection=null;
         this.selectionNotice=message;
         this.renderSelection();
@@ -11805,6 +12338,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         // applied even if an old button is held by a delayed click handler.
         if(this.selection) {
           this.selection=null;this.selectionNotice='抽题数量已变化，请重新生成候选。';
+          if(this.candidateNotice)this.setStatus(this.selectionNotice);
           this.releaseInlinePreviews('candidates');
           this.selectionRows?.replaceChildren();
           if(this.selectionSummary)this.selectionSummary.textContent=this.selectionNotice;
@@ -11866,9 +12400,14 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       if(this.pendingSearch)this.commitSearch();
       try {
         const result=core.selectQuestions(this.usageIndex(),this.filters,this.plan,Number(this.selectionCount));
+        if(this.previousResults){
+          this.previousResults=null;
+          this.activeFilters.querySelector('.mwb-recover-results')?.remove();
+          this.activeFilters.hidden=!this.activeFilters.childElementCount;
+        }
         this.selection={...result,index:this.index,context:this.selectionContext()};
         this.selectionNotice='';this.renderSelection();
-        this.setStatus(`已生成 ${result.items.length} 道候选题，核对后可加入编排。`);
+        this.setStatus(`已生成 ${result.items.length} 道候选题，核对后可加入编排。`,false,true);
       } catch(error) {
         this.clearSelection();this.selectionNotice=errorText(error);this.renderSelection();
         this.setStatus(errorText(error),true);
@@ -11917,21 +12456,34 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const {nodes,nodeOrder}=this.filterCatalog();
       return [...keys].filter(key=>nodes.has(key)).sort((a,b)=>nodeOrder.get(a)-nodeOrder.get(b)).map(key=>nodes.get(key));
     }
-    add(item) {
+    add(item,similarSource=null) {
       if(this.closed||this.actionBusy||this.scanBusy) return;
       if (!this.index.items.includes(item)) {
         const current=this.index.items.find(candidate=>candidate.path===item.path && candidate.key===item.key && candidate.fingerprint===item.fingerprint);
         if (!current) {this.notice('素材已变化，请重新选择');return;}
         item=current;
       }
-      try {this.setPlan(core.addItem(this.plan,item),'加入素材');this.setStatus(`已加入${item.kind==='knowledge'?'整篇知识':'题目'}：${item.title}`);}
+      try {
+        if(this.hasSource(item)){this.setStatus('已在编排中，未重复加入：'+item.title);return false;}
+        const next=core.addItem(this.plan,item);
+        const question=item.kind==='question';
+        if(question){
+          const focused=this.contentEl.ownerDocument.activeElement;
+          if(focused?.matches('.mwb-assembly-add'))focused.closest('.mwb-assembly-result')?.querySelector('.mwb-assembly-result-title')?.focus({preventScroll:true});
+          if(focused?.matches('.mwb-assembly-preview-add'))this.preview.querySelector('.mwb-assembly-preview-back')?.focus({preventScroll:true});
+        }
+        this.setPlan(next,question?'加入题目 '+item.title:'加入素材',this.pendingBlueprintRun,question);
+        if(question)this.undoStep.addOrigin={path:similarSource||item.path,similar:!!similarSource};
+        this.setStatus(question?`已加入 ${item.title} · 共 ${next.entries.filter(entry=>entry.kind==='question').length} 题，可撤销上一步`:'已加入整篇知识：'+item.title);
+        return true;
+      }
       catch(error){this.setStatus(errorText(error),true);this.notice(errorText(error));}
     }
     async showItem(item,origin) {
       if(this.closed) return;
       const active=this.contentEl.ownerDocument.activeElement;
       if(origin||!this.center.classList.contains('is-previewing')||!this.preview.contains(active)){
-        this.previewReturn={path:item.path,kind:item.kind,
+        this.previewReturn={path:item.path,kind:item.kind,footer:origin==='footer',
           candidates:origin==='candidates'||(!origin&&!!active?.closest?.('.mwb-assembly-selection-row')),
           centerTop:this.center.scrollTop,resultsTop:this.results.scrollTop,candidatesTop:this.selectionRows?.scrollTop||0};
       }
@@ -11979,7 +12531,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if(this.results)this.results.scrollTop=returnTo?.resultsTop||0;
         if(this.selectionRows)this.selectionRows.scrollTop=returnTo?.candidatesTop||0;
         if(this.center)this.center.scrollTop=returnTo?.centerTop||0;
-        const target=row?.querySelector('.mwb-assembly-result-title');
+        const target=row?.querySelector(returnTo?.footer?'.mwb-assembly-card-open':'.mwb-assembly-result-title');
         (target||this.searchInput)?.focus({preventScroll:true});
       }
     }
@@ -12055,6 +12607,97 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         const sectionIndex=core.getSections(plan).findIndex(section=>section.entryId===entryId);
         return core.moveSection(plan,entryId,sectionIndex+direction);
       },row);
+    }
+    reviewReplacement(dialog,card,candidate,original,item) {
+      const entries=this.plan.entries;
+      const index=entries.findIndex(e=>e.entryId===dialog.entryId);
+      if(index<0||!original)return;
+      const entry=entries[index];
+      const target='第 '+entries.slice(0,index+1).filter(e=>e.kind==='question').length+' 题';
+      const open=dialog.button(card,'核对替换'+target,()=>{
+        if(!card.isConnected||!dialog.current(dialog.candidateSnapshot)){dialog.invalidate();return;}
+        dialog.results.querySelector('.mwb-change-review')?.remove();
+        const panel=dialog.el('section',null,undefined,'mwb-change-review');
+        open.after(panel);
+        panel.setAttribute('aria-label','替换前核对');
+        dialog.el('strong',panel,target+' · 编排第 '+(index+1)+' 项');
+        for(const [label,source] of [['原题',original],['候选',item]]){
+          const line=dialog.el('div',panel,undefined,'mwb-review-source');
+          dialog.el('b',line,label+' · '+(source.id||source.title)+' · 难度 '+(source.difficulty??'未填'));
+          dialog.el('span',line,[source.metadata?.source,source.path].filter(Boolean).join(' · '),'mwb-assembly-muted');
+        }
+        dialog.el('div',panel,'保留卷内标题「'+entry.title+'」 · '+(entry.role?'角色 '+entry.role:'角色沿用题卡')+
+          (entry.score!=null?' · '+entry.score+' 分':' · 未设分值'));
+        dialog.el('div',panel,describeQuotaChange(dialog.run,entry.entryId,false,dialog.unlockInput.checked));
+        const message=dialog.el('div',panel,undefined,'mwb-review-message');message.setAttribute('role','status');
+        const controls=dialog.el('div',panel,undefined,'mwb-review-buttons');
+        const cancel=dialog.button(controls,'取消',()=>{panel.remove();open.focus();open.scrollIntoView({block:"nearest"});});
+        const confirm=dialog.button(controls,'确认替换'+target,async()=>{
+          if(!panel.isConnected||!dialog.current(dialog.candidateSnapshot)){dialog.invalidate();return;}
+          message.textContent='正在复核来源与配额…';
+          await dialog.apply(candidate.key);
+          if(!dialog.closed&&panel.isConnected){
+            message.textContent=dialog.statusEl.textContent;
+            confirm.dataset.unavailable='true';confirm.disabled=true;cancel.focus({preventScroll:true});
+          }
+        });
+        confirm.classList.add('mod-cta');
+        cancel.focus({preventScroll:true});
+        const reveal=()=>{
+          if(!panel.isConnected||panel.ownerDocument.activeElement!==cancel)return;
+          panel.scrollIntoView({block:'center',behavior:'instant'});
+          cancel.scrollIntoView({block:'nearest',behavior:'instant'});
+        };
+        reveal();
+        panel.ownerDocument.defaultView.requestAnimationFrame(reveal);
+      });
+      open.classList.add('mwb-review-open');
+    }
+    async reviewRemoval(row,button,entryId,kind) {
+      if(this.closed||this.actionBusy||this.scanBusy||!row.isConnected)return;
+      const snapshot=this.plan,run=this.pendingBlueprintRun;
+      const index=snapshot.entries.findIndex(e=>e.entryId===entryId);
+      if(index<0)return;
+      const entry=snapshot.entries[index],menu=button.closest('details');
+      this.arrangementList.querySelector('.mwb-change-review')?.remove();
+      const panel=this.el('section',menu,'mwb-change-review');
+      const current=()=>!this.closed&&this.workspaceMode==='arrangement'&&panel.isConnected&&menu.open&&
+        this.plan===snapshot&&this.pendingBlueprintRun===run&&!this.actionBusy&&!this.scanBusy;
+      this.el('strong',panel,'','移除'+kind+' · 编排第 '+(index+1)+' 项');
+      this.el('div',panel,'','「'+entry.title+'」'+(entry.score!=null?' · '+entry.score+' 分':'')+
+        (entry.fragmentRef?' · 已选 '+entry.fragmentRef.ids.join('、'):''));
+      if(entry.kind==='section')this.el('div',panel,'','仅移除分区标题，下方内容全部保留。');
+      else this.el('div',panel,'mwb-assembly-muted','只移除本项，保留源文件和其他条目。 '+entry.sourcePath);
+      const message=this.el('div',panel,'mwb-review-message','正在核对配额…');message.setAttribute('role','status');
+      const actions=this.el('div',panel,'mwb-review-buttons');
+      const cancel=this.button(actions,'取消',()=>{panel.remove();button.focus();});
+      const reveal=()=>{
+        if(!panel.isConnected||panel.ownerDocument.activeElement!==cancel)return;
+        panel.scrollIntoView({block:'center',behavior:'instant'});
+        cancel.scrollIntoView({block:'nearest',behavior:'instant'});
+        this.workspaceAnchors.arrangement=this.captureWorkspaceAnchor('arrangement',row);
+      };
+      cancel.focus({preventScroll:true});reveal();
+      try {
+        let active=run,records=[];
+        if(!active){
+          records=await service.listMatchingBlueprintRuns(snapshot,{isCurrent:current});
+          if(records.length===1&&current())active=await service.loadBlueprintRun(records[0].path,snapshot);
+        }
+        if(!current()){panel.remove();return;}
+        message.textContent=active?describeQuotaChange(active,entryId,true,false):'';
+        if(run||records.length)panel.insertBefore(this.el('div',null,'mwb-review-warning',run?
+          '移除后将放弃本次待保存的配额记录。撤销可恢复，历史记录保留。':
+          '移除后新编排不再匹配原有的 '+records.length+' 份配额记录。历史记录保留。'),actions);
+        const confirm=this.button(actions,entry.kind==='section'?'确认仅移除标题':'确认移除'+kind,()=>{
+          if(!current()){panel.remove();this.setStatus('编排已变化，未移除。请重新核对。',true);return;}
+          const next=core.removeEntry(snapshot,entryId);
+          this.setPlan(next,'移除'+kind,null);
+          this.setStatus('已移除'+kind+'，可撤销上一步。'+(run?'待保存的配额记录已取消。':''));
+          this.undoButton.focus({preventScroll:true});
+        });
+        confirm.classList.add('mod-warning');reveal();panel.ownerDocument.defaultView.requestAnimationFrame(reveal);
+      }catch(error){if(panel.isConnected)message.textContent='配额核对未完成，未移除。'+errorText(error);}
     }
     changeArrangement(entryId,change,row,label = '移动编排项') {
       if(this.closed||this.workspaceMode!=='arrangement'||this.actionBusy||this.scanBusy)return;
@@ -12477,7 +13120,11 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           });
         }
         if(entry.score!=null)this.el('span',header,'mwb-assembly-badge',entry.score+' 分');
-        if(entry.fragmentRef)this.el('span',header,'mwb-assembly-badge','选用 '+entry.fragmentRef.ids.length+' 个片段');
+        if(entry.fragmentRef){
+          const ids=entry.fragmentRef.ids;
+          const label=entry.kind==='question'&&ids.length===1&&ids[0].length<=16?'小问 '+ids[0]:'选用 '+ids.length+' 个片段';
+          this.el('span',header,'mwb-assembly-badge',label).title=ids.join('、');
+        }
         const action=(parent,label,key,callback)=>{
           const button=this.button(parent,label,callback);button.dataset.arrangementAction=key;return button;
         };
@@ -12495,7 +13142,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           if(more.open){
             this.arrangementMenuOpen.add(entry.entryId);
             for(const other of list.querySelectorAll('.mwb-assembly-arrangement-more[open]'))if(other!==more)other.open=false;
-          }else this.arrangementMenuOpen.delete(entry.entryId);
+          }else {this.arrangementMenuOpen.delete(entry.entryId);more.querySelector('.mwb-change-review')?.remove();}
         });
         more.addEventListener('keydown',event=>{if(event.key==='Escape'){event.preventDefault();event.stopPropagation();more.open=false;toggle.focus({preventScroll:true});}});
         const actions=this.el('div',more,'mwb-assembly-arrangement-actions');
@@ -12511,6 +13158,12 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if(entry.kind!=='section'){
           const source=action(actions,'打开原文','source',()=>{if(row.isConnected)return service.openSource(item?.path||entry.sourcePath);});
           source.setAttribute('aria-label',`打开原文：${item?.path||entry.sourcePath}`);
+          if(openPresentation){
+            const start=action(actions,'从此项投影','project',()=>{
+              if(row.isConnected)openPresentation(this,{entryId:entry.entryId,button:start});
+            });
+            start.setAttribute('aria-label','从'+kind+'开始投影');
+          }
           this.renderEntryContentSettings(actions,row,entry,item,status);
         }
         if(entry.kind==='question'&&openFamily){
@@ -12522,7 +13175,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           const replace=action(actions,'相似换题','similarity',()=>{if(row.isConnected)openSimilarity(this,{entryId:entry.entryId});});
           replace.dataset.arrangementMutate='true';replace.title='按题族、考点或方法选择候选，并核对配额与来源';
         }
-        const remove=action(actions,entry.kind==='section'?'移除分区标题':'移除','remove',()=>this.changeArrangement(entry.entryId,plan=>core.removeEntry(plan,entry.entryId),row,'移除编排项'));
+        const remove=action(actions,section?'移除分区标题':'移除','remove',()=>this.reviewRemoval(row,remove,entry.entryId,kind));
+        remove.setAttribute('aria-label',section?'仅移除'+kind+'标题':'移除'+kind+' · '+entry.title);
         remove.dataset.arrangementMutate='true';remove.classList.add('mwb-assembly-remove');
         if(section)remove.title='只移除分区标题，下方内容保留。';
         this.el('p',more,'mwb-assembly-muted',section?`第 ${sectionIndex+1} 个分区，共 ${sections.length} 个；整体移动标题及下方 ${section.end-section.start-1} 项内容，直到下一个分区。移除标题会保留内容。`:`第 ${index+1} 项，共 ${this.plan.entries.length} 项；位置包含题目、知识和分区。`);
@@ -12665,6 +13319,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           } catch(error) {recordError=error;}
         }
         if (this.closed) return;
+        this.failedRun=recordError?pendingRun:null;
+        this.savedRunPlan=recordPath && JSON.stringify(this.plan)===serialized?this.plan:null;
         this.planPath = path;
         if (asNew) this.undoStep = null;
         else if (this.undoStep) {
@@ -14354,9 +15010,9 @@ class PreviewModal extends Modal {
     settingsMenu.addEventListener('toggle', () => {if (settingsMenu.open) { moreMenu.open = false; trialMenu.open = false; }});
     moreMenu.addEventListener('toggle', () => {if (moreMenu.open) { settingsMenu.open = false; trialMenu.open = false; }});
     trialMenu.addEventListener('toggle', () => {if (trialMenu.open) { settingsMenu.open = false; moreMenu.open = false; }});
-    const student = modeControls.createEl('button', { text: '学生版' });
-    const teacher = modeControls.createEl('button', { text: '教师版' });
-    const originalDocument = this.documentMode ? modeControls.createEl('button', { text: '原文预览' }) : null;
+    const student = modeControls.createEl('button', { text: '查看学生版' });
+    const teacher = modeControls.createEl('button', { text: '查看教师版' });
+    const originalDocument = this.documentMode ? modeControls.createEl('button', { text: '查看原文' }) : null;
     if (originalDocument) originalDocument.title = '按原文渲染，不转换答案和解析的显隐';
     this.modeButtons = {student,teacher,document:originalDocument};
     moreControls.createEl('small', {text:this.sourceReadHint()});
@@ -14382,20 +15038,7 @@ class PreviewModal extends Modal {
     this.startSourceWatch();
     const print = primaryControls.createEl('button', { text: `保存${this.editionLabel()} PDF` });
     this.singlePdfButton = print;
-    const openPdfButton = moreControls.createEl('button', { text: '打开已保存 PDF' });
-    openPdfButton.style.display = 'none';
-    this.openPdfButton = openPdfButton;
-    openPdfButton.title = '使用操作系统默认 PDF 阅读器打开上次成功保存的文件';
-    openPdfButton.onclick = async () => {
-      moreMenu.open = false;
-      if (!this.lastSavedPdfPath) return;
-      try {
-        await openExportedPdf(this.app, this.lastSavedPdfPath);
-      } catch (error) {
-        new Notice('打开 PDF 失败：' + (error?.message || error), 10000);
-      }
-    };
-    const dual = primaryControls.createEl('button', {cls:'mwb-primary-export', text: '保存双版 PDF' });
+    const dual = primaryControls.createEl('button', {cls:'mwb-primary-export', text: '保存师生双版 PDF' });
     dual.title = '保存学生版和教师版 PDF；两版均生成成功后开始保存，保存结果分别显示';
 
     const ratioLabel = settingsControls.createEl('label', { cls: 'mwb-setting-label', text: '等高留白' });
@@ -15787,6 +16430,10 @@ class PreviewModal extends Modal {
   async exportPdf({save=true,printAfter=false} = {}) {
     const job = this.beginExport(printAfter ? 'print' : 'pdf');
     if (!job) return;
+    const item = {label:this.editionLabel(), state:'rendering'};
+    const report = {summary:'正在生成' + item.label + ' PDF…',items:[item]};
+    this.lastDualExportReport=report;
+    this.showDualExportReport(report);
     this.status.setText('正在准备 A4 打印页面、核验 PDF…');
     try {
       await this.prepareExportEvidence(job);
@@ -15813,6 +16460,10 @@ class PreviewModal extends Modal {
           const bytes=buffer.buffer.slice(buffer.byteOffset,buffer.byteOffset+buffer.byteLength);
           const savedPath=`${OUTPUT_DIR}/${name}`;
           this.recordExportArtifact(job,{artifactId:'pdf-'+job.mode,kind:'pdf',edition:job.mode,state:'saving',path:savedPath,bytes:buffer});
+          item.attemptedPath=savedPath;
+          item.state='saving';
+          report.summary='正在保存' + item.label + ' PDF…';
+          this.showDualExportReport(report);
           await this.app.vault.createBinary(savedPath,bytes);
           job.savedPath=savedPath;
           this.recordExportArtifact(job,{artifactId:'pdf-'+job.mode,state:'saved',bytes:buffer});
@@ -15828,6 +16479,7 @@ class PreviewModal extends Modal {
       const printMessage=!printAfter?'':printOutcome?.success?'；打印任务已提交到系统':
         `；打印取消或失败：${printOutcome?.reason || '未知原因'}`;
       const pagination=pdf.mwbPrintReport;
+      item.pages=pagination?.pages;
       this.recordExportArtifact(job,{artifactId:'pdf-'+job.mode,kind:'pdf',edition:job.mode,state:job.savedPath ? 'saved' : 'prepared',
         bytes:pdf,pages:pagination?.pages,printReport:{pagination,printOutcome}});
       job.completed = true;
@@ -15837,12 +16489,28 @@ class PreviewModal extends Modal {
         (pagination ? `；${pagination.pages} 页` : '')+
         (pagination?.relaxedGroupBindings?.length ? `；${pagination.relaxedGroupBindings.length} 处超长题组已续页` : '')+
         partialLabel+this.resourceSummary(job));
+      report.summary=(job.savedPath?'PDF 已保存':'PDF 已生成，未保存')+partialLabel+printMessage;
       new Notice((job.savedPath?'PDF 已保存':'PDF 已生成')+partialLabel+printMessage,8500);
     } catch(error) { job.failure = error; this.reportExportFailure(job, error); }
     finally {
       for (const artifact of job.artifacts.values()) if (artifact.state === 'saving')
         this.recordExportArtifact(job,{...artifact,state:'unverified'});
       await this.finishExportEvidence(job,job.savedPath ? 'saved' : job.completed ? 'generated' : job.failure?.name === 'AbortError' ? 'cancelled' : 'failed',job.failure);
+      if (job.savedPath) {
+        item.state='saved';
+        item.savedPath=job.savedPath;
+        if (job.failure) report.summary='PDF 已写入，后续操作中断';
+      } else if (item.attemptedPath) {
+        item.state='unverified';
+        item.unverifiedPath=item.attemptedPath;
+        report.summary='保存中断，请核对目标文件';
+      } else if (job.failure) {
+        item.state=job.failure.name==='AbortError'?'cancelled':'failed';
+        report.summary=item.state==='failed'?'PDF 生成失败':'PDF 生成已取消';
+      } else item.state='prepared';
+      if (job.failure) report.error=job.failure.message || String(job.failure);
+      report.finishedAt=new Date().toISOString();
+      this.showDualExportReport(report);
       this.finishExport(job);
     }
   }
@@ -15942,24 +16610,35 @@ class PreviewModal extends Modal {
     const panel = this.dualReportEl;
     panel.empty();
     panel.style.display = '';
-    panel.createEl('strong', {text:report.summary});
+    panel.classList.add('mwb-pdf-results');
+    if (!report.finishedAt && this.exportRecordEl) this.exportRecordEl.style.display='none';
+    panel.createEl('strong', {text:(report.finishedAt?'上次导出 · ':'') + report.summary});
     const states = {pending:'尚未生成', rendering:'正在生成', prepared:'已生成，尚未保存',
       saving:'正在保存', saved:'已保存', failed:'失败', unverified:'写入结果未确认，请核对目标文件', cancelled:'已取消，未保存', 'not-run':'未执行'};
+    if (report.error) panel.createEl('p', {text:report.error});
     for (const item of report.items) {
       const row = panel.createDiv();
       row.createEl('span', {text:`${item.label}：${states[item.state] || item.state}` +
         (item.pages ? `（${item.pages} 页）` : '') + (item.savedPath || item.unverifiedPath ? ` ${item.savedPath || item.unverifiedPath}` : '')});
       if (item.savedPath) {
-        const open = row.createEl('button', {text:'打开' + item.label + ' PDF'});
-        open.onclick = async () => {
-          try { await openExportedPdf(this.app, item.savedPath); }
-          catch (error) { new Notice('打开 PDF 失败：' + (error?.message || error), 10000); }
-        };
+        const feedback = row.createEl('small');
+        feedback.hidden=true;
+        for (const [label,reveal] of [['打开 PDF',false],[typeof process!=='undefined'&&process.platform==='darwin'?'在 Finder 中显示':'在文件夹中显示',true]]) {
+          const button=row.createEl('button',{text:label});
+          button.setAttribute('aria-label',label+' · '+item.label);
+          button.onclick=async()=>{
+            feedback.hidden=true;
+            try { await openExportedPdf(this.app,item.savedPath,null,reveal); }
+            catch(error) { feedback.textContent=label+'失败：'+(error?.message||error); feedback.hidden=false; }
+          };
+        }
       }
     }
-    if (report.error) panel.createEl('p', {text:report.error});
-    if (this.appendDiagnosticLink) for (const item of report.diagnosticItems || [])
-      this.appendDiagnosticLink(panel,item.label,item.target);
+    if (this.appendDiagnosticLink && report.diagnosticItems?.length) {
+      const details=panel.createEl('details');
+      details.createEl('summary',{text:'查看相关源文件（'+report.diagnosticItems.length+'）'});
+      for (const item of report.diagnosticItems) this.appendDiagnosticLink(details,item.label,item.target);
+    }
     this.updateCompactStatus();
   }
 
@@ -16111,7 +16790,8 @@ module.exports = class MathsemblePlugin extends Plugin {
       new Notice('Mathsemble 安装清单与代码不一致：请将同一版本的三个文件安装到 mathsemble 目录，然后重启。', 12000);
       throw new Error('Mathsemble plugin ID mismatch: expected mathsemble');
     }
-    this.embeddedCardDisplay = mwbEmbeddedCardDisplay((await this.loadData?.())?.embeddedCardDisplay);
+    this.rawEmbeddedDisplay=(await this.loadData?.())?.embeddedCardDisplay;
+    this.embeddedCardDisplay = mwbEmbeddedCardDisplay(this.rawEmbeddedDisplay);
     const embeddedViews = new Map();
     const readingAnswerViews = new Map();
     const syncReadingAnswerViews = () => {
@@ -16168,8 +16848,9 @@ module.exports = class MathsemblePlugin extends Plugin {
     this.register?.(() => assemblyService.disposeBrowseIndex());
     if (PluginSettingTab && typeof this.addSettingTab === 'function') {
       this.addSettingTab(mwbEmbeddedSettingsTab(this, async next => {
-        await assemblyService.saveEmbeddedCardDisplay(next);
-        this.embeddedCardDisplay = next;
+        await assemblyService.saveEmbeddedCardDisplay(next,this.rawEmbeddedDisplay);
+        this.rawEmbeddedDisplay=next;
+        this.embeddedCardDisplay=mwbEmbeddedCardDisplay(next);
         syncReadingAnswerViews();
       }));
     }
@@ -16206,9 +16887,10 @@ module.exports = class MathsemblePlugin extends Plugin {
         const LibraryModal=mwbAssemblyLibraryUi({Modal,Notice,service:libraryService,getPlan:()=>mwbAssemblyCore.validatePlan(view.plan)});
         view.libraryModal=new LibraryModal(this.app);view.libraryModal.open();
       },
-      openPresentation:view=>{
+      openPresentation:(view,origin)=>{
         if(view.closed||view.actionBusy||view.scanBusy||view.presentationModal&&!view.presentationModal.closed)return;
-        view.presentationModal=new PresentationModal(this.app,this,view);view.presentationModal.open();
+        view.planMenu.open=false;
+        view.presentationModal=new PresentationModal(this.app,this,view,origin||{button:view.planMenu.querySelector('summary')});view.presentationModal.open();
       },
       openFamily:(view,entryId)=>{
         if(view.closed||view.actionBusy||view.scanBusy)return;
@@ -16451,4 +17133,3 @@ module.exports = class MathsemblePlugin extends Plugin {
     });
   }
 };
-

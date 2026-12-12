@@ -54,7 +54,7 @@ async function browserCases(sources,css) {
   records.push({path:'知识/集合.md',kind:'knowledge',metadata:{id:'K1',title:'集合',subject:'高中数学',knowledge_nodes:['集合']},markdown:'集合知识正文'});
   let index=core.buildIndex(records),saved=null;const opened=[];
   const scan=async()=>index;
-  const service={loadSettings:async()=>({questionRoots:['题库'],knowledgeRoots:['知识'],recursive:true}),scan,
+  const service={listMatchingBlueprintRuns:async()=>[],loadSettings:async()=>({questionRoots:['题库'],knowledgeRoots:['知识'],recursive:true}),scan,
     listPlans:async()=>saved?[{path:'方案/布局.json',title:saved.title}]:[],saveSettings:async()=>{},openSource:async source=>{opened.push(source);},
     savePlan:async plan=>{saved=JSON.parse(JSON.stringify(plan));return '方案/布局.json';},loadPlan:async()=>saved,
     exportMarkdown:async()=> 'out/布局.md',preview:async()=>{},
@@ -155,7 +155,13 @@ async function browserCases(sources,css) {
     await action('down');ok(view.plan.entries.at(-1).entryId===id,'down control did not move source');
     await action('up');ok(view.plan.entries[0].entryId===id,'up control did not move source');
     await action('source');ok(opened.at(-1)===records[0].path,'source menu opened the wrong note');
-    await action('remove');ok(!view.plan.entries.some(entry=>entry.entryId===id),'remove control did not remove source');
+    await action('remove');
+    const review=row().querySelector('.mwb-change-review');
+    ok(review&&doc.activeElement===button(review,'取消'),'removal review should focus cancellation');
+    button(review,'取消').click();await pause();
+    ok(row()&&!row().querySelector('.mwb-change-review'),'cancelling removal changed the arrangement');
+    await action('remove');row().querySelector('.mwb-change-review .mod-warning').click();await pause();
+    ok(!view.plan.entries.some(entry=>entry.entryId===id),'confirmed removal did not remove source');
     ok(records[0].metadata.role==='训练','UI edit changed source metadata');
     view.root.querySelector('.mwb-assembly-mode-nav [data-mode="library"]').click();await pause();
     await click(view.root,'保存方案');ok(!view.dirty&&view.root.querySelector('.mwb-assembly-save-state')?.textContent.includes('已保存'),'save indication did not update');

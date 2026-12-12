@@ -45,7 +45,7 @@ async function browserCases(sources,css) {
       constructor(){super();this.contentEl=host;this.children=new Set();this.app={workspace:{requestSaveLayout(){},async revealLeaf(){}}};}
       addChild(child){this.children.add(child);child.load();}removeChild(child){this.children.delete(child);child.unload();}
     }
-    const service={loadSettings:async()=>({questionRoots:['题库'],knowledgeRoots:['知识'],recursive:true}),scan:async()=>index,
+    const service={listMatchingBlueprintRuns:async()=>[],loadSettings:async()=>({questionRoots:['题库'],knowledgeRoots:['知识'],recursive:true}),scan:async()=>index,
       listPlans:async()=>stored?[{path:'方案/分区.json',title:stored.title}]:[],saveSettings:async()=>{},
       savePlan:async plan=>{stored=clone(plan);saved.push(stored);return '方案/分区.json';},loadPlan:async()=>clone(stored),
       openSource:async path=>{opened.push(path);},exportMarkdown:async()=>{throw Error('moving must not export Markdown');},
@@ -148,7 +148,10 @@ async function browserCases(sources,css) {
     const f=await fixture();await act(f,'Q2','down');equal(sequence(f),['P','A','Q1','K1','B','Q2','Q3','C','D','Q4','K2'],'question down moved a surrounding block');invariant(f);
     await drag(f,'K1','Q4');equal(sequence(f),['P','A','Q1','B','Q2','Q3','C','D','Q4','K1','K2'],'knowledge drag moved other entries');invariant(f);
     ok(action(f,'A','remove').textContent==='移除分区标题','section removal must name its header-only behavior');
-    const before=f.view.plan.entries.filter(entry=>entry.entryId!==f.ids.get('A'));await act(f,'A','remove');equal(f.view.plan.entries,before,'removing a section title removed its content');
+    const before=f.view.plan.entries.filter(entry=>entry.entryId!==f.ids.get('A'));await act(f,'A','remove');
+    const confirm=row(f,'A').querySelector('.mwb-change-review .mod-warning');
+    ok(confirm?.textContent==='确认仅移除标题','section review must retain its children');
+    confirm.click();await pause();equal(f.view.plan.entries,before,'removing a section title removed its content');
     ok(JSON.stringify(records)===originalSources,'removal wrote original sources');
   });
 

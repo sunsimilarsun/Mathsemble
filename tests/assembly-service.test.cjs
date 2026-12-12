@@ -375,6 +375,19 @@ test('concurrent embedded-card and assembly preferences survive each other and p
   assert.deepEqual(f.writes,[]);
 });
 
+test('a stale display edit cannot overwrite a newer preference and undo can restore absence',async()=>{
+  const f=fixture({},{untouched:true});
+  const first={showTitle:false,metaSelections:{future:['opaque']}},later={showFilename:false};
+  const write=f.service.saveEmbeddedCardDisplay(first,undefined);
+  const stale=f.service.saveEmbeddedCardDisplay(later,undefined);
+  await write;
+  await assert.rejects(stale,/已在别处变化/);
+  assert.deepEqual(f.getStored(),{untouched:true,embeddedCardDisplay:first});
+  await f.service.saveEmbeddedCardDisplay(undefined,first);
+  assert.deepEqual(f.getStored(),{untouched:true});
+  assert.deepEqual(f.writes,[]);
+});
+
 test('plans save and reload under their dedicated folder with no source writes',async()=>{
   const f=await prepared(); const path=await f.service.savePlan(f.plan);
   assert.match(path,/^Mathsemble\/组题方案\/集合复习_.*\.json$/);

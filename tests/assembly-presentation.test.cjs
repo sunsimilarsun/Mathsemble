@@ -88,6 +88,18 @@ async function browserCases(moduleSource,css) {
       ok(f.modal.body.getBoundingClientRect().height>0,'presentation collapsed');
     }finally{f.modal.close();}ok(f.guards()===0&&f.owners.every(owner=>!owner.loaded),'watcher/component leaked');
   });
+  await check('blur and Escape hide a revealed answer and a repeated shortcut cannot reveal it',async()=>{
+    const f=make();try{
+      await f.modal.open();
+      const key=repeat=>f.modal.reveal.dispatchEvent(new KeyboardEvent('keydown',{key:'a',bubbles:true,repeat,cancelable:true}));
+      key(true);await tick();ok(!f.modal.revealed,'auto repeat revealed an answer');
+      key(false);await tick();ok(f.modal.revealed,'the focused button blocked the shortcut');
+      window.dispatchEvent(new Event('blur'));await tick();
+      ok(!f.modal.revealed&&!f.modal.body.textContent.includes('PRIVATE'),'blur left teacher content on screen');
+      await f.modal.toggle();f.modal.onEscapeKey(new KeyboardEvent('keydown',{key:'Escape',cancelable:true}));await tick();
+      ok(!f.modal.closed&&!f.modal.revealed&&!f.modal.body.textContent.includes('PRIVATE'),'Escape left the answer visible');
+    }finally{f.modal.close();}
+  });
   await check('slow teacher render cannot reappear after hiding or navigation',async()=>{
     const f=make({slow:true});try{
       await f.modal.open();const revealing=f.modal.toggle();await tick();await f.modal.move(1);f.release();await revealing;
@@ -113,6 +125,6 @@ test('classroom presentation browser lifecycle and keyboard regression', {skip:!
     const src=fs.readFileSync(path.join(root,'src/assembly-presentation.cjs'),'utf8'),css=fs.readFileSync(path.join(root,'styles/assembly.css'),'utf8');
     const script=`(${browserCases.toString()})(${JSON.stringify(src)},${JSON.stringify(css)}).then(value=>{const el=document.createElement('pre');el.id='mwb-test-results';el.textContent=JSON.stringify(value);document.body.append(el);})`;
     const file=path.join(dir,'test.html');fs.writeFileSync(file,'<!doctype html><body><script>'+script.replace(/<\/script/gi,'<\\/script')+'</script>');
-    const result=await runChromeDocument(chrome,file,path.join(dir,'profile'));assert.equal(result.length,5);assert.deepEqual(result.filter(row=>!row.ok),[]);
+    const result=await runChromeDocument(chrome,file,path.join(dir,'profile'));assert.equal(result.length,6);assert.deepEqual(result.filter(row=>!row.ok),[]);
   }finally{fs.rmSync(dir,{recursive:true,force:true,maxRetries:20,retryDelay:100});}
 });

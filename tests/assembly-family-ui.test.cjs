@@ -52,7 +52,8 @@ async function browserCases(sources) {
     }else plan=core.addItem(base,index.items[0]);
     file('题库/B.md',question('B'));file('题库/C.md',question('C',{type:'fill_blank',difficulty:4}));file('题库/D.md',question('D',{family:'另一族'}));
     for(let i=0;i<extra;i++)file('题库/X'+i+'.md',question('X'+i));index=await service.scan();
-    const view={plan,settings:clone(stored.assemblySettings),filters:clone(filters),index,closed:false,actionBusy:false,scanBusy:false,
+    const {reviewReplacement,hasSource}=createView({ItemView,Component,core,service}).prototype;
+    const view={reviewReplacement,hasSource,plan,settings:clone(stored.assemblySettings),filters:clone(filters),index,closed:false,actionBusy:false,scanBusy:false,
       pendingBlueprintRun:mode==='pending'?run:null,populateFilters(){},renderTree(){},setPlan(value,_label,run){this.plan=value;this.pendingBlueprintRun=run;this.dirty=true;},setStatus(text){this.status=text;}};
     const calls={list:[],load:[],prepare:[],apply:[]},control={listGate:null,prepareGate:null,applyGate:null,applyResultReady:false},original={};
     for(const [key,method]of [['list','listMatchingBlueprintRuns'],['load','loadBlueprintRun'],['prepare','prepareFamilyReplacement'],['apply','applyFamilyReplacement']]){
@@ -76,7 +77,16 @@ async function browserCases(sources) {
     ok(f.modal.runSelect.value==='legacy'&&f.modal.runSelect.disabled,'legacy path is not explicit');ok(f.calls.load.length===0&&f.calls.prepare[0][0].run===undefined,'legacy path fabricated a run');
     eq(cards(f).map(card=>card.dataset.candidateKey),['id:B','id:C'],'wrong same-family candidates');
     ok(f.modal.results.textContent.includes('不推断历史配额'),'legacy boundary not explained');
-    button(chooseCard(f,'B'),'选用此题').click();await until(()=>f.modal.closed,'ordinary replacement did not finish');
+    const card=chooseCard(f,'B'),review=card.querySelector('.mwb-review-open');
+    const snapshot=JSON.stringify(f.view.plan);
+    review.click();await pause();
+    const cancel=button(card,'取消');
+    ok(cancel&&document.activeElement===cancel,'replacement should focus cancellation');
+    ok(card.querySelector('.mwb-change-review').textContent.includes('难度'),'replacement does not identify difficulty');
+    cancel.click();await pause();
+    ok(!card.querySelector('.mwb-change-review')&&JSON.stringify(f.view.plan)===snapshot&&!f.calls.apply.length,'cancel changed the plan');
+    review.click();await pause();
+    card.querySelector('.mwb-change-review .mod-cta').click();await until(()=>f.modal.closed,'ordinary replacement did not finish');
     ok(f.calls.apply[0][1]===wrapper,'UI cloned the WeakMap-issued wrapper');const expected=clone(before),item=f.view.index.items.find(i=>i.id==='B');
     Object.assign(expected.entries[1],{sourceId:item.id,sourcePath:item.path,sourceFingerprint:item.fingerprint});eq(f.view.plan,expected,'replacement changed position/title/role or other plan data');
     ok(!f.view.pendingBlueprintRun&&f.view.dirty,'ordinary replacement fabricated a run or lost dirty state');
@@ -109,7 +119,7 @@ async function browserCases(sources) {
   await check('turning off current filters still preserves known quota filters and no-candidate state cannot apply',async()=>{
     const f=await fixture({mode:'single',filters:{kind:'question',questionType:'fill_blank',query:''}});
     ok(f.modal.candidate.status==='ready'&&!cards(f).length&&f.modal.statusEl.textContent.includes('没有满足'),'empty intersection was hidden or relaxed');
-    ok(!button(f.modal.results,'选用此题'),'zero matches offered an apply control');
+    ok(!f.modal.results.querySelector('.mwb-review-open'),'zero matches offered an apply control');
     f.modal.useFiltersInput.click();await pause();await refresh(f);eq(cards(f).map(card=>card.dataset.candidateKey),['id:B'],'disabling current filters also removed original row filter');
     eq(f.calls.prepare.at(-1)[0].filters,{kind:'question'},'current UI filter opt-out not reflected in request');
   });
@@ -224,6 +234,19 @@ async function browserCases(sources) {
     ok(questionCards(view).length===3,'usage '+usageState+' state still hides members of the family');
     ok(view.results.querySelector('.mwb-assembly-family-title')?.textContent==='题族：同族甲','usage state prevented family destination rendering');
     ok(!view.results.textContent.includes('使用记录待核对'),'family destination is blocked by an irrelevant usage ledger');
+    assertNoNavigationWrite(f,before);
+  });
+
+  await check('family back restores the original filters and focus without touching the plan',async()=>{
+    const f=await fixture({open:false}),view=await openNavigationView(f);
+    const before=navigationSnapshot(f);
+    view.filters={kind:'question',query:'B',questionType:'choice'};
+    view.resetSearchInput();view.populateFilters();view.renderResults();
+    const path='题库/B.md',filters=clone(view.filters);
+    familyButton(view,path).click();await pause();
+    button(view.results,'返回上次结果').click();await pause();
+    eq(view.filters,filters,'return discarded filters');
+    ok(document.activeElement===familyButton(view,path),'return lost its initiating control');
     assertNoNavigationWrite(f,before);
   });
 

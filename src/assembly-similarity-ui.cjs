@@ -101,7 +101,15 @@ module.exports = function createSimilarityModal({Modal,Component,core,service,re
         const missing=(candidate.missing||[]).filter(value=>typeof value==='string');if(missing.length)this.el('p',card,'信息不足：'+missing.join('；'),'mwb-assembly-muted mwb-similarity-missing');
         const delta=source?.difficulty!=null&&item.difficulty!=null?item.difficulty-source.difficulty:null;
         this.el('p',card,delta===null?'难度差异：有题目未填写难度，需人工核对。':delta===0?'难度差异：登记难度相同。':`难度差异：比参照题${delta>0?'高':'低'} ${Math.abs(delta)} 级。`,'mwb-similarity-difficulty');
-        if(this.entryId)this.button(card,'选用此题',()=>this.apply(candidate.key));
+        if(this.entryId)this.view.reviewReplacement(this,card,candidate,source,item);
+        else {
+          const added=this.view.hasSource(item);
+          const add=this.button(card,added?'已加入':'加入编排',()=>this.appendCandidate(wrapper,item));
+          add.className='mwb-similarity-append';
+          add.dataset.unavailable=String(added);
+          add.setAttribute('aria-label',add.textContent+' · '+item.title);
+          add.title=added?'此题已在当前编排中':'追加到编排末尾，保留原题';
+        }
         this.button(card,'打开原文',()=>service.openSource(item.path));
         const content=this.el('div',card,'正在加载题目…','mwb-typography mwb-family-question');scope.queue.push({item,content});
       }
@@ -109,6 +117,26 @@ module.exports = function createSimilarityModal({Modal,Component,core,service,re
     }
     pump(scope) {while(!scope.closed&&scope.active<2&&scope.queue.length){const {item,content}=scope.queue.shift();scope.active++;content.replaceChildren();Promise.resolve().then(()=>{if(!scope.closed)return renderMarkdown(body(item.markdown),content,item.path,scope.owner,scope.controller.signal);}).catch(error=>{if(!scope.closed)content.textContent='预览未完成：'+error.message;}).finally(()=>{scope.active--;this.pump(scope);});}}
     closePreviews() {const scope=this.previewScope;if(!scope)return;scope.closed=true;scope.controller.abort();scope.queue.length=0;this.plugin.removeChild?.(scope.owner);this.previewScope=null;}
+    async appendCandidate(wrapper,item) {
+      if(this.entryId||this.candidate!==wrapper||wrapper.status!=='ready')return;
+      if(!this.current(this.candidateSnapshot)){this.invalidate('编排或条件已变化，请刷新候选。');return;}
+      await this.action('正在核对相似题来源',async options=>{
+        const same=(index,expected)=>expected&&index.items.some(value=>value.key===expected.key&&
+          value.path===expected.path&&value.fingerprint===expected.fingerprint&&!value.identityConflict);
+        const source=this.sourceItem(wrapper);
+        const filters=this.useFiltersInput.checked?{...clone(this.view.filters),kind:'question'}:{kind:'question'};
+        const latest=await service.findSimilarQuestions({sourceKey:this.sourceKey,mode:this.modeSelect.value,filters,excludedKeys:[]},options);
+        if(this.closed||this.candidate!==wrapper)return;
+        if(!options.isCurrent()||!this.current(this.candidateSnapshot)||latest.status!=='ready'||
+            latest.taxonomyDigest!==wrapper.taxonomyDigest||!same(latest.index,source)||!same(latest.index,item)||
+            !same(this.view.index,source)||!same(this.view.index,item)||
+            !latest.candidates.some(row=>row.key===item.key&&row.path===item.path&&row.fingerprint===item.fingerprint)){
+          this.invalidate('来源或条件已变化，未加入。请刷新素材后重新查找。');return;
+        }
+        if(this.view.add(item,source.path))this.close();
+        else this.status(this.view.statusEl.textContent||'未加入，请重新核对候选。',true);
+      });
+    }
     async apply(key) {
       const candidate=this.candidate;if(!this.entryId||candidate?.status!=='ready')return;
       if(!this.current(this.candidateSnapshot)){this.invalidate('编排、目录或查找条件已变化，请刷新候选。');return;}

@@ -84,7 +84,7 @@ async function browserCases(sources,css) {
       addChild(c){this.children.add(c);c.load();}
       removeChild(c){this.children.delete(c);c.unload();}
     }
-    const service={loadSettings:async()=>({questionRoots:['题库'],knowledgeRoots:['知识'],recursive:true}),scan:async()=>index,
+    const service={listMatchingBlueprintRuns:async()=>[],loadSettings:async()=>({questionRoots:['题库'],knowledgeRoots:['知识'],recursive:true}),scan:async()=>index,
       listPlans:async()=>savedPlan?[{path:'方案/编排.json',title:savedPlan.title}]:[],saveSettings:async()=>{},
       openSource:async source=>{opened.push(source);},
       savePlan:async plan=>{savedPlan=clone(plan);saved.push(savedPlan);return '方案/编排.json';},
@@ -420,7 +420,11 @@ async function browserCases(sources,css) {
     const before=order(f),at=f.view.plan.entries.findIndex(row=>row.entryId===q0);
     const expected=f.core.moveEntry(f.view.plan,q0,at+1).entries.map(row=>row.entryId).join(',');
     oldDown.click();await pause();ok(order(f)===before||order(f)===expected,'detached button used an obsolete list index');
-    const removed=action(f,q0,'remove');await act(f,q0,'remove');const remaining=order(f);removed.click();await pause();
+    const removed=action(f,q0,'remove');await act(f,q0,'remove');
+    const confirm=card(f,q0).querySelector('.mwb-change-review .mod-warning');
+    ok(confirm,'removal needs explicit confirmation');
+    confirm.click();await pause();ok(!card(f,q0),'confirmed item still present');
+    const remaining=order(f);removed.click();await pause();
     ok(order(f)===remaining,'old remove control affected a replacement row');
   });
 
