@@ -3,13 +3,17 @@
 // Native Obsidian view. UI state belongs to the workspace; content writes are
 // delegated to explicit service actions. No source Markdown is mutated here.
 module.exports = function createAssemblyView({ItemView, Notice, Component, core, service, renderMarkdown,openBlueprint,openFamily,openSimilarity,
-  usageService,openUsage,openLibrary,openPresentation}) {
+  usageService,openUsage,openLibrary,openPresentation,previewHtmlOnly=false,mobile=false}) {
   const VIEW_TYPE = 'mathsemble-assembly';
   const roles = ['例题', '变式', '训练'];
   const calloutTypes = ['solution','scaffold','thinking','method','conclusion','attention','definition','theorem','success'];
   const typeNames = core.questionTypeLabels;
+  const questionOnlyKeys = new Set(['teachingStage','chapter','section','questionType','familyId','familyState']);
+  const advancedKeys = ['difficulty','role','method','source'];
+  const familyStates = new Map([['classified','已归族'],['unclassified','未归族'],['invalid','字段异常']]);
   const labelOf = value => String(value ?? '').replace(/^\[\[|\]\]$/g, '').split('|').at(-1);
   const sortLabels = new Intl.Collator('zh-CN',{numeric:true}).compare;
+  const searchText = value => value.normalize('NFKC').toLocaleLowerCase();
   const errorText = error => String(error?.message || error);
   const plainBody = markdown => String(markdown || '').replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)\s*(?:\r?\n|$)/, '');
   const planSaveHint = '保存讲义标题、内容顺序、来源引用、本次标题／角色，以及课程信息和默认排版；正文仍来自原笔记。';
@@ -77,11 +81,15 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           this.planPath = path;
           this.dirty = !!state.dirty;
           if (state.filters && typeof state.filters === 'object') {
-            delete this.filters.chapter; delete this.filters.section;
+            this.filters={kind:state.filters.kind==='knowledge'?'knowledge':'question',query:''};
             this.setTeachingStages(state.filters.teachingStage);
-            for (const key of ['kind','query','knowledge','subject','chapter','section','questionType','difficulty','tier','role','method','source','familyId','familyState']) {
+            for (const key of ['query','knowledge','subject','chapter','section','questionType','difficulty','tier','role','method','source']) {
               if (typeof state.filters[key] === 'string') this.filters[key] = state.filters[key];
             }
+            const {familyId,familyState} = state.filters;
+            if (typeof familyId==='string' && familyId.trim()) this.filters.familyId=familyId.trim();
+            if (typeof familyState==='string' && familyState && familyState!=='all' &&
+              !(this.filters.familyId && familyState==='classified')) this.filters.familyState=familyState;
           }
         } catch (error) { this.notice('无法恢复旧编排：' + errorText(error)); }
       }
@@ -115,6 +123,103 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const wrapper = this.el('label', parent, 'mwb-assembly-field');
       this.el('span', wrapper, '', label);
       return this.el(tag, wrapper);
+    }
+    searchableFilter(parent,key,label) {
+      const field=this.el('div',parent,'mwb-assembly-field');
+      this.el('span',field,'',label);
+      const select=this.el('select',field);
+      select.hidden=true;select.setAttribute('aria-label',label);
+      const menu=this.el('details',field,'mwb-assembly-option-menu');
+      const summary=this.el('summary',menu);
+      const input=this.el('input',menu);input.type='search';input.placeholder='查找'+label;
+      input.setAttribute('aria-label',input.placeholder);
+      const status=this.el('div',menu,'mwb-assembly-muted');status.setAttribute('role','status');
+      const list=this.el('div',menu,'mwb-assembly-option-list');
+      list.setAttribute('role','group');list.setAttribute('aria-label',label+'选项');
+      const pageSize=40;
+      let entries=[],limit=pageSize,composing=false;
+
+      const renderMatches=()=>{
+        const words=searchText(input.value).trim().split(/\s+/).filter(Boolean);
+        const matches=entries.filter(entry=>words.every(word=>entry.text.includes(word)));
+        status.textContent=matches.length?'':'没有匹配的'+label;
+        status.hidden=!!matches.length;
+        list.replaceChildren();
+        let lastGroup='';
+        for(const {option,group} of matches.slice(0,limit)){
+          if(group && group!==lastGroup)this.el('div',list,'mwb-assembly-option-group',group);
+          lastGroup=group;
+          const choice=this.el('button',list,'mwb-assembly-option',option.text);
+          choice.type='button';choice.disabled=option.disabled;
+          choice.dataset.optionValue=option.value;
+          choice.setAttribute('aria-pressed',String(option.selected));
+        }
+        if(matches.length>limit){
+          const more=this.button(list,'显示更多选项',()=>{
+            const last=limit;limit+=pageSize;renderMatches();
+            list.querySelectorAll('[data-option-value]')[last]?.focus();
+          },'mwb-assembly-option-more');
+          more.setAttribute('aria-label','显示更多'+label+'选项');
+        }
+      };
+      const loadChoices=()=>{
+        entries=Array.from(select.options,option=>{
+          const group=option.parentElement.tagName==='OPTGROUP'?option.parentElement.label:'';
+          const text=searchText([option.text,option.value,group,option.dataset.searchTerms||''].join(' '));
+          return {option,group,text};
+        });
+        renderMatches();
+      };
+      const sync=()=>{
+        summary.textContent=select.selectedOptions[0]?.text || '不限';
+        summary.setAttribute('aria-label',label+'：'+summary.textContent);
+        if(field.hidden)menu.open=false;
+        else if(menu.open)loadChoices();
+      };
+      const commit=button=>{
+        if(!button || button.disabled)return;
+        menu.open=false;
+        if(select.value!==button.dataset.optionValue){
+          select.value=button.dataset.optionValue;
+          select.dispatchEvent(new select.ownerDocument.defaultView.Event('change',{bubbles:true}));
+        }
+        summary.focus();
+      };
+      menu.addEventListener('toggle',()=>{
+        if(!menu.isConnected)return;
+        if(!menu.open){input.value='';limit=pageSize;composing=false;entries=[];list.replaceChildren();return;}
+        for(const picker of Object.values(this.filterPickers))if(picker.menu!==menu)picker.menu.open=false;
+        loadChoices();input.focus();
+      });
+      input.addEventListener('input',()=>{limit=pageSize;renderMatches();list.scrollTop=0;});
+      input.addEventListener('compositionstart',()=>{composing=true;});
+      input.addEventListener('compositionend',()=>{composing=false;});
+      list.addEventListener('click',event=>commit(event.target.closest('button[data-option-value]')));
+      menu.addEventListener('focusout',event=>{
+        if(event.relatedTarget && !menu.contains(event.relatedTarget))menu.open=false;
+      });
+      menu.addEventListener('keydown',event=>{
+        if(!menu.open||composing||event.isComposing||event.keyCode===229)return;
+        if(event.key==='Escape'){
+          event.preventDefault();event.stopPropagation();menu.open=false;summary.focus();return;
+        }
+        if(event.target===input && event.key==='Enter'){
+          event.preventDefault();
+          if(input.value.trim()){
+            const matches=list.querySelectorAll('[data-option-value]:not(:disabled)');
+            if(matches.length===1)commit(matches[0]);else matches[0]?.focus();
+          }
+        }else if(['ArrowDown','ArrowUp'].includes(event.key)){
+          const buttons=[...list.querySelectorAll('button:not(:disabled)')];
+          const position=buttons.indexOf(event.target);
+          event.preventDefault();
+          if(event.key==='ArrowDown')buttons[Math.min(position+1,buttons.length-1)]?.focus();
+          else if(position>0)buttons[position-1].focus();
+          else input.focus();
+        }
+      });
+      this.filterPickers[key]={menu,sync};
+      return select;
     }
     panelHeader(parent, step, title, note) {
       const header=this.el('div',parent,'mwb-assembly-panel-header');
@@ -494,6 +599,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.planMenuObserver?.disconnect();this.planMenuObserver=null;
       this.selectionSourceCheck?.dispose();this.selectionSourceCheck=null;
       this.scanController?.abort();this.scanBaseline=null;this.scanProgress=null;
+      this.a4PreviewController?.abort();
+      this.entryContentController?.abort();
       this.scanGeneration++; this.previewGeneration++;
       this.releasePreview();
       this.releaseInlinePreviews();
@@ -636,12 +743,28 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       save.title=planSaveHint;
       this.undoButton = this.button(primary,'撤销上一步',()=>this.undoLastEdit());
       this.undoButton.dataset.action = 'undo-arrangement';
-      const pdf=service.preview ? this.button(primary, '预览 A4', () => this.runAction('准备临时 A4 预览', async () => {
-        await service.preview(core.validatePlan(this.plan), this.index,this.bindPreviewContext());
-        this.setStatus('临时 A4 预览已打开。需要 Markdown 时，请在方案操作中保存讲义。');
+      const preview=service.preview ? this.button(primary, '预览 A4', () => this.runAction('准备临时 A4 预览', async () => {
+        const context=this.bindPreviewContext();
+        const controller=previewHtmlOnly ? new AbortController() : null;
+        if(controller) {
+          this.a4PreviewController=controller;
+          context.signal=controller.signal;
+          context.onProgress=({processed,total})=>{
+            if(!this.closed&&!controller.signal.aborted)this.setStatus(`正在核对 A4 素材 ${processed} / ${total}…`);
+          };
+        }
+        try {
+          await service.preview(core.validatePlan(this.plan),this.index,context);
+          if(!this.closed)this.setStatus('临时 A4 预览已打开。需要 Markdown 时，请在方案操作中保存讲义。');
+        } catch(error) {
+          if(!controller?.signal.aborted)throw error;
+          if(!this.closed)this.setStatus('已取消 A4 预览。');
+        } finally {
+          if(this.a4PreviewController===controller)this.a4PreviewController=null;
+        }
       }),'mod-cta') : null;
-      if(pdf)pdf.title='按当前编排预览并导出 PDF 或 HTML。';
-      const present=!pdf && openPresentation ? this.button(primary,'逐题投影',()=>openPresentation(this),'mod-cta') : null;
+      if(preview)preview.title=previewHtmlOnly ? '按当前编排预览 A4 并保存独立 HTML。' : '按当前编排预览并导出 PDF 或 HTML。';
+      const present=(!preview||previewHtmlOnly) && openPresentation ? this.button(primary,'逐题投影',()=>openPresentation(this),'mod-cta') : null;
       const menu=this.el('details',primary,'mwb-assembly-plan-menu');
       this.planMenu=menu;
       this.el('summary',menu,'','方案操作');
@@ -653,7 +776,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       if(openUsage)this.button(menuActions,'实际使用账本',()=>openUsage(this));
       if(openLibrary)this.button(menuActions,'题库诊断与入库',()=>openLibrary(this));
       if(openPresentation&&!present)this.button(menuActions,'逐题投影',()=>openPresentation(this));
-      if(!pdf)this.el('p',menuBody,'mwb-assembly-muted','保存方案后，可在电脑上打开同一方案导出 A4 学生卷和教师卷。');
+      if(!preview||previewHtmlOnly)this.el('p',menuBody,'mwb-assembly-muted','保存方案后，可在电脑上打开同一方案导出学生版和教师版 PDF。');
       this.button(menuActions, '新建', () => {
         if (this.actionBusy || !this.confirmDiscard('new','新建')) return;
         this.plan = core.createPlan(); this.planPath = null; this.dirty = false; this.pendingBlueprintRun=null;this.undoStep=null;
@@ -677,7 +800,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       menu.addEventListener('toggle',()=>this.resizePlanMenu());
       const MenuObserver=this.contentEl.ownerDocument.defaultView?.ResizeObserver;
       if(MenuObserver){this.planMenuObserver=new MenuObserver(()=>this.resizePlanMenu());this.planMenuObserver.observe(this.root);}
-      this.primaryButtons=[save,pdf,present].filter(Boolean);
+      this.primaryButtons=[save,preview,present].filter(Boolean);
       const overview=this.el('div',this.root,'mwb-assembly-overview');
       this.summaryEl=this.button(overview,'',()=>this.switchWorkspaceMode('arrangement'),'mwb-assembly-selected-count');
       this.saveStateEl=this.el('span',overview,'mwb-assembly-save-state');
@@ -754,31 +877,35 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const filters = this.el('div', this.left, 'mwb-assembly-filters');
       const filterHeader=this.el('div',filters,'mwb-assembly-section-heading');
       this.el('h4', filterHeader, '', '筛选条件');
-      this.button(filterHeader,'清除筛选',()=>{
-        this.filters={kind:this.filters.kind,query:''};this.limit=100;
-        this.resetUsageFilter();
-        this.resetSearchInput();
-        this.populateFilters();this.renderResults();
-      },'mwb-assembly-text-button');
+      this.button(filterHeader,'清除筛选',()=>this.clearBrowseFilters(),'mwb-assembly-text-button');
       this.filterSelects = {};
+      this.filterPickers = {};
       const basics=this.el('div',filters,'mwb-assembly-filter-grid');
       this.advancedFilters=this.el('details',filters,'mwb-assembly-advanced-filters');
       this.el('summary',this.advancedFilters,'','更多筛选');
       const advanced=this.el('div',this.advancedFilters,'mwb-assembly-filter-grid');
       this.renderStageFilter(basics);
-      const specs = [['subject','学段学科'],['chapter','章节'],['section','小节'],['knowledge','知识点'],['questionType','题型'],['tier','教学分层'],['familyId','题族'],['familyState','题族状态'],['difficulty','难度'],['role','题目角色'],['method','方法'],['source','来源']];
+      const specs = [['subject','学段学科'],['chapter','章节'],['section','小节'],['knowledge','知识点'],['questionType','题型'],['tier','教学分层'],['familyId','题族'],['difficulty','难度'],['role','题目角色'],['method','方法'],['source','来源']];
       for (const [key,label] of specs) {
-        const select = this.field(['difficulty','role','method','source'].includes(key)?advanced:basics,label,'select');
+        const container=advancedKeys.includes(key)?advanced:basics;
+        const select=['knowledge','familyId'].includes(key)?this.searchableFilter(container,key,label):this.field(container,label,'select');
         select.addEventListener('change',()=>{
           if (key==='chapter' && select.value!==this.filters.chapter) delete this.filters.section;
-          this.filters[key]=select.value;this.limit=100;
+          if (key==='familyId') {
+            delete this.filters.familyId; delete this.filters.familyState;
+            if (select.value.startsWith('id:')) this.filters.familyId=select.value.slice(3);
+            if (select.value.startsWith('state:')) this.filters.familyState=select.value.slice(6);
+            this.populateFamilyFilter(select,this.filterCatalog());
+          } else this.filters[key]=select.value;
+          this.limit=100;
+          this.filterPickers[key]?.sync();
           if (['subject','chapter','section'].includes(key)) this.populateFilters(true);
           this.renderResults();
           this.app.workspace.requestSaveLayout?.();
         });
         this.filterSelects[key] = select;
       }
-      this.advancedFilters.open=['difficulty','role','method','source'].some(key=>this.filters[key]);
+      this.advancedFilters.open=advancedKeys.some(key=>this.filters[key]);
       this.populateFilters();
       if(usageService)this.renderUsageFilters(this.left);
       this.tree = this.el('div',this.left,'mwb-assembly-tree');
@@ -787,19 +914,18 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     filterCatalog() {
       if (this.catalog?.index===this.index) return this.catalog;
       const scopes=new Map(),nodes=new Map(),nodeOrder=new Map(),familyCounts=new Map();
-      const options=Object.fromEntries(['subject','knowledge','method','tier','familyId','familyState',
+      const optionSets=()=>Object.fromEntries(['subject','knowledge','method','tier',
         'questionType','source','difficulty','role'].map(key=>[key,new Set()]));
+      const options={question:optionSets(),knowledge:optionSets()};
       const scope=(map,key)=>{
         if (!map.has(key)) map.set(key,{children:new Map(),knowledge:new Set(),nodeKeys:new Set()});
         return map.get(key);
       };
       for (const item of this.index.items) {
         if (item.kind==='knowledge') { nodeOrder.set(item.key,nodes.size);nodes.set(item.key,item); }
-        for (const [key,values] of Object.entries(options)) {
-          if ((key==='familyId'||key==='familyState') && item.kind!=='question') continue;
+        for (const [key,values] of Object.entries(options[item.kind])) {
           const raw=key==='knowledge'?item.knowledgeNodes:key==='tier'?item.tiers:key==='role'?item.roles:
-            key==='method'?item.methods.map(value=>core.parseKnowledgeRef(value).target):
-            key==='familyId'&&item.familyState==='classified'?core.relatedFamilies(item):item[key];
+            key==='method'?item.methods.map(value=>core.parseKnowledgeRef(value).target):item[key];
           for (const value of Array.isArray(raw)?raw:[raw])
             if (value!==null && value!==undefined && value!=='') values.add(String(value));
         }
@@ -817,21 +943,100 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           }
         }
       }
-      this.catalog={index:this.index,scopes,nodes,nodeOrder,familyCounts,options,empty:new Map(),selectOptions:new WeakMap()};
+      this.catalog={index:this.index,scopes,nodes,nodeOrder,familyCounts,options,empty:new Map(),selectOptions:new WeakMap(),
+        resolveKnowledge:core.createKnowledgeFilterResolver(this.index.items),knowledgeChoices:new WeakMap()};
       return this.catalog;
+    }
+    knowledgeChoices(catalog,rawValues) {
+      const cached=catalog.knowledgeChoices.get(rawValues);
+      if (cached) return cached;
+      const byMatch=new Map(),spellings=new Map(),resolve=catalog.resolveKnowledge;
+      for (const raw of rawValues) {
+        if (raw==='all') continue;
+        const match=resolve(raw), signature=JSON.stringify(match);
+        if(!spellings.has(signature))spellings.set(signature,[]);
+        spellings.get(signature).push(raw);
+        let value=raw;
+        if (match.literalTarget===null && JSON.stringify(resolve(match.nodeKey))===signature) value=match.nodeKey;
+        const previous=byMatch.get(signature);
+        // Prefer the plain spelling when the card uses both a tag and a decorated link.
+        if (previous===undefined || (value===core.parseKnowledgeRef(value).target && previous!==core.parseKnowledgeRef(previous).target))
+          byMatch.set(signature,value);
+      }
+      const searchTerms=new Map([...byMatch].map(([signature,value])=>[value,spellings.get(signature).join(' ')]));
+      const choices={values:new Set(byMatch.values()),byMatch,searchTerms};
+      catalog.knowledgeChoices.set(rawValues,choices);
+      return choices;
+    }
+    knowledgeOptionLabels(values,nodes) {
+      const labels=new Map(), seen=new Set(), repeated=new Set();
+      for (const value of values) {
+        const label=nodes.get(value)?.title || core.parseKnowledgeRef(value).label;
+        if (seen.has(label)) repeated.add(label);
+        seen.add(label);labels.set(value,label);
+      }
+      for (const [value,label] of labels) {
+        if (repeated.has(label)) {
+          const node=nodes.get(value);
+          const detail=node?'知识页 '+node.path:core.parseKnowledgeRef(value).target;
+          labels.set(value,label+'（'+detail+'）');
+        }
+      }
+      return labels;
+    }
+    filterApplies(key) {
+      if (this.filters.kind!=='knowledge') return true;
+      if (questionOnlyKeys.has(key)) return false;
+      return !advancedKeys.includes(key) || this.filterCatalog().options.knowledge[key].size>0;
+    }
+    browseFilters() {
+      if (this.filters.kind!=='knowledge') return this.filters;
+      return Object.fromEntries(Object.entries(this.filters).filter(([key])=>this.filterApplies(key)));
+    }
+    populateFamilyFilter(select,catalog) {
+      const {familyId='',familyState=''}=this.filters;
+      const legacy=!!familyState && (!familyStates.has(familyState) || (familyId && familyState!=='classified'));
+      const extra=familyId && !catalog.familyCounts.has(familyId)?familyId:'';
+      const legacyLabel=legacy?[familyId,familyStates.get(familyState)||familyState].filter(Boolean).join(' + '):'';
+      const previous=catalog.selectOptions.get(select);
+      if (!previous || previous.extra!==extra || previous.legacyLabel!==legacyLabel) {
+        select.replaceChildren();this.el('option',select,'','不限').value='';
+        const states=this.el('optgroup',select);states.label='归族状态';
+        for (const [value,label] of familyStates) this.el('option',states,'',label).value='state:'+value;
+        const ids=[...catalog.familyCounts.keys()];
+        if (extra) ids.push(extra);
+        if (ids.length) {
+          const families=this.el('optgroup',select);families.label='具体题族';
+          for (const id of ids.sort(sortLabels)) {
+            this.el('option',families,'',id+'（'+(catalog.familyCounts.get(id)||0)+' 题）').value='id:'+id;
+          }
+        }
+        // Keep the empty result of a contradictory old layout until the user changes it.
+        if (legacyLabel) {
+          const option=this.el('option',select,'','旧筛选：'+legacyLabel+'（无匹配）');
+          option.value='legacy';option.disabled=true;
+        }
+        catalog.selectOptions.set(select,{extra,legacyLabel});
+      }
+      select.value=legacy?'legacy':familyId?'id:'+familyId:familyState?'state:'+familyState:'';
     }
     populateFilters(scopeOnly=false) {
       if (!this.filterSelects) return;
-      const catalog=this.filterCatalog(), {nodes,familyCounts,empty}=catalog;
+      const catalog=this.filterCatalog(), {nodes,empty}=catalog;
       const filters=this.filters,questionTab=filters.kind==='question',ready=this.indexState==='ready';
+      const options=catalog.options[questionTab?'question':'knowledge'];
       const chapters=catalog.scopes.get(filters.subject||'')?.children || empty;
-      if (ready && filters.chapter && !chapters.has(filters.chapter)) {
+      if (questionTab && ready && filters.chapter && !chapters.has(filters.chapter)) {
         delete filters.chapter; delete filters.section;
       }
       const chapter=chapters.get(filters.chapter),sections=chapter?.children || empty;
-      if (ready && filters.section && !sections.has(filters.section)) delete filters.section;
+      if (questionTab && ready && filters.section && !sections.has(filters.section)) delete filters.section;
       const scope=questionTab && chapter && (chapter.children.get(filters.section)||chapter);
-      const knowledge=scope?scope.knowledge:catalog.options.knowledge;
+      const choices=this.knowledgeChoices(catalog,scope?scope.knowledge:options.knowledge), knowledge=choices.values;
+      if (ready && filters.knowledge==='all') delete filters.knowledge;
+      const equivalent=filters.knowledge && filters.knowledge!=='all' && !knowledge.has(filters.knowledge) &&
+        choices.byMatch.get(JSON.stringify(catalog.resolveKnowledge(filters.knowledge)));
+      if (ready && equivalent) filters.knowledge=equivalent;
       if (ready && scope && filters.knowledge && !knowledge.has(filters.knowledge) && !scope.nodeKeys.has(filters.knowledge)) {
         // Older saved layouts can identify a note by its alias or bare ID.
         if (nodes.has(filters.knowledge) || !core.filterItems(this.index,{kind:'question',subject:filters.subject,
@@ -839,14 +1044,16 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       }
       this.stageField.hidden=!questionTab;
       for (const input of this.stageField.querySelectorAll('input')) input.checked=!!filters.teachingStage?.includes(input.value);
-      this.filterSelects.chapter.parentElement.hidden=!questionTab;
-      this.filterSelects.section.parentElement.hidden=!questionTab;
       this.filterSelects.section.disabled=!filters.chapter || !sections.size;
       const scopeValues={chapter:chapters,section:sections,knowledge};
       for (const [key,select] of Object.entries(this.filterSelects)) {
+        select.parentElement.hidden=!this.filterApplies(key) ||
+          (advancedKeys.includes(key) && !options[key].size && !filters[key]);
+        if (select.parentElement.hidden) {this.filterPickers[key]?.sync();continue;}
         if (scopeOnly && !Object.hasOwn(scopeValues,key)) continue;
-        const values=scopeValues[key] || catalog.options[key];
-        let current=String(filters[key]||'');
+        if (key==='familyId') {this.populateFamilyFilter(select,catalog);this.filterPickers[key].sync();continue;}
+        const values=scopeValues[key] || options[key];
+        let current=String((key==='knowledge' && equivalent) || filters[key] || '');
         if(['knowledge','method'].includes(key)&&['','~','[]'].includes(core.parseKnowledgeRef(current).target)){
           current='';filters[key]='';
         }
@@ -856,23 +1063,47 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if (!previous || previous.values!==values || previous.extra!==extra || previous.prompt!==prompt) {
           const sorted=[...values.keys()];
           if (extra) sorted.push(extra);
+          const knowledgeLabels=key==='knowledge'?this.knowledgeOptionLabels(sorted,nodes):null;
           select.replaceChildren();this.el('option',select,'',prompt).value='';
           for (const value of sorted.sort(sortLabels)) {
-            const node=key==='knowledge'?nodes.get(value):null;
-            const label=node?node.title:key==='familyId'?value+'（'+(familyCounts.get(value)||0)+' 题）':
-              key==='familyState'?({classified:'已归族',unclassified:'未归族',invalid:'字段异常'}[value]||value):
-              key==='questionType'?typeNames[value]||value:labelOf(value);
-            this.el('option',select,'',label).value=value;
+            const label=knowledgeLabels?knowledgeLabels.get(value):key==='questionType'?typeNames[value]||value:labelOf(value);
+            const option=this.el('option',select,'',label);option.value=value;
+            if(key==='knowledge'){
+              const node=nodes.get(value);
+              option.dataset.searchTerms=[choices.searchTerms.get(value),node?.path,...(node?.aliases||[])].filter(Boolean).join(' ');
+            }
           }
           catalog.selectOptions.set(select,{values,extra,prompt});
         }
         select.value=current;
+        this.filterPickers[key]?.sync();
       }
+      this.advancedFilters.hidden=advancedKeys.every(key=>this.filterSelects[key].parentElement.hidden);
     }
     usageContext() { return {classId:this.usageFilter.classId.trim(),courseId:this.usageFilter.courseId.trim()}; }
+    clearBrowseFilters() {
+      this.filters={kind:this.filters.kind,query:''};
+      this.limit=100;
+      this.resetUsageFilter();
+      this.resetSearchInput();
+      this.populateFilters();
+      this.renderResults();
+    }
+    syncUsageMode() {
+      if(!this.usageModeSelect)return;
+      this.usageModeSelect.value=this.usageFilter.mode;
+      this.usageDaysInput.disabled=this.usageFilter.mode!=='unused';
+      this.usageDaysInput.parentElement.hidden=this.usageDaysInput.disabled;
+    }
     resetUsageFilter() {
-      this.usageFilter.mode='all';const select=this.root?.querySelector('[data-usage-field="mode"]');if(select)select.value='all';
+      this.usageFilter.mode='all';
+      this.syncUsageMode();
       this.usageGeneration++;this.app.workspace.requestSaveLayout?.();
+    }
+    clearUsageCondition() {
+      this.limit=100;
+      this.resetUsageFilter();
+      this.renderResults();
     }
     async refreshUsage({render=true}={}) {
       if(!usageService)return;
@@ -889,10 +1120,14 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       }catch(error){if(!this.closed&&generation===this.usageGeneration){this.usageState='error';this.usageError=errorText(error);}}
       if(render&&!this.closed&&generation===this.usageGeneration)this.renderResults();
     }
+    filterByUsage(items,ledger=this.usageLedger,now=this.usageNow) {
+      if(!usageService||this.usageFilter.mode==='all')return items;
+      if(!ledger||this.usageState!=='ready')throw new Error(this.usageState==='loading'?'正在读取使用记录，请稍候':this.usageError||'请先填写班级或课程并刷新使用记录');
+      return usageService.filterUsage(items,ledger,{context:this.usageContext(),mode:this.usageFilter.mode,days:this.usageFilter.days,now});
+    }
     usageIndex(index=this.index,ledger=this.usageLedger,now=this.usageNow) {
       if(!usageService||this.usageFilter.mode==='all')return index;
-      if(!ledger||this.usageState!=='ready')throw new Error(this.usageState==='loading'?'正在读取使用记录，请稍候':this.usageError||'请先填写班级或课程并刷新使用记录');
-      const eligible=new Set(usageService.filterUsage(index.items,ledger,{context:this.usageContext(),mode:this.usageFilter.mode,days:this.usageFilter.days,now}));
+      const eligible=new Set(this.filterByUsage(index.items,ledger,now));
       // Keep knowledge nodes for normal knowledge-tag resolution. Filtering the
       // question pool must not change the meaning of a shared knowledge tag.
       return {...index,items:index.items.filter(item=>item.kind==='knowledge'||eligible.has(item))};
@@ -907,8 +1142,9 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       }
       const mode=this.field(body,'使用条件','select');mode.dataset.usageField='mode';
       for(const [value,label] of [['all','不限'],['unused','本班／课程近期未用'],['taught-not-assigned','已讲但尚未布置']])this.el('option',mode,'',label).value=value;
-      mode.value=this.usageFilter.mode;mode.addEventListener('change',()=>{this.usageFilter.mode=mode.value;this.app.workspace.requestSaveLayout?.();void this.refreshUsage();});
       const days=this.field(body,'近期天数');days.type='number';days.min='1';days.max='36500';days.step='1';days.value=String(this.usageFilter.days);days.dataset.usageField='days';
+      this.usageModeSelect=mode;this.usageDaysInput=days;this.syncUsageMode();
+      mode.addEventListener('change',()=>{this.usageFilter.mode=mode.value;this.limit=100;this.syncUsageMode();this.app.workspace.requestSaveLayout?.();void this.refreshUsage();});
       days.addEventListener('change',()=>{const value=Number(days.value);if(!Number.isSafeInteger(value)||value<1||value>36500){days.value=String(this.usageFilter.days);this.notice('请输入 1 至 36500 的整数天数');return;}this.usageFilter.days=value;this.app.workspace.requestSaveLayout?.();void this.refreshUsage();});
       this.button(body,'刷新使用记录',()=>this.refreshUsage());
       if(openUsage)this.button(body,'登记或查看使用',()=>openUsage(this));
@@ -1033,7 +1269,10 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const tools=this.el('div',this.center,'mwb-assembly-search');
       this.tabs=this.el('div',tools,'mwb-assembly-tabs');
       for(const [kind,label] of [['question','题目'],['knowledge','知识']]) {
-        const tab=this.button(this.tabs,label,()=>{this.resetSearchInput();this.filters.kind=kind;this.limit=100;this.populateFilters(true);this.updateTabs();this.renderResults();});
+        const tab=this.button(this.tabs,label,()=>{
+          this.resetSearchInput();this.filters.kind=kind;this.limit=100;
+          this.populateFilters();this.updateTabs();this.renderResults();this.app.workspace.requestSaveLayout?.();
+        });
         tab.dataset.kind=kind;
       }
       this.searchInput=this.field(tools,'搜索名称、正文与标签');this.searchInput.type='search';this.searchInput.value=this.filters.query||'';
@@ -1052,19 +1291,28 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     }
     renderActiveFilters() {
       if(!this.activeFilters)return;this.activeFilters.replaceChildren();
-      const labels={query:'搜索',subject:'学段学科',teachingStage:'教学阶段',chapter:'章节',section:'小节',questionType:'题型',difficulty:'难度',tier:'教学分层',role:'题目角色',knowledge:'知识点',method:'方法',source:'来源',familyId:'题族',familyState:'题族状态'};
+      const labels={query:'搜索',subject:'学段学科',teachingStage:'教学阶段',chapter:'章节',section:'小节',questionType:'题型',difficulty:'难度',tier:'教学分层',role:'题目角色',knowledge:'知识点',method:'方法',source:'来源',familyId:'题族'};
       for(const [key,label] of Object.entries(labels)){
-        if (this.filters.kind==='knowledge' && ['chapter','section','teachingStage'].includes(key)) continue;
-        const value=String(this.filters[key]||'');if(!value)continue;
+        if (!this.filterApplies(key)) continue;
+        const value=String(this.filters[key] || (key==='familyId' && this.filters.familyState) || '');if(!value)continue;
         const select=this.filterSelects?.[key];
         const display=key==='teachingStage'?this.filters.teachingStage.join('、'):select?.selectedOptions?.[0]?.textContent||labelOf(value);
         const chip=this.button(this.activeFilters,`${label}：${display} ×`,()=>{
-          delete this.filters[key];if (key==='chapter') delete this.filters.section;this.limit=100;
+          delete this.filters[key];if (key==='chapter') delete this.filters.section;
+          if (key==='familyId') delete this.filters.familyState;
+          this.limit=100;
           if(key==='query')this.resetSearchInput();
           this.populateFilters();this.renderResults();
           this.app.workspace.requestSaveLayout?.();
         },'mwb-assembly-filter-chip');
         chip.dataset.filterKey=key;chip.setAttribute('aria-label',`清除${label}筛选`);
+      }
+      if(usageService&&this.usageFilter.mode!=='all'){
+        const {mode,days,classId,courseId}=this.usageFilter;
+        const label=mode==='unused'?`近 ${days} 天未用`:'已讲但尚未布置';
+        const scope=[classId,courseId].filter(Boolean).join('／');
+        const chip=this.button(this.activeFilters,[scope,label].filter(Boolean).join(' · ')+' ×',()=>this.clearUsageCondition(),'mwb-assembly-filter-chip');
+        chip.dataset.filterKey='usage';chip.setAttribute('aria-label','清除实际使用筛选');
       }
       this.activeFilters.hidden=!this.activeFilters.childElementCount;
     }
@@ -1111,23 +1359,27 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.renderSelection();
       const previews=this.beginInlinePreviews('results');
       this.results.replaceChildren();
+      const filters=this.browseFilters();
       let items=[];
       try{
-        items=core.filterItems(this.usageIndex(),this.filters);
-        if(usageService&&this.usageFilter.mode!=='all')items=usageService.filterUsage(items,this.usageLedger,
-          {context:this.usageContext(),mode:this.usageFilter.mode,days:this.usageFilter.days,now:this.usageNow});
+        const matches=core.filterItems(this.index,filters);
+        items=this.filterByUsage(matches);
+      } catch(error){
+        this.resultsSummary.textContent='使用筛选未就绪';
+        const empty=this.emptyState(this.results,'使用记录待核对',errorText(error));
+        if(usageService&&this.usageFilter.mode!=='all')this.button(empty,'清除使用条件',()=>this.clearUsageCondition());
+        return;
       }
-      catch(error){this.resultsSummary.textContent='使用筛选未就绪';this.emptyState(this.results,'使用记录待核对',errorText(error));return;}
       let familySummary='';
-      if(this.filters.familyId&&core.familyGroups){
+      if(this.filters.kind==='question'&&this.filters.familyId&&core.familyGroups){
         const family=core.familyGroups(this.index).groups.find(value=>value.familyId===this.filters.familyId);
         if(family){const detail=[...Object.entries(family.tiers),...Object.entries(family.roles)].map(([label,count])=>`${label} ${count}`);familySummary=` · 题族共 ${family.count} 题`+(detail.length?'（'+detail.join('、')+'）':'');this.renderFamilyOverview(family,items.length);}
       }
       if(!items.length){
         const empty=this.emptyState(this.results,'没有匹配内容',this.index.items.length?'试试减少筛选条件，或更换关键词。':'先在“内容目录”中配置题库或知识目录，再刷新素材。');
-        if(Object.entries(this.filters).some(([key,value])=>key!=='kind'&&value))this.button(empty,'清除筛选',()=>{
-          this.filters={kind:this.filters.kind,query:''};this.limit=100;this.resetUsageFilter();this.resetSearchInput();this.populateFilters();this.renderResults();
-        });
+        const hasContentFilter=Object.entries(filters).some(([key,value])=>key!=='kind'&&value);
+        if(hasContentFilter || (usageService&&this.usageFilter.mode!=='all'))
+          this.button(empty,'清除筛选',()=>this.clearBrowseFilters());
         else if(!this.index.items.length)this.button(empty,'配置内容目录',()=>{this.configDetails.open=true;this.switchPane('filters');this.questionRootsInput.focus();});
       }
       this.appendResultPage(items,previews,0,familySummary);
@@ -1603,17 +1855,31 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       if(this.closed||!row.isConnected||this.actionBusy||this.scanBusy)return;
       const plan=this.plan,config=JSON.stringify(this.settings);
       await this.runAction('核对内容范围与分值',async()=>{
-        const options={config:this.settings,isCurrent:()=>!this.closed&&this.plan===plan&&JSON.stringify(this.settings)===config};
-        const run=this.pendingBlueprintRun||(runPath?await service.loadBlueprintRun(runPath,plan):undefined);
-        const result=await service.updateEntryContent(plan,entryId,patch,{...options,...(run?{run}:{})});
-        if(this.closed||this.plan!==plan)return;
-        this.index=result.index;this.indexState='ready';
-        if (JSON.stringify(plan) === JSON.stringify(result.plan)) {
-          this.setStatus('本次内容范围与分值没有变化。');
-          return;
+        const controller=mobile ? new AbortController() : null;
+        if(controller)this.entryContentController=controller;
+        const signal=controller?.signal;
+        const options={config:this.settings,signal,isCurrent:()=>!signal?.aborted&&!this.closed&&
+          this.plan===plan&&JSON.stringify(this.settings)===config,
+          onProgress:mobile?({processed,total})=>{
+            if(!this.closed&&!signal.aborted)this.setStatus(`正在核对分值与片段来源 ${processed} / ${total}…`);
+          }:undefined};
+        try {
+          const run=this.pendingBlueprintRun||(runPath?await service.loadBlueprintRun(runPath,plan):undefined);
+          const result=await service.updateEntryContent(plan,entryId,patch,{...options,...(run?{run}:{})});
+          if(!options.isCurrent())return;
+          this.index=result.index;this.indexState='ready';
+          if (JSON.stringify(plan) === JSON.stringify(result.plan)) {
+            this.setStatus('本次内容范围与分值没有变化。');
+            return;
+          }
+          this.setPlan(result.plan,'调整内容范围与分值',result.run||null);
+          this.setStatus('已更新本次内容范围与分值；原题卡保持不变。');
+        } catch(error) {
+          if(!signal?.aborted)throw error;
+          if(!this.closed)this.setStatus('已取消核对内容范围与分值。');
+        } finally {
+          if(this.entryContentController===controller)this.entryContentController=null;
         }
-        this.setPlan(result.plan,'调整内容范围与分值',result.run||null);
-        this.setStatus('已更新本次内容范围与分值；原题卡保持不变。');
       });
     }
     renderOrderingShell() {

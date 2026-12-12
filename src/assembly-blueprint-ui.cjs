@@ -1,8 +1,8 @@
 'use strict';
 
-module.exports = function createBlueprintModal({Modal,Component,Notice,core,engine,service,renderMarkdown}) {
+module.exports = function createBlueprintModal({Modal,Component,Notice,core,engine,service,renderMarkdown,mobile=false,newId}) {
   const clone = value => JSON.parse(JSON.stringify(value));
-  const uid = () => globalThis.crypto?.randomUUID?.() || 'b_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2);
+  const uid = newId || (() => globalThis.crypto?.randomUUID?.() || 'b_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2));
   const types = core.questionTypeLabels;
   const text = error => error?.message || String(error);
   const body = value => value.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)\s*(?:\r?\n|$)/,'');
@@ -21,7 +21,11 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
     async action(label,fn) {
       if(this.busy||this.closed)return;
       this.busy=true;const controller=this.controller=new AbortController();this.status(label+'…');this.updateBusy();
-      try {return await fn({signal:controller.signal,isCurrent:()=>!this.closed&&this.controller===controller&&!controller.signal.aborted,config:clone(this.view.settings)});}
+      const isCurrent=()=>!this.closed&&this.controller===controller&&!controller.signal.aborted;
+      const onProgress=mobile ? ({processed,total})=>{
+        if(isCurrent())this.status(label+' · 正在核对素材 '+processed+' / '+total);
+      } : undefined;
+      try {return await fn({signal:controller.signal,isCurrent,config:clone(this.view.settings),onProgress});}
       catch(error){this.status(text(error),error?.name!=='AbortError');}
       finally {if(this.controller===controller)this.controller=null;this.busy=false;if(!this.closed)this.updateBusy();}
     }
@@ -94,13 +98,33 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
       });
     }
     options(name) {
-      const items=(this.view.index?.items||[]).filter(item=>item.kind==='question');
-      const values=items.flatMap(item=>name==='tier'?item.tiers:name==='method'?item.methods.map(value=>core.parseKnowledgeRef(value).target):name==='knowledge'?item.knowledgeNodes:[item[name]]).filter(value=>value!==undefined&&value!==null&&value!=='');
+      const index=this.view.index;
+      if(!this.optionCache||this.optionIndex!==index){
+        this.optionIndex=index;this.optionCache=new Map();
+      }
+      if(this.optionCache?.has(name))return this.optionCache.get(name);
+      const items=(index?.items||[]).filter(item=>item.kind==='question');
+      const values=items.flatMap(item=>{
+        if(name==='tier')return item.tiers;
+        if(name==='method')return item.methods.map(value=>core.parseKnowledgeRef(value).target);
+        if(name==='knowledge')return item.knowledgeNodes;
+        if(name==='role')return item.roles||[item.role];
+        if(name==='teachingStage')return item.teachingStages||[];
+        if(name==='section'){
+          const related=item.metadata?.related_section_names;
+          return [item.section,...(Array.isArray(related)?related:[])];
+        }
+        if(name==='familyId')return core.relatedFamilies(item);
+        return [item[name]];
+      }).filter(value=>value!==undefined&&value!==null&&value!=='');
       if(name==='questionType')values.push(...Object.keys(types));
       if(name==='difficulty')values.push(1,2,3,4,5);
-      return [...new Set(values.map(String))].sort((a,b)=>a.localeCompare(b,'zh-CN',{numeric:true}));
+      const options=[...new Set(values.map(String))].sort((a,b)=>a.localeCompare(b,'zh-CN',{numeric:true}));
+      this.optionCache?.set(name,options);
+      return options;
     }
     filter(parent,row,name,label) {
+      if(mobile)return this.touchFilter(parent,row,name,label);
       const input=this.field(parent,label,'select');input.multiple=true;input.size=3;input.dataset.filter=name;
       const selected=Array.isArray(row.filters[name])?row.filters[name]:row.filters[name]?[row.filters[name]]:[];
       const selectedValues=new Set(selected.map(value=>name==='method'?core.parseKnowledgeRef(value).target:String(value)));
@@ -108,6 +132,53 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
       for(const value of values){const option=this.el('option',input,name==='questionType'?types[value]||value:value);option.value=value;option.selected=selectedValues.has(value);}
       input.onchange=()=>{row.filters[name]=[...input.selectedOptions].map(option=>name==='difficulty'?Number(option.value):option.value);this.changed();};
       return input;
+    }
+    touchFilter(parent,row,name,label) {
+      const details=this.el('details',parent,undefined,'mwb-blueprint-touch-filter');
+      details.dataset.filter=name;
+      const title=this.el('summary',details);
+      const values=row.filters[name];
+      const selected=new Set((Array.isArray(values)?values:values==null?[]:[values])
+        .map(value=>name==='method'?core.parseKnowledgeRef(value).target:String(value)));
+      const updateTitle=()=>{title.textContent=selected.size ? label+'（已选 '+selected.size+'）' : label+'（不限）';};
+      updateTitle();
+      details.addEventListener('toggle',()=>{
+        if(!details.open||details.childElementCount>1)return;
+        const filterPanel=this.el('div',details,undefined,'mwb-blueprint-touch-options');
+        const query=this.el('input',filterPanel);
+        query.type='search';query.placeholder='查找'+label;query.setAttribute('aria-label','查找'+label);
+        const choices=this.el('div',filterPanel,undefined,'mwb-blueprint-touch-choices');
+        const pageSize=40;
+        let limit=pageSize;
+        const choicesByValue=new Map([...new Set([...this.options(name),...selected])]
+          .map(value=>[value,name==='questionType'?types[value]||value:value]));
+        const render=()=>{
+          const tokens=query.value.normalize('NFKC').trim().toLowerCase();
+          const matches=[...choicesByValue].filter(([value,text])=>
+            !tokens||value.normalize('NFKC').toLowerCase().includes(tokens)||text.normalize('NFKC').toLowerCase().includes(tokens));
+          const visible=matches.slice(0,limit);
+          const shown=new Set(visible.map(([value])=>value));
+          for(const value of selected)if(!shown.has(value))visible.push([value,choicesByValue.get(value)]);
+          choices.replaceChildren();
+          if(!matches.length)this.el('p',choices,'没有匹配的选项','mwb-assembly-muted');
+          for(const [value,text] of visible) {
+            const option=this.el('label',choices,undefined,'mwb-blueprint-touch-choice');
+            const input=this.el('input',option);
+            input.type='checkbox';input.checked=selected.has(value);
+            this.el('span',option,text);
+            input.onchange=()=>{
+              if(input.checked)selected.add(value);else selected.delete(value);
+              row.filters[name]=[...selected].map(checked=>name==='difficulty'?Number(checked):checked);
+              updateTitle();this.changed();
+            };
+          }
+          if(matches.length>limit)this.button(choices,'显示更多选项',()=>{limit+=pageSize;render();});
+          this.updateBusy();
+        };
+        query.oninput=()=>{limit=pageSize;render();};
+        render();
+      });
+      return details;
     }
     renderEditor() {
       this.titleInput.value=this.blueprint.title;this.familyLimitInput.value=this.blueprint.constraints.maxPerFamily??'';this.rowsEl.replaceChildren();
@@ -123,7 +194,11 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
         this.filter(filters,row,'questionType','题型');this.filter(filters,row,'difficulty','难度');this.filter(filters,row,'tier','教学层次');
         const query=this.field(filters,'题目关键词');query.value=row.filters.query||'';query.onchange=()=>{row.filters.query=query.value;this.changed();};
         const more=this.el('details',panel);this.el('summary',more,'更多条件（同一条件多选为“或”）');const extra=this.el('div',more,undefined,'mwb-blueprint-filter-grid');
-        for(const [key,name] of [['subject','学科'],['knowledge','知识点'],['method','方法'],['role','教学角色'],['source','来源']])this.filter(extra,row,key,name);
+        const extraFilters=[['subject','学科'],['knowledge','知识点'],['method','方法'],['role','教学角色'],['source','来源']];
+        for(const option of [['teachingStage','教学阶段'],['chapter','章节'],['section','小节'],['familyId','题族']]){
+          if(mobile||row.filters[option[0]]?.length)extraFilters.push(option);
+        }
+        for(const [key,name] of extraFilters)this.filter(extra,row,key,name);
         const fixed=this.el('div',panel,undefined,'mwb-blueprint-toolbar');
         const fromPlan=this.field(fixed,'将编排中的题目计入此行','select');this.el('option',fromPlan,'选择已有题目').value='';
         for(const entry of this.view.plan.entries.filter(entry=>entry.kind==='question')){
@@ -166,8 +241,8 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
       this.renderEditor();this.renderCandidate();
     }
     async replace(slotId,mode='row') {
-      await this.action('更换题目',async()=>{
-        const value=service.replaceBlueprintCandidate(this.candidate,{targetSlotId:slotId,mode,seed:uid()});
+      await this.action('更换题目',async({signal})=>{
+        const value=service.replaceBlueprintCandidate(this.candidate,{targetSlotId:slotId,mode,seed:uid(),signal});
         if(this.closed)return;
         if(value.allocation?.status!=='complete'){this.status((value.allocation?.diagnostics||value.issues||[]).map(item=>item.message).join('；')||'没有满足条件的替代题，原候选保留。',true);return;}
         this.candidate=value;this.renderCandidate();

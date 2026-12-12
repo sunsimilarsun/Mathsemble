@@ -1,6 +1,6 @@
 'use strict';
 
-module.exports = function createFamilyModal({Modal,Component,core,service,renderMarkdown}) {
+module.exports = function createFamilyModal({Modal,Component,core,service,renderMarkdown,mobile=false}) {
   const clone=value=>JSON.parse(JSON.stringify(value));
   const types=core.questionTypeLabels;
   const body=value=>String(value||'').replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)\s*(?:\r?\n|$)/,'');
@@ -13,14 +13,18 @@ module.exports = function createFamilyModal({Modal,Component,core,service,render
     button(parent,label,fn) {const node=this.el('button',parent,label);node.type='button';node.onclick=()=>{if(!this.closed&&!node.disabled&&!this.busy)Promise.resolve().then(()=>{if(!this.closed&&node.isConnected&&!node.disabled&&!this.busy)return fn();}).catch(error=>this.status(error.message,true));};return node;}
     check(parent,label,checked=false) {const wrap=this.el('label',parent,undefined,'mwb-family-check');const node=this.el('input',wrap);node.type='checkbox';node.checked=checked;node.setAttribute('aria-label',label);this.el('span',wrap,label);return node;}
     status(message,error=false) {if(this.closed)return;this.statusEl.textContent=message;this.statusEl.classList.toggle('is-error',error);}
-    updateBusy() {for(const node of this.contentEl.querySelectorAll('input,select,button'))node.disabled=this.busy||node.dataset.unavailable==='true';}
+    updateBusy() {for(const node of this.contentEl.querySelectorAll('input,select,button'))
+      node.disabled=node===this.cancelButton?!this.busy:this.busy||node.dataset.unavailable==='true';}
     snapshot() {return {plan:JSON.stringify(this.view.plan),settings:JSON.stringify(this.view.settings),pending:this.view.pendingBlueprintRun,filters:this.useFiltersInput?.checked?JSON.stringify(this.view.filters):null};}
     current(snapshot) {return !this.closed&&!this.view.closed&&!this.view.actionBusy&&!this.view.scanBusy&&JSON.stringify(this.view.plan)===snapshot.plan&&JSON.stringify(this.view.settings)===snapshot.settings&&this.view.pendingBlueprintRun===snapshot.pending&&(snapshot.filters===null||JSON.stringify(this.view.filters)===snapshot.filters);}
     async action(label,fn) {
       if(this.closed||this.busy)return;
       this.busy=true;const controller=this.controller=new AbortController(),snapshot=this.snapshot();this.updateBusy();this.status(label+'…');
       const isCurrent=()=>this.controller===controller&&!controller.signal.aborted&&this.current(snapshot);
-      try {if(!isCurrent())throw new Error('编排工作区正在处理其他操作，请稍后重试');return await fn({signal:controller.signal,isCurrent,config:clone(this.view.settings)},snapshot);}
+      const onProgress=mobile ? ({processed,total})=>{
+        if(isCurrent())this.status(label+' · 正在核对素材 '+processed+' / '+total);
+      } : undefined;
+      try {if(!isCurrent())throw new Error('编排工作区正在处理其他操作，请稍后重试');return await fn({signal:controller.signal,isCurrent,config:clone(this.view.settings),onProgress},snapshot);}
       catch(error){this.status(error.message||String(error),error.name!=='AbortError');}
       finally{if(this.controller===controller)this.controller=null;this.busy=false;if(!this.closed)this.updateBusy();}
     }
@@ -34,6 +38,11 @@ module.exports = function createFamilyModal({Modal,Component,core,service,render
       this.unlockInput=this.check(controls,'解除此题配额锁定后换题');
       this.runSelect.onchange=()=>{this.run=undefined;this.invalidate();};this.useFiltersInput.onchange=()=>this.invalidate();this.unlockInput.onchange=()=>this.invalidate();
       this.button(controls,'刷新候选',()=>this.prepare());
+      if(mobile){
+        this.cancelButton=this.el('button',controls,'取消核对');
+        this.cancelButton.type='button';
+        this.cancelButton.onclick=()=>this.controller?.abort();
+      }
       this.statusEl=this.el('p',this.contentEl,'正在查找方案记录…','mwb-family-status');this.statusEl.setAttribute('role','status');
       this.results=this.el('div',this.contentEl,undefined,'mwb-family-results');
       let ready=false;

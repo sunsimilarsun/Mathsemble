@@ -1,7 +1,14 @@
 import { Plugin, Platform, Modal, Notice, ItemView, Component, MarkdownRenderer, parseYaml } from 'obsidian';
+import { MobileA4Modal } from './a4-modal.mjs';
+import { renderA4Math } from './a4-layout.mjs';
+import { attachMobileUsage } from './usage.mjs';
+import { createMobileMaterialArchive } from './material-archive.mjs';
+import { mwbPortableRandomUuid } from './portable-crypto.mjs';
 import {
   mwbAssemblyCore as core, mwbAssemblyMarkdown, mwbAssemblyService, mwbAssemblyView,
   mwbAssemblyPresentation, mwbAssemblyBrowseStore, handoutPlan, mwbInlineQuestionNumber,
+  mwbAssemblyBlueprint, mwbAssemblyBlueprintUi, mwbAssemblyFamily, mwbAssemblyFamilyUi,
+  mwbAssemblySimilarity, mwbAssemblySimilarityUi, mwbAssemblyLibrary, mwbAssemblyLibraryUi,
   mwbDecorateReadingTypedSlots, MwbReadingAnswerController, isQuestion
 } from 'mathsemble:shared';
 
@@ -53,8 +60,26 @@ export default class MathsembleMobile extends Plugin {
     if (!Platform.isAndroidApp) return;
     document.body.classList.add('mathsemble-mobile-active');
     this.register(() => document.body.classList.remove('mathsemble-mobile-active'));
-    const browseStore = mwbAssemblyBrowseStore(vaultCacheKey(this.app.vault.adapter));
-    const service = mwbAssemblyService(this,{core,parseYaml,browseStore,scanTimeoutMs:300000,compileMarkdown:mwbAssemblyMarkdown.compileMarkdown});
+    const { vault } = this.app;
+    const browseStore = mwbAssemblyBrowseStore(vaultCacheKey(vault.adapter));
+    const archiveOutput = createMobileMaterialArchive({app:this.app,pluginVersion:this.manifest.version});
+    let a4;
+    const closeA4 = () => { if (a4 && !a4.closed) a4.close(); };
+    const previewFile = (file, options) => {
+      closeA4();
+      a4 = new MobileA4Modal(this.app, file, {...options,archiveOutput});
+      a4.open();
+    };
+    this.registerMarkdownPostProcessor(renderA4Math, -100);
+    const blueprintEngine = mwbAssemblyBlueprint.createBlueprintEngine({core});
+    const familyEngine = mwbAssemblyFamily.createFamilyEngine({core});
+    const similarityEngine = mwbAssemblySimilarity.createSimilarityEngine({core});
+    const { compileMarkdown, collectMediaDependencies } = mwbAssemblyMarkdown;
+    const service = mwbAssemblyService(this,{core,parseYaml,browseStore,previewFile,scanTimeoutMs:300000,
+      compileMarkdown,collectMediaDependencies,blueprintEngine,familyEngine,similarityEngine});
+    const { usageService, openUsage, closeUsage } = attachMobileUsage(this, {core,assemblyService:service,viewType});
+    const libraryService = mwbAssemblyLibrary.createLibraryService({vault,core,assemblyService:service,parseYaml,
+      collectMediaDependencies,resolveDependency:(target,path)=>this.app.metadataCache.getFirstLinkpathDest(target,path)});
     this.assemblyService = service;
     this.register(() => service.disposeBrowseIndex());
     const renderMarkdown = async (source, element, path, owner, signal) => {
@@ -62,6 +87,28 @@ export default class MathsembleMobile extends Plugin {
       await MarkdownRenderer.render(this.app,source,element,path,owner);
       signal?.throwIfAborted();
     };
+    const Blueprint = mwbAssemblyBlueprintUi({Modal,Component,Notice,core,engine:blueprintEngine,service,renderMarkdown,
+      mobile:true,newId:mwbPortableRandomUuid});
+    const Family = mwbAssemblyFamilyUi({Modal,Component,core,service,renderMarkdown,mobile:true});
+    const Similarity = mwbAssemblySimilarityUi({Modal,Component,core,service,renderMarkdown,mobile:true});
+    const openModal = (view,key,create,replace=false) => {
+      if (view.closed || view.actionBusy || view.scanBusy) return;
+      if (view[key] && !view[key].closed) {
+        if (!replace) return;
+        view[key].close();
+      }
+      const modal = create();
+      view[key] = modal;
+      modal.open();
+    };
+    const openBlueprint = view => openModal(view,'blueprintModal',()=>new Blueprint(this.app,this,view));
+    const openFamily = (view,entryId) => openModal(view,'familyModal',()=>new Family(this.app,this,view,entryId));
+    const openSimilarity = (view,target) => openModal(view,'similarityModal',()=>new Similarity(this.app,this,view,target),true);
+    const openLibrary = view => openModal(view,'libraryModal',()=>{
+      const Library = mwbAssemblyLibraryUi({Modal,Notice,service:libraryService,getPlan:()=>core.validatePlan(view.plan),
+        saveTransfer:(json,options)=>libraryService.saveTransfer(json,options)});
+      return new Library(this.app);
+    });
     const Presentation = mwbAssemblyPresentation.createPresentationModal({Modal,Component,core,service,renderMarkdown,
       navigationHint:'每次切题会隐藏答案。揭示内容取自方案的教师版设置。',
       inlineQuestionNumber:mwbInlineQuestionNumber,
@@ -74,11 +121,29 @@ export default class MathsembleMobile extends Plugin {
       presentation.open();
     };
     const closePresentation = () => { if (presentation && !presentation.closed) presentation.close(); };
+    const closeTeachingModals = () => {
+      closePresentation();
+      closeA4();
+      closeUsage();
+      for (const {view} of this.app.workspace.getLeavesOfType(viewType)) {
+        view?.a4PreviewController?.abort();
+        view?.entryContentController?.abort();
+        // The system document picker also pauses the Activity. The library
+        // dialog remains open so its file inputs can receive the selection.
+        for (const key of ['blueprintModal','familyModal','similarityModal'])
+          if (view?.[key] && !view[key].closed) view[key].close();
+      }
+    };
     // Android can pause the Activity while its WebView still reports visible.
-    this.registerDomEvent(document,'pause',closePresentation);
-    this.registerDomEvent(document,'visibilitychange',() => { if (document.hidden) closePresentation(); });
-    this.register(closePresentation);
-    const Assembly = mwbAssemblyView({ItemView,Component,Notice,core,service,renderMarkdown,openPresentation});
+    this.registerDomEvent(document,'pause',closeTeachingModals);
+    this.registerDomEvent(document,'visibilitychange',() => { if (document.hidden) closeTeachingModals(); });
+    this.register(() => {
+      closeTeachingModals();
+      for (const {view} of this.app.workspace.getLeavesOfType(viewType))
+        if (view?.libraryModal && !view.libraryModal.closed) view.libraryModal.close();
+    });
+    const Assembly = mwbAssemblyView({ItemView,Component,Notice,core,service,renderMarkdown,openPresentation,previewHtmlOnly:true,
+      usageService,openUsage,openLibrary,openBlueprint,openFamily,openSimilarity,mobile:true});
     this.registerView(viewType,leaf => new Assembly(leaf,this));
     const openAssembly = async () => {
       const workspace = this.app.workspace;

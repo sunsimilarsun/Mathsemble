@@ -1,0 +1,75 @@
+body.mathsemble-mobile-active :is(.mwb-blueprint-modal, .mwb-family-modal) {
+  max-width: 100%;
+  max-height: min(94dvh, 100%);
+}
+
+body.mathsemble-mobile-active :is(.mwb-blueprint, .mwb-family) {
+  min-width: 0;
+  overscroll-behavior: contain;
+}
+
+body.mathsemble-mobile-active :is(.mwb-blueprint, .mwb-family, .mwb-assembly-part-settings) button,
+body.mathsemble-mobile-active :is(.mwb-blueprint, .mwb-family, .mwb-assembly-part-settings) :is(select, input:not([type="checkbox"])) {
+  min-height: 44px;
+}
+
+body.mathsemble-mobile-active .mwb-blueprint-touch-filter {
+  min-width: 0;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  padding-inline: 8px;
+}
+
+body.mathsemble-mobile-active .mwb-blueprint-touch-filter > summary {
+  box-sizing: border-box;
+  min-height: 44px;
+  align-content: center;
+  cursor: pointer;
+}
+
+body.mathsemble-mobile-active .mwb-blueprint-touch-options > input {
+  box-sizing: border-box;
+  width: 100%;
+}
+
+body.mathsemble-mobile-active .mwb-blueprint-touch-choices {
+  max-height: 38dvh;
+  margin-block: 4px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+body.mathsemble-mobile-active .mwb-blueprint-touch-choice,
+body.mathsemble-mobile-active .mwb-family-check,
+body.mathsemble-mobile-active .mwb-assembly-part-row > label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  cursor: pointer;
+}
+
+body.mathsemble-mobile-active .mwb-blueprint-touch-choice > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+body.mathsemble-mobile-active :is(.mwb-blueprint, .mwb-family) :is(mjx-container[display="true"], pre) {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+@media (max-width: 560px) {
+  body.mathsemble-mobile-active :is(.mwb-blueprint-modal, .mwb-family-modal) {
+    padding-inline: 10px;
+  }
+
+  body.mathsemble-mobile-active .mwb-blueprint-filter-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  body.mathsemble-mobile-active :is(.mwb-blueprint-toolbar, .mwb-family-controls) > label {
+    flex-basis: 100%;
+    min-width: 0;
+  }
+}

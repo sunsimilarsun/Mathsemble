@@ -22,7 +22,10 @@ module.exports=function createUsageModal({Modal,Component,Notice,core,service,on
     invalidate(){this.candidate=null;this.actionId=service.newActionId();this.preview?.replaceChildren();this.updateBusy();this.status('条件已变化，请重新核对后登记。');}
     async action(label,fn){
       if(this.closed||this.busy)return;this.busy=true;const controller=this.controller=new AbortController(),snapshot=this.snapshot();this.status(label+'…');this.updateBusy();
-      const options={signal:controller.signal,isCurrent:()=>this.controller===controller&&!controller.signal.aborted&&this.current(snapshot),config:clone(this.view.settings||{})};
+      const options={signal:controller.signal,isCurrent:()=>this.controller===controller&&!controller.signal.aborted&&this.current(snapshot),config:clone(this.view.settings||{}),
+        onProgress:({processed,total})=>{
+          if(this.controller===controller&&!controller.signal.aborted)this.status(label+' · 已核对 '+processed+' / '+total);
+        }};
       try{if(!options.isCurrent())throw Error('编排工作区正在处理其他操作，请稍后重试');return await fn(options,snapshot);}
       catch(error){this.status(error.message||String(error),error.name!=='AbortError');}
       finally{if(this.controller===controller)this.controller=null;this.busy=false;if(!this.closed)this.updateBusy();}
@@ -30,7 +33,7 @@ module.exports=function createUsageModal({Modal,Component,Notice,core,service,on
     async onOpen(){
       if(Component){this.owner=new Component();this.owner.register?.(()=>{if(!this.closed)this.close();});this.plugin.addChild?.(this.owner);}
       this.modalEl.classList.add('mwb-usage-modal');this.contentEl.classList.add('mwb-usage');this.el('h2',this.contentEl,'实际使用账本');
-      this.el('p',this.contentEl,'只有明确登记才计为已讲授或已布置；导出不代表使用，也不代表学生掌握。记录含当时原文，仅保存在本地账本。','mwb-assembly-muted');
+      this.el('p',this.contentEl,'确认后记为已讲授或已布置。账本保存当时原文，随当前库的同步设置传输。','mwb-assembly-muted');
       const controls=this.el('div',this.contentEl,undefined,'mwb-usage-controls'),context=this.options.context||this.view.usageContext||{classId:'',courseId:''};
       this.classInput=this.field(controls,'班级代号');this.classInput.value=context.classId||'';this.classInput.maxLength=200;
       this.courseInput=this.field(controls,'课程代号');this.courseInput.value=context.courseId||'';this.courseInput.maxLength=200;

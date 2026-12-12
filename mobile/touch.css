@@ -28,3 +28,93 @@ body.mathsemble-mobile-active .mwb-assembly-toolbar {
   flex-wrap: wrap;
 }
 
+body.mathsemble-mobile-active .mwb-mobile-a4-modal {
+  width: min(100%, 1100px);
+  max-width: 100%;
+  max-height: min(94dvh, 100%);
+}
+
+body.mathsemble-mobile-active .mwb-mobile-a4 {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  gap: 8px;
+  overflow: hidden;
+}
+
+body.mathsemble-mobile-active .mwb-mobile-a4-controls {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  align-items: center;
+}
+
+body.mathsemble-mobile-active .mwb-mobile-a4-controls label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+body.mathsemble-mobile-active .mwb-mobile-a4-controls :is(button, select) {
+  min-height: 44px;
+  min-width: 44px;
+}
+
+body.mathsemble-mobile-active .mwb-mobile-a4-status {
+  flex: none;
+  max-height: 22dvh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+}
+
+body.mathsemble-mobile-active .mwb-mobile-a4-print-hint {
+  flex: none;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
+body.mathsemble-mobile-active .mwb-mobile-a4 [hidden] {
+  display: none;
+}
+
+body.mathsemble-mobile-active .mwb-mobile-a4-zoom {
+  min-width: 4ch;
+  color: var(--text-muted);
+}
+
+body.mathsemble-mobile-active .mwb-mobile-a4-viewport {
+  flex: 1 1 65dvh;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--background-secondary);
+}
+
+body.mathsemble-mobile-active .mwb-mobile-a4-canvas {
+  position: relative;
+  margin-inline: auto;
+  overflow: hidden;
+}
+
+body.mathsemble-mobile-active .mwb-mobile-a4-page {
+  position: absolute;
+  inset: 0 auto auto 0;
+  display: block;
+  transform-origin: top left;
+  border: 0;
+  background: white;
+  pointer-events: none;
+}
+
+@media (max-width: 500px), (max-height: 600px) {
+  body.mathsemble-mobile-active .mwb-mobile-a4-modal {
+    padding-inline: 10px;
+  }
+  body.mathsemble-mobile-active .mwb-mobile-a4-controls :is(button, select) {
+    padding-inline: 6px;
+  }
+}
+

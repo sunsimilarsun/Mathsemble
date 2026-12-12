@@ -3,11 +3,12 @@
 // Durable, create-only import receipts. Source notes are not edited by diagnosis
 // or staging. Transfer containers deliberately carry original bytes separately
 // from remapped candidates and never claim to implement an external QTI format.
-const B=()=>require('node:buffer').Buffer;
-const sha=value=>require('node:crypto').createHash('sha256').update(value).digest('hex');
-const uuid=()=>require('node:crypto').randomUUID();
+const mobile=typeof MWB_MOBILE_BUILD!=='undefined'&&MWB_MOBILE_BUILD;
+const sha=value=>mobile ? mwbPortableSha256(value) : require('node:crypto').createHash('sha256').update(value).digest('hex');
+const uuid=()=>mobile ? mwbPortableRandomUuid() : require('node:crypto').randomUUID();
 const ROOT='Mathsemble/待入库',PROFILE='mathsemble-question-json-v1',TRANSFER='mathsemble-transfer-v1';
 const MAX_BYTES=64*1024*1024,MAX_FILES=2000;
+const MAX_PACKAGE_BYTES=96*1024*1024;
 const fail=(code,message)=>Object.assign(new Error(message),{code});
 function plain(value,depth=0,seen=new Set()) {
   if(depth>32)throw fail('LIBRARY_DATA','数据嵌套过深');
@@ -28,22 +29,40 @@ function pathOf(raw) {
 const issue=(code,message,path='',severity='warning',extra={})=>({code,message,path,severity,...extra});
 const sourceKind=metadata=>/knowledge|知识/.test(String(metadata.note_type||metadata.type||''))?'knowledge':'question';
 function binary(value) {
-  if(typeof value==='string')return B().from(value,'utf8');
-  if(value instanceof Uint8Array)return B().from(value);
-  if(value instanceof ArrayBuffer)return B().from(new Uint8Array(value));
+  if(typeof value==='string')return new TextEncoder().encode(value);
+  if(value instanceof Uint8Array)return new Uint8Array(value);
+  if(value instanceof ArrayBuffer)return new Uint8Array(value.slice(0));
   throw fail('LIBRARY_BYTES','文件内容必须为字符串或二进制');
 }
-function decode(base64) {
-  if(typeof base64!=='string'||base64.length>MAX_BYTES*1.4||!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(base64))throw fail('LIBRARY_BYTES','Base64 编码无效');
-  const bytes=B().from(base64,'base64');if(bytes.toString('base64')!==base64)throw fail('LIBRARY_BYTES','Base64 编码不是规范形式');return bytes;
+function encodeBase64(bytes) {
+  if (typeof bytes.toBase64==='function') return bytes.toBase64();
+  const parts=[];
+  for(let i=0;i<bytes.length;i+=16384)parts.push(String.fromCharCode(...bytes.subarray(i,i+16384)));
+  return btoa(parts.join(''));
+}
+function decode(base64,limit=MAX_BYTES) {
+  if(typeof base64!=='string'||base64.length>Math.ceil(limit/3)*4||base64.length%4||/[^A-Za-z0-9+/=]/.test(base64))
+    throw fail('LIBRARY_BYTES','Base64 编码无效');
+  let bytes;
+  try {
+    if(typeof Uint8Array.fromBase64==='function') bytes=Uint8Array.fromBase64(base64,{lastChunkHandling:'strict'});
+    else {
+      const raw=atob(base64);
+      bytes=new Uint8Array(raw.length);
+      for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+      if(encodeBase64(bytes)!==base64)throw fail('LIBRARY_BYTES','Base64 编码不是规范形式');
+    }
+  } catch {throw fail('LIBRARY_BYTES','Base64 编码不是规范形式');}
+  if(bytes.length>limit)throw fail('LIBRARY_BUDGET','材料超过字节预算');
+  return bytes;
 }
 const utf8=bytes=>new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
-function fileRecord(path,bytes,kind='asset') {bytes=binary(bytes);return {path:pathOf(path),kind,bytes:bytes.length,sha256:sha(bytes),base64:bytes.toString('base64')};}
-function checkedFiles(files) {
+function fileRecord(path,bytes,kind='asset') {bytes=binary(bytes);return {path:pathOf(path),kind,bytes:bytes.length,sha256:sha(bytes),base64:encodeBase64(bytes)};}
+function checkedFiles(files,limit=MAX_BYTES) {
   if(!Array.isArray(files)||!files.length||files.length>MAX_FILES)throw fail('LIBRARY_FILES','文件数量须为 1–2000');
   const paths=new Set();let total=0;
   return files.map(raw=>{const row=plain(raw),path=pathOf(row.path),key=path.toLowerCase();if(paths.has(key))throw fail('LIBRARY_PATH','包内路径重名（含大小写）：'+path);paths.add(key);
-    const bytes=decode(row.base64);total+=bytes.length;if(total>MAX_BYTES)throw fail('LIBRARY_BUDGET','材料超过 64 MiB 字节预算');
+    const bytes=decode(row.base64,limit);total+=bytes.length;if(total>limit)throw fail('LIBRARY_BUDGET','材料超过字节预算');
     if(row.bytes!==bytes.length||row.sha256!==sha(bytes))throw fail('LIBRARY_INTEGRITY','文件摘要或字节数不符：'+path);
     if(!['source','asset','plan','sidecar','archive'].includes(row.kind))throw fail('LIBRARY_KIND','未知文件类别：'+path);if(row.sourceKind!==undefined&&!['question','knowledge'].includes(row.sourceKind))throw fail('LIBRARY_KIND','未知源文类别：'+path);return row;});
 }
@@ -86,7 +105,10 @@ function createLibraryService({vault,core,assemblyService,parseYaml,collectMedia
     try {return await Promise.race([Promise.resolve().then(()=>vault.readBinary?vault.readBinary(file):vault.read(file)).then(binary),new Promise((_,reject)=>{timer=setTimeout(()=>reject(fail('LIBRARY_TIMEOUT','读取材料超时：'+file.path)),timeout);onAbort=()=>reject(Object.assign(new Error('操作已取消'),{name:'AbortError'}));options.signal?.addEventListener('abort',onAbort,{once:true});})]);}
     finally{clearTimeout(timer);options.signal?.removeEventListener('abort',onAbort);}}
   async function ensureFolder(path){let current='';for(const part of pathOf(path).split('/')){current=current?current+'/'+part:part;let node=vault.getAbstractFileByPath(current);if(!node){try{await vault.createFolder(current);}catch(error){node=vault.getAbstractFileByPath(current);if(!Array.isArray(node?.children))throw error;}node=vault.getAbstractFileByPath(current);}if(!Array.isArray(node?.children))throw fail('LIBRARY_CONFLICT','目录已被文件占用：'+current);}}
-  async function create(path,bytes){pathOf(path);if(vault.getAbstractFileByPath(path))throw fail('LIBRARY_CONFLICT','目标已存在，未覆盖：'+path);await ensureFolder(path.slice(0,path.lastIndexOf('/')));if(vault.getAbstractFileByPath(path))throw fail('LIBRARY_CONFLICT','目标已存在，未覆盖：'+path);
+  async function create(path,bytes,assertCurrent=()=>{}){
+    assertCurrent();pathOf(path);if(vault.getAbstractFileByPath(path))throw fail('LIBRARY_CONFLICT','目标已存在，未覆盖：'+path);
+    await ensureFolder(path.slice(0,path.lastIndexOf('/')));
+    assertCurrent();if(vault.getAbstractFileByPath(path))throw fail('LIBRARY_CONFLICT','目标已存在，未覆盖：'+path);
     bytes=binary(bytes);if(vault.createBinary)return vault.createBinary(path,bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength));return vault.create(path,utf8(bytes));}
   async function resolve(target,sourcePath){if(resolveDependency){const value=await resolveDependency(target,sourcePath);if(value)return typeof value==='string'?value:value.path;}
     const path=normalizedTarget(sourcePath,target),direct=String(target).split(/[?#]/)[0];if(path&&vault.getAbstractFileByPath(path))return path;if(vault.getAbstractFileByPath(direct))return direct;
@@ -116,8 +138,9 @@ function createLibraryService({vault,core,assemblyService,parseYaml,collectMedia
   function unknown(value,known,path,loss){for(const key of Object.keys(value))if(!known.includes(key))loss.push({code:'unknown-field-preserved',path,field:key,disposition:'原件完整保留；不自动映射该字段'});}
   async function stageImport(raw,options={}) {return serial(async()=>{
     check(options);const input=plain(raw),targetRoot=pathOf(input.targetRoot||'导入题库');if(targetRoot.split('/').some(part=>part.startsWith('.')||part.toLowerCase()==='mathsemble'))throw fail('LIBRARY_PATH','源卡目标不能位于隐藏配置或插件侧车目录');
-    const profile=input.profile,originals=(input.files||[]).map((row,i)=>fileRecord(pathOf(row.path||'input-'+i),row.base64!==undefined?decode(row.base64):binary(row.text),'asset'));
-    checkedFiles(originals);const idMap=plain(input.idMap||{});for(const [from,to]of Object.entries(idMap))if(!from||typeof to!=='string'||!to.trim()||/[\x00-\x1f]/.test(to))throw fail('LIBRARY_ID','ID 映射无效');
+    const profile=input.profile,inputLimit=profile===TRANSFER?MAX_PACKAGE_BYTES:MAX_BYTES;
+    const originals=(input.files||[]).map((row,i)=>fileRecord(pathOf(row.path||'input-'+i),row.base64!==undefined?decode(row.base64,inputLimit):binary(row.text),'asset'));
+    checkedFiles(originals,inputLimit);const idMap=plain(input.idMap||{});for(const [from,to]of Object.entries(idMap))if(!from||typeof to!=='string'||!to.trim()||/[\x00-\x1f]/.test(to))throw fail('LIBRARY_ID','ID 映射无效');
     const digest=objectHash({profile,targetRoot,originals,idMap}),batchId='batch-'+digest.slice(0,24),base=batchPath(batchId);
     if(vault.getAbstractFileByPath(base+'/manifest.json')){const existing=await loadBatch(batchId);if(existing.inputDigest!==digest)throw fail('LIBRARY_CONFLICT','批次摘要冲突');return existing;}
     const issues=[],lossReport=[],referenceMap=[],files=[];let sourceFiles=[];
@@ -128,7 +151,7 @@ function createLibraryService({vault,core,assemblyService,parseYaml,collectMedia
           for(const item of value.items){if(typeof item.markdown!=='string'||!item.metadata||typeof item.metadata!=='object'||Array.isArray(item.metadata))throw fail('LIBRARY_PROFILE','结构化题目需要 path、markdown 和 metadata 对象');unknown(item,['path','markdown','metadata'],original.path+':'+item.path,lossReport);
             const markdown='---\n'+JSON.stringify(plain(item.metadata))+'\n---\n'+item.markdown;sourceFiles.push(fileRecord(item.path,markdown,'source'));}
           for(const asset of value.assets||[]){const bytes=decode(asset.base64);if(asset.sha256&&asset.sha256!==sha(bytes))throw fail('LIBRARY_INTEGRITY','JSON 资源摘要不符');unknown(asset,['path','base64','sha256'],original.path+':'+asset.path,lossReport);sourceFiles.push(fileRecord(asset.path,bytes,'asset'));}}
-      }else if(profile===TRANSFER){if(originals.length!==1)throw fail('LIBRARY_PROFILE','一次暂存一个材料包');const transfer=validateTransferPackage(JSON.parse(utf8(decode(originals[0].base64))));unknown(transfer,['schemaVersion','format','packageId','createdAt','files','references','issues','integrity'],originals[0].path,lossReport);sourceFiles=transfer.files;issues.push(...transfer.issues.map(row=>({...row,severity:row.severity||'warning'})));for(const row of sourceFiles)unknown(row,['path','kind','sourceKind','bytes','sha256','base64'],row.path,lossReport);
+      }else if(profile===TRANSFER){if(originals.length!==1)throw fail('LIBRARY_PROFILE','一次暂存一个材料包');const transfer=validateTransferPackage(JSON.parse(utf8(decode(originals[0].base64,inputLimit))));unknown(transfer,['schemaVersion','format','packageId','createdAt','files','references','issues','integrity'],originals[0].path,lossReport);sourceFiles=transfer.files;issues.push(...transfer.issues.map(row=>({...row,severity:row.severity||'warning'})));for(const row of sourceFiles)unknown(row,['path','kind','sourceKind','bytes','sha256','base64'],row.path,lossReport);
       }else throw fail('LIBRARY_PROFILE','未知导入 profile，原件已保留但禁止提交');
       sourceFiles=checkedFiles(sourceFiles);
     }catch(error){issues.push(issue(error.code||'invalid-input',error.message,'','error'));sourceFiles=[];}
@@ -156,14 +179,14 @@ function createLibraryService({vault,core,assemblyService,parseYaml,collectMedia
         bytes=binary(markdown);candidateItems.push({path:mapping[row.path],kind:row.sourceKind||sourceKind(nextMetadata),markdown,metadata:nextMetadata});
       }catch(error){issues.push(issue(error.code||'source-parse',error.message,row.path,'error'));}
     }
-    files.push({...row,targetPath:mapping[row.path],stagePath:base+'/candidates/'+String(files.length).padStart(4,'0')+'.bin',base64:bytes.toString('base64'),bytes:bytes.length,sha256:sha(bytes),originalSha256:row.sha256});}
+    files.push({...row,targetPath:mapping[row.path],stagePath:base+'/candidates/'+String(files.length).padStart(4,'0')+'.bin',base64:encodeBase64(bytes),bytes:bytes.length,sha256:sha(bytes),originalSha256:row.sha256});}
     const originalIndex=core.buildIndex(originalItems),candidateIndex=core.buildIndex(candidateItems),oldById=new Map(originalIndex.items.filter(item=>item.id).map(item=>[item.id,item]));
     for(const row of files)if(row.kind==='plan')try{
       const plan=core.validatePlan(JSON.parse(utf8(decode(row.base64))));
       for(const entry of plan.entries){if(entry.kind==='section')continue;const old=(entry.sourceId&&oldById.get(entry.sourceId))||originalIndex.items.find(item=>item.path===entry.sourcePath);
         if(!old||old.fingerprint!==entry.sourceFingerprint)throw fail('LIBRARY_PLAN_SOURCE','方案来源缺失或已变化，不能自动迁移：'+entry.sourcePath);
         const next=candidateIndex.items.find(item=>item.path===mapping[old.path]);if(!next)throw fail('LIBRARY_PLAN_SOURCE','方案来源不在包内');Object.assign(entry,{sourceId:next.id||'',sourcePath:next.path,sourceFingerprint:next.fingerprint});}
-      const bytes=binary(json(core.validatePlan(plan)));Object.assign(row,{base64:bytes.toString('base64'),bytes:bytes.length,sha256:sha(bytes)});
+      const bytes=binary(json(core.validatePlan(plan)));Object.assign(row,{base64:encodeBase64(bytes),bytes:bytes.length,sha256:sha(bytes)});
       lossReport.push({code:'plan-reference-remapped',path:row.path,disposition:'新候选仅更新明确来源映射；原方案字节与摘要保留'});
     }catch(error){issues.push(issue(error.code||'plan-schema',error.message,row.path,'error'));}
     for(const row of files)if(['sidecar','archive'].includes(row.kind))lossReport.push({code:'opaque-history-preserved',path:row.path,disposition:'原字节完整携带；历史内部路径/摘要保持原义，不作为当前可执行记录恢复'});
@@ -172,8 +195,8 @@ function createLibraryService({vault,core,assemblyService,parseYaml,collectMedia
       originals:originals.map((row,i)=>({...row,stagePath:base+'/originals/'+String(i).padStart(4,'0')+'.bin'})),files,issues,idMap,assetMap:mapping,referenceMap,lossReport};
     // Stage files are deterministic and verified when recovering an interrupted
     // staging write. A mismatching existing file is never overwritten.
-    for(const row of [...batch.originals,...files]){check(options);const existing=vault.getAbstractFileByPath(row.stagePath);if(existing){if(sha(await readBytes(existing))!==row.sha256)throw fail('LIBRARY_CONFLICT','暂存材料被修改：'+row.stagePath);}else await create(row.stagePath,decode(row.base64));}
-    batch.manifestDigest=objectHash(batch);await create(base+'/manifest.json',json(batch));return batch;
+    for(const row of [...batch.originals,...files]){check(options);const existing=vault.getAbstractFileByPath(row.stagePath);if(existing){if(sha(await readBytes(existing,options))!==row.sha256)throw fail('LIBRARY_CONFLICT','暂存材料被修改：'+row.stagePath);}else await create(row.stagePath,decode(row.base64,inputLimit),()=>check(options));}
+    batch.manifestDigest=objectHash(batch);await create(base+'/manifest.json',json(batch),()=>check(options));return batch;
   });}
   async function events(batchId){const out=[];for(const file of vault.getAbstractFileByPath(batchPath(batchId)+'/events')?.children||[]){if(file.extension!=='json')continue;const row=plain(JSON.parse(utf8(await readBytes(file))));if(row.batchId!==batchId||!Number.isSafeInteger(row.sequence)||row.sequence<1)throw fail('LIBRARY_BATCH','提交日志所属批次或顺序错误');out.push(row);}return out.sort((a,b)=>a.sequence-b.sequence);}
   async function event(batchId,type,data){const log=await events(batchId),sequence=(log.at(-1)?.sequence||0)+1,row={schemaVersion:1,batchId,eventId:newId(),sequence,time:timestamp(),type,...plain(data)};await create(batchPath(batchId)+'/events/'+String(sequence).padStart(8,'0')+'.json',json(row));return row;}
@@ -199,7 +222,7 @@ function createLibraryService({vault,core,assemblyService,parseYaml,collectMedia
       // Persist intent first. A rejected create may have written bytes: without
       // an acknowledged created receipt it remains unverified, never auto-owned.
       await event(batchId,'intent',{path:row.targetPath,sha256:row.sha256});current();
-      try {const bytes=await readBytes(staged);if(sha(bytes)!==row.sha256)throw fail('LIBRARY_INTEGRITY','暂存候选变化');current();writingPath=row.targetPath;await create(row.targetPath,bytes);writingPath=null;await event(batchId,'created',{path:row.targetPath,sha256:row.sha256});created.push(row.targetPath);}
+      try {const bytes=await readBytes(staged,options);if(sha(bytes)!==row.sha256)throw fail('LIBRARY_INTEGRITY','暂存候选变化');current();writingPath=row.targetPath;await create(row.targetPath,bytes,current);writingPath=null;await event(batchId,'created',{path:row.targetPath,sha256:row.sha256});created.push(row.targetPath);}
       catch(error){return {status:'partial',batchId,created,issues:[issue('write-unverified','创建结果需核对，未覆盖或删除：'+error.message,row.targetPath,'error')]};}
     }
     current();await event(batchId,'committed',{paths:batch.files.map(row=>row.targetPath)});return {status:'complete',batchId,created,issues:[]};
@@ -225,7 +248,7 @@ function createLibraryService({vault,core,assemblyService,parseYaml,collectMedia
     async function capture(path,kind){pathOf(path);if(seen.has(path))return;seen.add(path);const file=vault.getAbstractFileByPath(path);if(!file||Array.isArray(file.children)){issues.push(issue('missing-file','缺少待封装文件',path,'error'));return;}
       const bytes=await readBytes(file,options);check(options);totalBytes+=bytes.length;if(totalBytes>MAX_BYTES||files.length>=MAX_FILES)throw fail('LIBRARY_BUDGET','材料超过文件数或 64 MiB 字节预算');if(vault.getAbstractFileByPath(path)!==file||sha(await readBytes(file,options))!==sha(bytes))throw fail('LIBRARY_CHANGED','封装期间文件变化：'+path);files.push(fileRecord(path,bytes,kind));
       if(kind==='asset'&&/\.svg$/i.test(path)){
-        const svg=bytes.toString('utf8'),targets=[];
+        const svg=new TextDecoder().decode(bytes),targets=[];
         for(const match of svg.matchAll(/\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))|url\(\s*(?:"([^"]*)"|'([^']*)'|([^\s)]+))\s*\)|@import\s+(?:"([^"]*)"|'([^']*)')/gi))targets.push(match.slice(1).find(value=>value!==undefined)||'');
         if(targets.some(target=>target.trim()&&!/^(?:#|data:)/i.test(target.trim())))issues.push(issue('svg-external-dependency','SVG 含未封装的相对或外部引用（含图片／字体／样式）',path,'warning'));
       }
@@ -244,7 +267,21 @@ function createLibraryService({vault,core,assemblyService,parseYaml,collectMedia
     checkedFiles(files);check(options);const body={schemaVersion:1,format:TRANSFER,packageId:newId(),createdAt:timestamp(),files,references,issues};return {package:{...body,integrity:objectHash(body)},issues,status:issues.length?'partial':'complete'};
   }
   const stageTransfer=(value,{targetRoot='导入题库',idMap={},...options}={})=>stageImport({profile:TRANSFER,targetRoot,idMap,files:[{path:'transfer.json',text:JSON.stringify(value)}]},options);
-  return {diagnose,stageImport,listBatches,loadBatch,inspectBatch,commitBatch,undoBatch,exportTransfer,stageTransfer,
-    openSource:path=>assemblyService.openSource(path),profiles:['markdown',PROFILE,TRANSFER],limits:{maxFiles:MAX_FILES,maxBytes:MAX_BYTES}};
+  function saveTransfer(value,options={}) {
+    return serial(async()=>{
+      check(options);
+      const bytes=binary(value);
+      if(bytes.length>MAX_PACKAGE_BYTES)throw fail('LIBRARY_BUDGET','材料包 JSON 超过 96 MiB，请拆分方案后再封装');
+      validateTransferPackage(JSON.parse(value));
+      const id=newId();
+      if(typeof id!=='string'||! /^[A-Za-z0-9_-]{1,96}$/.test(id))throw fail('LIBRARY_PATH','材料包文件标识无效');
+      const path='Mathsemble/材料包/mathsemble-materials-'+id+'.json';
+      await create(path,bytes,()=>check(options));
+      return path;
+    });
+  }
+  return {diagnose,stageImport,listBatches,loadBatch,inspectBatch,commitBatch,undoBatch,exportTransfer,stageTransfer,saveTransfer,
+    openSource:path=>assemblyService.openSource(path),profiles:['markdown',PROFILE,TRANSFER],
+    limits:{maxFiles:MAX_FILES,maxBytes:MAX_BYTES,maxTransferBytes:MAX_PACKAGE_BYTES}};
 }
 module.exports={createLibraryService,analyzeLibrary,validateTransferPackage};

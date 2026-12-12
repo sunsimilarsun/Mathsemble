@@ -147,10 +147,10 @@ async function browserCases(sources) {
     const f=await fixture({open:false});f.modal.close();const opened=[];
     const Type=createView({ItemView,Component,Notice:class{},core,service:f.service,renderMarkdown:f.renderMarkdown,openFamily:(view,entryId)=>opened.push({view,entryId})});
     const view=new Type({app:f.app},f.plugin);f.realView=view;await view.onOpen();
-    ok(view.filterSelects.familyId&&view.filterSelects.familyState,'family filters missing from actual view');
-    const option=[...view.filterSelects.familyId.options].find(option=>option.value==='同族甲');ok(option&&option.textContent.includes('3 题'),'family filter group count incorrect');
+    ok(view.filterSelects.familyId&&!view.filterSelects.familyState,'family id and status should share one control');
+    const option=[...view.filterSelects.familyId.options].find(option=>option.value==='id:同族甲');ok(option&&option.textContent.includes('3 题'),'family filter group count incorrect');
     const card=[...view.results.querySelectorAll('.mwb-assembly-result')].find(card=>card.dataset.sourcePath==='题库/A.md');button(card,'查看题族').click();await pause();
-    ok(view.filters.familyId==='同族甲'&&view.filters.kind==='question'&&view.results.querySelectorAll('.mwb-assembly-result').length===3,'family navigation did not filter actual cards');
+    ok(view.filters.familyId==='同族甲'&&view.filterSelects.familyId.value===option.value&&view.filters.kind==='question'&&view.results.querySelectorAll('.mwb-assembly-result').length===3,'family navigation did not filter actual cards or synchronize the dropdown');
     const restored=clone(view.getState());const Type2=createView({ItemView,Component,Notice:class{},core,service:f.service,renderMarkdown:f.renderMarkdown});const other=new Type2({app:f.app},f.plugin);await other.setState(restored,{});ok(other.filters.familyId==='同族甲','family filter did not round-trip workspace state');
     view.setPlan(clone(f.view.plan));view.switchWorkspaceMode('arrangement');const action=view.contentEl.querySelector('[data-arrangement-action="family"]')||button(view.contentEl,'同族换题');ok(action,'entry replacement action absent');action.click();await pause();
     ok(opened.length===1&&opened[0].view===view&&opened[0].entryId===f.entryId,'replacement entry callback used wrong identity');
@@ -168,6 +168,50 @@ async function browserCases(sources) {
   }
   const navigationSnapshot=f=>({plan:clone(f.realView.plan),writes:[...f.writes],sources:[...f.nodes.values()].filter(node=>node.extension==='md').map(node=>[node.path,node.content])});
   const assertNoNavigationWrite=(f,before)=>eq(navigationSnapshot(f),before,'family navigation changed the plan or source notes');
+
+  await check('one family selector distinguishes statuses, reserved-looking family IDs and secondary families',async()=>{
+    const f=await fixture({open:false});
+    f.file('题库/E.md',question('E',{family:null}));
+    f.file('题库/F.md',question('F',{family:42}));
+    f.file('题库/G.md',question('G',{family:'state:invalid',related_family_ids:['FAM-0101-01']}));
+    const view=await openNavigationView(f),before=navigationSnapshot(f),select=view.filterSelects.familyId;
+    const groups=[...select.querySelectorAll('optgroup')];eq(groups.map(group=>group.label),['归族状态','具体题族'],'family groups');
+    for(const [option,field,value,expected] of [
+      ['state:classified','familyState','classified',['A','B','C','D','G']],
+      ['state:unclassified','familyState','unclassified',['E']],
+      ['state:invalid','familyState','invalid',['F']],
+      ['id:state:invalid','familyId','state:invalid',['G']],
+      ['id:FAM-0101-01','familyId','FAM-0101-01',['G']],
+    ]){
+      change(select,option);
+      eq(activeFilters(view),{kind:'question',query:'',[field]:value},'stale or misparsed family filter for '+option);
+      eq(questionCards(view).map(card=>card.dataset.sourcePath),expected.map(id=>'题库/'+id+'.md'),'membership for '+option);
+      const chips=[...view.activeFilters.querySelectorAll('button')];
+      ok(chips.length===1&&chips[0].textContent.includes(select.selectedOptions[0].textContent),'family chip differs from selected option');
+    }
+    change(select,'');ok(questionCards(view).length===7,'unrestricted selector did not clear the family');
+    assertNoNavigationWrite(f,before);
+  });
+
+  await check('restored family and status conditions keep old intersections until explicitly changed',async()=>{
+    const f=await fixture({open:false}),view=await openNavigationView(f),before=navigationSnapshot(f);
+    const restore=async filters=>view.setState({...view.getState(),filters:{kind:'question',query:'',...filters}},{});
+    await restore({familyId:'同族甲',familyState:'classified'});
+    eq(activeFilters(view),{kind:'question',query:'',familyId:'同族甲'},'implied classified state survived');
+    ok(view.filterSelects.familyId.value==='id:同族甲'&&questionCards(view).length===3,'restored concrete family');
+    await restore({familyId:'同族甲',familyState:'unclassified'});
+    ok(questionCards(view).length===0&&view.filterSelects.familyId.selectedOptions[0].textContent.includes('无匹配'),'conflicting legacy layout was broadened or hidden');
+    const staleChip=view.activeFilters.querySelector('button');
+    ok(view.activeFilters.childElementCount===1&&staleChip.textContent.includes('未归族'),'contradictory layout did not explain both conditions');
+    staleChip.click();await pause();
+    eq(activeFilters(view),{kind:'question',query:''},'clearing the legacy chip left a hidden predicate');
+    await restore({familyId:'已移出的题族'});
+    ok(view.filterSelects.familyId.selectedOptions[0].textContent.includes('0 题')&&questionCards(view).length===0,'missing family lost its identity');
+    await restore({familyState:'classified'});
+    await view.setState(view.getState(),{});
+    ok(view.filterSelects.familyId.value==='state:classified'&&questionCards(view).length===4&&!view.filters.familyId,'restoring a status retained stale family id');
+    assertNoNavigationWrite(f,before);
+  });
 
   await check('undoing an explicitly unlocked replacement restores the pending allocation and its exact locks',async()=>{
     const f=await fixture({mode:'pending',locked:true,open:false}),view=await openNavigationView(f);

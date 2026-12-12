@@ -8,6 +8,8 @@ import {createServer} from 'node:http';
 import {buildMobile} from '../build.mjs';
 import chromium from '../../tests/helpers/run-chromium.cjs';
 import {runCases} from './obsidian-host.mjs';
+import {runA4Cases} from './a4-cases.mjs';
+import {runArchiveCases} from './archive-cases.mjs';
 
 test('installable mobile package in a browser with only the Obsidian module', async t => {
   const dir = await mkdtemp(join(tmpdir(),'mathsemble-mobile-test-'));
@@ -22,9 +24,11 @@ test('installable mobile package in a browser with only the Obsidian module', as
     '/usr/bin/google-chrome','/usr/bin/chromium','/Applications/Google Chrome.app/Contents/MacOS/Google Chrome']
     .find(file => file && existsSync(file));
   assert.ok(chrome,'Set CHROME_PATH to run the installed-package checks with real DOM and IndexedDB.');
+  const extraCases = [runA4Cases,runArchiveCases].map(run => 'await (' + run.toString() + ')(suite);').join('');
   const html = '<!doctype html><meta charset="utf-8"><body><script type="module">' +
     'const done = value => { const e = document.createElement("pre"); e.id="mwb-test-results"; e.textContent=JSON.stringify(value); document.body.append(e); };' +
-    '(' + runCases.toString() + ')().then(done, error => done([{name:"browser harness",error:String(error.stack || error)}]));</script>';
+    '(' + runCases.toString() + ')(async suite => {' + extraCases + '})' +
+    '.then(done, error => done([{name:"browser harness",error:String(error.stack || error)}]));</script>';
   const server = createServer((req,res) => {
     if (req.url === '/main.js') res.writeHead(200,{'Content-Type':'text/javascript'}).end(bundle);
     else if (req.url === '/') res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'}).end(html);
@@ -36,5 +40,5 @@ test('installable mobile package in a browser with only the Obsidian module', as
     url:'http://127.0.0.1:' + server.address().port
   });
   for (const row of rows) await t.test(row.name,() => assert.ifError(row.error && Error(row.error)));
-  assert.equal(rows.length,12);
+  assert.equal(rows.length,22);
 });

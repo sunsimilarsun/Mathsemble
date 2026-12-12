@@ -42,6 +42,7 @@ test('assembly native view preserves drafts, handles async scans, and recovers i
  const deadline=Date.now()+2000;
  while((view.indexState!=='ready'||view.scanBusy)&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,5));
  check(view.index.items.length===3&&sessions===1,'scan configured sources with a per-view plan session');
+ await view.tabs.querySelector('[data-kind="knowledge"]').click();
  const tiers=[...view.filterSelects.tier.options].map(option=>option.value);
  check(tiers.includes('基础')&&tiers.includes('培优')&&!tiers.includes('基础 / 培优'),'each knowledge tier has its own filter option');
  check(![...view.filterSelects.knowledge.options].some(option=>option.value==='[[~]]'),'placeholder labels are absent from filter options');

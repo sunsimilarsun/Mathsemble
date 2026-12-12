@@ -6434,18 +6434,26 @@ function buildIndex(records, {questionRoots = []} = {}) {
   return {items, issues};
 }
 
-function knowledgeFilter(items, values) {
-  if (!values.length) return null;
-  const lookup = knowledgeLookup(items), nodeKeys = new Set(), literalTargets = new Set();
-  for (const value of values) {
+function createKnowledgeFilterResolver(items) {
+  const lookup = knowledgeLookup(items);
+  return value => {
     const ref = parseKnowledgeRef(String(value));
     const selected = lookup.byIdentity.get(value);
     const matches = selected || knowledgeCandidates(ref, '', lookup);
     const unique = matches.length === 1 && !matches[0].identityConflict;
-    if (unique) nodeKeys.add(matches[0].key);
     // A literal label can match across subjects. Selecting a concrete note
     // follows only resolved links and its same-subject coverage.
-    if (!selected || !unique) literalTargets.add(fold(ref.target));
+    return {nodeKey:unique ? matches[0].key : null, literalTarget:!selected || !unique ? fold(ref.target) : null};
+  };
+}
+
+function knowledgeFilter(items, values) {
+  if (!values.length) return null;
+  const resolve = createKnowledgeFilterResolver(items), nodeKeys = new Set(), literalTargets = new Set();
+  for (const value of values) {
+    const {nodeKey,literalTarget} = resolve(value);
+    if (nodeKey !== null) nodeKeys.add(nodeKey);
+    if (literalTarget !== null) literalTargets.add(literalTarget);
   }
   return item => nodeKeys.has(item.key) || item.knowledgeRefs.some(ref =>
     nodeKeys.has(ref.nodeKey) || ref.nodeKeys?.some(key => nodeKeys.has(key)) ||
@@ -6776,7 +6784,7 @@ function resolvePlan(plan,index) {
 
 module.exports={questionTypeLabels,buildIndex,filterItems,selectQuestions,addSelectedQuestions,createPlan,addItem,addSection,removeEntry,moveEntry,getSections,moveSection,updateEntry,
   resolvePlan,validatePlan,defaultCourse,defaultOutputSettings,validateCourse,validateOutputSettings,
-  TEACHING_STAGES,normalizeTeachingStages,normalizeRole,normalizeFamilyMetadata,familyGroups,relatedFamilies,parseKnowledgeRef,fingerprint,
+  TEACHING_STAGES,normalizeTeachingStages,normalizeRole,normalizeFamilyMetadata,familyGroups,relatedFamilies,parseKnowledgeRef,createKnowledgeFilterResolver,fingerprint,
   splitFrontmatter:fragments.splitFrontmatter,
   validateScore:fragments.validateScore,validateFragmentRef:fragments.validateFragmentRef,
   listFragments:fragments.listFragments,resolveFragment:fragments.resolveFragment};
@@ -7457,7 +7465,8 @@ const mwbAssemblyBlueprint = (() => { const module = {exports:{}};
 const ALGORITHM = 'blueprint-maxflow-v1';
 const MAX_ENTRIES = 1000, MAX_ROWS = 64;
 const FORBIDDEN = new Set(['__proto__','prototype','constructor']);
-const FILTERS = ['query','subject','questionType','difficulty','tier','role','method','source','knowledge','familyId'];
+const SCOPE_FILTERS = ['teachingStage','chapter','section'];
+const FILTERS = ['query','subject','questionType','difficulty','tier','role','method','source','knowledge','familyId',...SCOPE_FILTERS];
 const compare = (a,b) => a < b ? -1 : a > b ? 1 : 0;
 const error = (code,message,issues) => Object.assign(new Error(message),{code,...(issues ? {issues} : {})});
 const issue = (code,message,extra={}) => ({code,message,...extra});
@@ -7500,15 +7509,18 @@ function normalizeFilters(raw) {
   for(const name of FILTERS) {
     if(name==='query'){if(Object.hasOwn(raw,name))result.query=string(raw.query,'搜索文字',2000,true).trim();continue;}
     if(name==='familyId'&&!Object.hasOwn(raw,name))continue;
+    const scopeFilter=SCOPE_FILTERS.includes(name);
+    const literalLabel=scopeFilter || name==='familyId';
     const input=raw[name]===undefined?[]:Array.isArray(raw[name])?raw[name]:[raw[name]];
     if(input.length>128)throw error('BLUEPRINT_INVALID','同维度筛选最多 128 项');
     const values=[];
     for(const value of input) {
-      if(value===null||value===''||value==='all')continue;
+      if(value===null||value===''||(!literalLabel&&value==='all'))continue;
       if(name==='difficulty'){const n=typeof value==='string'&&/^[1-5]$/.test(value)?Number(value):value;values.push(integer(n,'难度',1,5));}
       else values.push(string(value,'筛选值',4096).trim());
     }
-    result[name]=[...new Set(values)].sort(name==='difficulty'?(a,b)=>a-b:compare);
+    // Preserve the serialized form used by existing blueprint run digests.
+    if (!scopeFilter || values.length) result[name]=[...new Set(values)].sort(name==='difficulty'?(a,b)=>a-b:compare);
   }
   return result;
 }
@@ -8818,10 +8830,6 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
   const {savePlan,loadPlan} = createPlanSession();
   const basicService = {loadSettings,saveSettings,beginSourceCheck,scan,browseIndex,disposeBrowseIndex,
     flushBrowseStore:()=>storeQueue,listPlans,createPlanSession,savePlan,loadPlan,compile,exportMarkdown,openSource};
-  // The Android entry links this surface only. Rollup removes the desktop
-  // operations and their Node dependencies from the installable mobile bundle.
-  if (typeof MWB_MOBILE_BUILD !== 'undefined' && MWB_MOBILE_BUILD) return basicService;
-
   // Sidecars have their own schema and I/O session. Neither loading an old
   // plan nor using the existing selection/preview routes needs this engine.
   const engine = () => {
@@ -8851,11 +8859,20 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     if(typeof value!=='string' || value.length>max || (!empty&&!value.trim()) || /[\x00-\x1f\x7f]/.test(value)) throw new Error(label+'无效');
     return value;
   };
-  const strongDigest = value => require('node:crypto').createHash('sha256').update(JSON.stringify(plainData(value))).digest('hex');
-  const newId = () => require('node:crypto').randomUUID();
+  const mobile = typeof MWB_MOBILE_BUILD !== 'undefined' && MWB_MOBILE_BUILD;
+  const hashText = mobile ? mwbPortableSha256 :
+    value => require('node:crypto').createHash('sha256').update(value).digest('hex');
+  const newId = mobile ? mwbPortableRandomUuid : () => require('node:crypto').randomUUID();
+  const strongDigest = value => hashText(JSON.stringify(plainData(value)));
   const planDigest = raw => strongDigest(core.validatePlan(raw));
-  const indexDigest = index => strongDigest({items:index.items.map(item=>({path:item.path,kind:item.kind,markdown:item.markdown}))
-    .sort((a,b)=>a.path.localeCompare(b.path)),issues:index.issues});
+  const indexDigest = (index,io) => io.run(() => {
+    // Inventory is constructed by scan, independently of the size limit for
+    // user-provided sidecar arrays. Keep the original canonical key order.
+    const items=index.items.map(({kind,markdown,path})=>({kind,markdown,path})).sort((a,b)=>a.path.localeCompare(b.path));
+    const source=JSON.stringify({issues:index.issues.map(issue=>plainData(issue)),items});
+    return mobile ? mwbPortableSha256Async(source) : hashText(source);
+  },'核对题库快照');
+  const scanAdvanced = (config,io,options) => scan(config,{io,onProgress:options.onProgress,verifyIdentities:mobile});
   const sidecarPath = (path,folder) => {
     const clean=cleanPath(path);
     if(!clean.startsWith(folder+'/') || clean.slice(folder.length+1).includes('/') || !clean.endsWith('.json')) throw new Error('侧车只能保存在 '+folder+' 中');
@@ -8938,7 +8955,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       originCheck(options);io.check();
       const config=normalizeSettings(options.config || await io.run(loadSettings,'读取素材目录'));
       guard=beginSourceCheck(config);
-      const index=await scan(config,{io}),sourceSnapshotDigest=indexDigest(index),sources=sourcesFromIndex(index);
+      const index=await scanAdvanced(config,io,options),sourceSnapshotDigest=await indexDigest(index,io),sources=sourcesFromIndex(index);
       const prepared=api.prepareAllocation({index,plan,blueprint,locks,excludedKeys});
       const allocation=prepared.status==='ready' ? api.allocateQuestions(prepared.problem,{seed:input.seed,limits:options.limits,signal:options.signal}) : null;
       await recheckSources(sources,io,guard);originCheck(options);guard.assertCurrent();
@@ -8984,8 +9001,8 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       const currentConfig=normalizeSettings(options.config || await io.run(loadSettings,'读取素材目录'));
       if(JSON.stringify(currentConfig)!==JSON.stringify(config)) throw new Error('素材目录设置已变化，请重新生成蓝图候选');
       guard=beginSourceCheck(config);
-      const index=await scan(config,{io}),sources=sourcesFromIndex(index);
-      if(indexDigest(index)!==candidate.sourceSnapshotDigest) throw new Error('来源内容或题库身份已变化，请重新生成蓝图候选');
+      const index=await scanAdvanced(config,io,options),sources=sourcesFromIndex(index);
+      if(await indexDigest(index,io)!==candidate.sourceSnapshotDigest) throw new Error('来源内容或题库身份已变化，请重新生成蓝图候选');
       const entryIdsBySlot=Object.fromEntries(allocation.assignments.filter(row=>row.origin==='candidate').map(row=>[row.slotId,newId()]));
       const applied=api.applyAllocation({freshIndex:index,plan,blueprint,locks,excludedKeys,allocation,expectedContext:candidate.context,entryIdsBySlot});
       await recheckSources(sources,io,guard);originCheck(options);guard.assertCurrent();
@@ -9085,7 +9102,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     try {
       originCheck(options);io.check();
       const config=normalizeSettings(options.config || await io.run(loadSettings,'读取素材目录'));guard=beginSourceCheck(config);
-      const index=await scan(config,{io}),sources=sourcesFromIndex(index);
+      const index=await scanAdvanced(config,io,options),sources=sourcesFromIndex(index);
       verifyRunOnIndex(run,plan,index,options);
       await recheckSources(sources,io,guard);originCheck(options);guard.assertCurrent();matchRunPlan(run,rawPlan);
       return {run,index,bindings:plainData(run.assignments)};
@@ -9157,13 +9174,13 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       originCheck(options);io.check();
       const config=normalizeSettings(options.config||await io.run(loadSettings,'读取素材目录'));
       guard=beginSourceCheck(config,undefined,taxonomyProbes(config).paths);
-      const taxonomy=await readTaxonomy(config,io),index=await scan(config,{io}),sources=sourcesFromIndex(index);
-      const result=api.search({index,sourceKey,mode,filters,excludedKeys,taxonomy:taxonomy.taxonomy});
+      const taxonomy=await readTaxonomy(config,io),index=await scanAdvanced(config,io,options),sources=sourcesFromIndex(index);
+      const {candidates,...result}=api.search({index,sourceKey,mode,filters,excludedKeys,taxonomy:taxonomy.taxonomy});
       await recheckSources(sources,io,guard);await recheckTaxonomy(config,taxonomy,io,guard);
       const current=normalizeSettings(options.config||await io.run(loadSettings,'核对素材目录'));
       if(JSON.stringify(current)!==JSON.stringify(config))throw new Error('素材目录设置已变化，请刷新相似题候选');
       originCheck(options);io.check();guard.assertCurrent();
-      return {...plainData(result),index,taxonomyDigest:taxonomy.digest};
+      return {...plainData(result),candidates:candidates.map(candidate=>plainData(candidate)),index,taxonomyDigest:taxonomy.digest};
     } finally {guard?.dispose();io.close();}
   }
   function familyConstraints(run,entryId,unlock) {
@@ -9192,7 +9209,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       const config=normalizeSettings(options.config || await io.run(loadSettings,'读取素材目录'));
       guard=beginSourceCheck(config,undefined,search?taxonomyProbes(config).paths:[]);
       const taxonomy=search?await readTaxonomy(config,io):null;
-      const index=await scan(config,{io}),sources=sourcesFromIndex(index),sourceSnapshotDigest=indexDigest(index);
+      const index=await scanAdvanced(config,io,options),sources=sourcesFromIndex(index),sourceSnapshotDigest=await indexDigest(index,io);
       if(run)verifyRunOnIndex(run,plan,index,options);
       const constraints=familyConstraints(run,entryId,unlock);
       const prepared=api.prepare({index,plan,entryId,filters,...constraints});
@@ -9209,7 +9226,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       const issues=[...(prepared.issues||[]),...(ranked?.issues||[])];
       if(search&&status==='ready'&&!candidates.length&&!issues.length)issues.push({code:'SIMILARITY_NO_CANDIDATES',message:'没有同时满足相似依据和换题约束的候选题'});
       const algorithmVersion=ranked?.algorithmVersion||api.algorithmVersion;
-      const wrapper={schemaVersion:1,status,candidates:plainData(candidates),context:prepared.context||null,
+      const wrapper={schemaVersion:1,status,candidates:candidates.map(candidate=>plainData(candidate)),context:prepared.context||null,
         issues:plainData(issues),index,entryId,filters:plainData(filters),unlock,run:run?plainData(run):null,
         config:plainData(config),basePlanSnapshotDigest,sourceSnapshotDigest,
         ...(search?{mode,algorithmVersion,taxonomyDigest:taxonomy.digest}:{})};
@@ -9232,7 +9249,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       if(JSON.stringify(config)!==JSON.stringify(state.config)) throw new Error('素材目录设置已变化，请刷新换题候选');
       guard=beginSourceCheck(config,undefined,state.taxonomy?taxonomyProbes(config).paths:[]);
       if(state.taxonomy)await recheckTaxonomy(config,state.taxonomy,io,guard);
-      const index=await scan(config,{io}),sources=sourcesFromIndex(index),sourceSnapshotDigest=indexDigest(index);
+      const index=await scanAdvanced(config,io,options),sources=sourcesFromIndex(index),sourceSnapshotDigest=await indexDigest(index,io);
       if(sourceSnapshotDigest!==state.sourceSnapshotDigest) throw new Error('来源内容或题库身份已变化，请刷新换题候选');
       if(state.run)verifyRunOnIndex(state.run,plan,index,options);
       const result=api.apply({freshIndex:index,plan,entryId:state.entryId,candidateKey,expectedContext:state.context,
@@ -9326,8 +9343,9 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
     // A source-path context for relative links only; this file is never read,
     // written, or used as a diagnostic destination, even if the path exists.
     const file = Object.freeze({path:`${outputFolder}/__preview__.md`,basename:plan.title,extension:'md'});
-    const prepared = await compile(plan,index,{...timeouts,config,outputPath:file.path,signal:options.signal,forPreview:true});
-    const assemblyPreview = Object.freeze({...prepared,
+    const prepared = await compile(plan,index,{...timeouts,config,outputPath:file.path,signal:options.signal,
+      onProgress:options.onProgress,forPreview:true});
+    const assemblyPreview = Object.freeze({...prepared,assertOrigin,
       getEvidence() {
         if (typeof collectMediaDependencies !== 'function') throw new Error('媒体依赖收集器未配置，无法生成归档证据');
         // Evidence is derived only from the captured text. Never re-read a live
@@ -9396,12 +9414,12 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       } else matchingPaths=[];
       if(previous?.assignments.some(row=>row.entryId===entryId)&&next.entries.find(entry=>entry.entryId===entryId)?.fragmentRef)
         throw Object.assign(new Error('此题已归属整题配额，不能改为部分小问；请先明确重新编排配额'),{code:'BLUEPRINT_FRAGMENT_BINDING_CONFLICT'});
-      const {sources,index}=await readResolvedSources(next,config,io);
+      const {sources,index}=await readResolvedSources(next,config,io,options.onProgress);
       let run;
       if(previous) {
         verifyRunOnIndex(previous,plan,index,options);
         run=validateBlueprintRun({...previous,runId:newId(),createdAt:new Date().toISOString(),planPathHint:null,
-          basePlanSnapshotDigest:baseline,resultPlanDigest:planDigest(next),sourceSnapshotDigest:indexDigest(index),algorithmVersion:'entry-content-edit-v1'});
+          basePlanSnapshotDigest:baseline,resultPlanDigest:planDigest(next),sourceSnapshotDigest:await indexDigest(index,io),algorithmVersion:'entry-content-edit-v1'});
         verifyRunOnIndex(run,next,index,options);
       }
       await recheckSources(previous?sourcesFromIndex(index):sources,io,guard);originCheck(options);
@@ -9434,7 +9452,9 @@ const mwbAssemblyUsage = (() => { const module = {exports:{}};
 // An action is one immutable document, so a plan is never partially registered.
 const queues=new WeakMap(),DEFAULT_ROOT='Mathsemble/使用账本',MAX_BYTES=32*1024*1024;
 const bad=(code,message)=>Object.assign(new Error(message),{code});
-const sha=value=>require('node:crypto').createHash('sha256').update(value).digest('hex');
+const mobileUsage=typeof MWB_MOBILE_BUILD!=='undefined'&&MWB_MOBILE_BUILD;
+const sha=mobileUsage ? mwbPortableSha256 : value=>require('node:crypto').createHash('sha256').update(value).digest('hex');
+const nextActionId=mobileUsage ? mwbPortableRandomUuid : ()=>require('node:crypto').randomUUID();
 const size=value=>new TextEncoder().encode(value).length;
 function data(value,depth=0,budget={count:0}) {
   if(++budget.count>100000||depth>24)throw bad('USAGE_INVALID','使用记录过大或嵌套过深');
@@ -9533,20 +9553,25 @@ function filterUsage(items,ledger,options={}) {
   return summarizeUsage(items,ledger,{...options,now}).filter(row=>mode==='all'||mode==='unused'&&(!row.lastUsed||Date.parse(row.lastUsed)<cutoff)||mode==='taught-not-assigned'&&row.lastTaught&&(!row.lastAssigned||row.lastTaught>row.lastAssigned)).map(row=>row.item);
 }
 
-function createUsageService({vault,core,scanIndex,now=()=>new Date().toISOString(),newId=()=>require('node:crypto').randomUUID(),root=DEFAULT_ROOT,timeoutMs=15000}={}) {
+function createUsageService({vault,core,scanIndex,now=()=>new Date().toISOString(),newId=nextActionId,
+  root=DEFAULT_ROOT,timeoutMs=15000,scanTimeoutMs=timeoutMs}={}) {
   if(!vault||!core||typeof scanIndex!=='function')throw new TypeError('使用账本需要 Vault、core 和新鲜索引读取器');
-  root=pathOf(root);if(!Number.isSafeInteger(timeoutMs)||timeoutMs<1)throw new TypeError('使用账本超时无效');const candidates=new WeakMap();
+  root=pathOf(root);
+  if([timeoutMs,scanTimeoutMs].some(limit=>!Number.isSafeInteger(limit)||limit<1))
+    throw new TypeError('使用账本超时无效');
+  const candidates=new WeakMap();
   const check=options=>{if(options?.signal?.aborted)throw Object.assign(bad('USAGE_ABORTED','使用记录操作已取消'),{name:'AbortError'});if(options?.isCurrent&&!options.isCurrent())throw bad('USAGE_STALE','方案、班级课程或窗口已变化，请重新核对');};
-  const io=(fn,options={})=>new Promise((resolve,reject)=>{
+  const io=(fn,options={},limit=timeoutMs,timeoutMessage='读取使用记录超时')=>new Promise((resolve,reject)=>{
     try{check(options);}catch(error){reject(error);return;}let settled=false;
     const done=(error,value)=>{if(settled)return;settled=true;clearTimeout(timer);options.signal?.removeEventListener('abort',abort);error?reject(error):resolve(value);};
     const abort=()=>done(Object.assign(bad('USAGE_ABORTED','使用记录操作已取消'),{name:'AbortError'}));
-    const timer=setTimeout(()=>done(bad('USAGE_TIMEOUT','读取使用记录超时')),timeoutMs);options.signal?.addEventListener('abort',abort,{once:true});
+    const timer=setTimeout(()=>done(bad('USAGE_TIMEOUT',timeoutMessage)),limit);options.signal?.addEventListener('abort',abort,{once:true});
     Promise.resolve().then(fn).then(value=>{try{check(options);done(null,value);}catch(error){done(error);}},error=>done(error));
   });
   const serial=fn=>{const previous=queues.get(vault)||Promise.resolve(),task=previous.catch(()=>{}).then(fn);queues.set(vault,task);return task;};
   const folderFor=context=>root+'/'+contextKey(context);
-  const touchesLedger=(context,file,oldPath)=>[file?.path,oldPath].some(path=>typeof path==='string'&&(path===folderFor(context)||path.startsWith(folderFor(context)+'/')));
+  const touchesLedger=(folder,file,oldPath)=>[file?.path,oldPath].some(path=>
+    typeof path==='string'&&(path===folder||path.startsWith(folder+'/')||folder.startsWith(path+'/')));
   function watch(predicate) {
     let changed=false;const refs=[];
     if(vault.on&&vault.offref)for(const event of ['create','modify','delete','rename'])refs.push(vault.on(event,(file,oldPath)=>{if(predicate(file,oldPath))changed=true;}));
@@ -9562,7 +9587,7 @@ function createUsageService({vault,core,scanIndex,now=()=>new Date().toISOString
   async function loadUsage({context},options={}) {
     context=contextOf(context);check(options);const path=folderFor(context),folder=vault.getAbstractFileByPath(path);
     if(!folder)return ledgerOf([],context,core);if(!Array.isArray(folder.children))throw bad('USAGE_CORRUPT','使用账本目录被文件占用');
-    const guard=watch((file,oldPath)=>[file?.path,oldPath].some(value=>value===path||value?.startsWith(path+'/')));
+    const guard=watch((file,oldPath)=>touchesLedger(path,file,oldPath));
     try {
     const files=folder.children.filter(file=>file.extension==='json');if(files.length>20000)throw bad('USAGE_LIMIT','本班课程使用记录超过读取上限');
     const events=[],budget={bytes:0};for(const file of files){if(!/^[a-f0-9]{64}\.json$/.test(file.name||file.path.split('/').pop()))throw bad('USAGE_CORRUPT','使用账本文件名无效：'+file.path);events.push(await readEvent(file,context,options,budget));}
@@ -9578,7 +9603,8 @@ function createUsageService({vault,core,scanIndex,now=()=>new Date().toISOString
     const dirty=(file,oldPath)=>{if(/\.md$/i.test(file?.path||'')||/\.md$/i.test(oldPath||'')||Array.isArray(file?.children))changed=true;};
     try {
       if(vault.on&&vault.offref)for(const name of ['create','modify','delete','rename'])refs.push(vault.on(name,dirty));
-      const index=await io(()=>scanIndex(options),options);if(index.issues?.some(issue=>issue.code==='read-error'))throw bad('USAGE_SOURCE_INVALID','存在未能读取的来源，无法确认材料身份');
+      const index=await io(()=>scanIndex(options),options,scanTimeoutMs,'核对使用来源超时，请重试');
+      if(index.issues?.some(issue=>issue.code==='read-error'))throw bad('USAGE_SOURCE_INVALID','存在未能读取的来源，无法确认材料身份');
       const resolved=core.resolvePlan(plan,index),rows=resolved.entries.filter(row=>selected.includes(row.entry.entryId));
       if(rows.some(row=>row.status!=='ok'||!row.item||row.item.identityConflict))throw bad('USAGE_SOURCE_CHANGED','登记来源已变化、缺失或存在冲突，请先在编排中核对');
       const items=[];for(const {entry,item}of rows) {
@@ -9607,7 +9633,8 @@ function createUsageService({vault,core,scanIndex,now=()=>new Date().toISOString
   async function append(event,options={}) {
     const path=folderFor(event.context)+'/'+event.eventId+'.json',existing=vault.getAbstractFileByPath(path);
     const match=async file=>{const stored=await readEvent(file,event.context,{});if(stored.commandSha256!==event.commandSha256)throw bad('USAGE_ACTION_CONFLICT','动作 ID 已用于不同的登记，请勿重复利用');return {event:stored,path,state:'saved',idempotent:true};};
-    if(existing)return match(existing);await ensureFolder(folderFor(event.context));check(options);
+    if(existing)return match(existing);
+    check(options);await ensureFolder(folderFor(event.context));check(options);
     const content=JSON.stringify(event,null,2)+'\n';if(size(content)>MAX_BYTES)throw bad('USAGE_LIMIT','本次使用记录超过 32 MiB');
     // Vault.create is create-only. Once submitted, do not race cancellation or
     // a timeout against its completion; a possibly persisted event must survive.
@@ -9622,10 +9649,11 @@ function createUsageService({vault,core,scanIndex,now=()=>new Date().toISOString
     if(canonical(options.config||null)!==canonical(state.config))throw bad('USAGE_STALE','素材目录设置已变化，请重新核对登记');
     const event=makeEvent({context:state.context,action:state.action,occurredAt:state.occurredAt,planSnapshotSha256:state.planSnapshotSha256,planTitle:state.planTitle,items:state.items},actionId);
     return serial(async()=>{
-      check(options);await loadUsage({context:state.context},options);const existing=vault.getAbstractFileByPath(folderFor(state.context)+'/'+event.eventId+'.json');
+      const folder=folderFor(state.context);
+      check(options);await loadUsage({context:state.context},options);const existing=vault.getAbstractFileByPath(folder+'/'+event.eventId+'.json');
       if(existing)return append(event,options); // Retry of a verified commit does not reinterpret a later source revision.
-      await ensureFolder(folderFor(state.context));
-      const guard=watch((file,oldPath)=>/\.md$/i.test(file?.path||'')||/\.md$/i.test(oldPath||'')||Array.isArray(file?.children)||touchesLedger(state.context,file,oldPath));
+      await ensureFolder(folder);
+      const guard=watch((file,oldPath)=>/\.md$/i.test(file?.path||'')||/\.md$/i.test(oldPath||'')||Array.isArray(file?.children)||touchesLedger(folder,file,oldPath));
       const guarded={...options,isCurrent:()=>{check(options);guard.check();return true;}};
       try {
       const fresh=await capture(state.plan,state.selected,options);
@@ -9638,7 +9666,8 @@ function createUsageService({vault,core,scanIndex,now=()=>new Date().toISOString
     context=contextOf(context);text(reason,'撤销说明',1000,true);
     if(!/^[a-f0-9]{64}$/.test(eventId))throw bad('USAGE_INVALID','撤销目标无效');
     return serial(async()=>{
-      const guard=watch((file,oldPath)=>touchesLedger(context,file,oldPath));
+      const folder=folderFor(context);
+      const guard=watch((file,oldPath)=>touchesLedger(folder,file,oldPath));
       const guarded={...options,isCurrent:()=>{check(options);guard.check();return true;}};
       try {
       check(options);const ledger=await loadUsage({context},options),target=ledger.events.find(event=>event.eventId===eventId);
@@ -9683,7 +9712,10 @@ module.exports=function createUsageModal({Modal,Component,Notice,core,service,on
     invalidate(){this.candidate=null;this.actionId=service.newActionId();this.preview?.replaceChildren();this.updateBusy();this.status('条件已变化，请重新核对后登记。');}
     async action(label,fn){
       if(this.closed||this.busy)return;this.busy=true;const controller=this.controller=new AbortController(),snapshot=this.snapshot();this.status(label+'…');this.updateBusy();
-      const options={signal:controller.signal,isCurrent:()=>this.controller===controller&&!controller.signal.aborted&&this.current(snapshot),config:clone(this.view.settings||{})};
+      const options={signal:controller.signal,isCurrent:()=>this.controller===controller&&!controller.signal.aborted&&this.current(snapshot),config:clone(this.view.settings||{}),
+        onProgress:({processed,total})=>{
+          if(this.controller===controller&&!controller.signal.aborted)this.status(label+' · 已核对 '+processed+' / '+total);
+        }};
       try{if(!options.isCurrent())throw Error('编排工作区正在处理其他操作，请稍后重试');return await fn(options,snapshot);}
       catch(error){this.status(error.message||String(error),error.name!=='AbortError');}
       finally{if(this.controller===controller)this.controller=null;this.busy=false;if(!this.closed)this.updateBusy();}
@@ -9691,7 +9723,7 @@ module.exports=function createUsageModal({Modal,Component,Notice,core,service,on
     async onOpen(){
       if(Component){this.owner=new Component();this.owner.register?.(()=>{if(!this.closed)this.close();});this.plugin.addChild?.(this.owner);}
       this.modalEl.classList.add('mwb-usage-modal');this.contentEl.classList.add('mwb-usage');this.el('h2',this.contentEl,'实际使用账本');
-      this.el('p',this.contentEl,'只有明确登记才计为已讲授或已布置；导出不代表使用，也不代表学生掌握。记录含当时原文，仅保存在本地账本。','mwb-assembly-muted');
+      this.el('p',this.contentEl,'确认后记为已讲授或已布置。账本保存当时原文，随当前库的同步设置传输。','mwb-assembly-muted');
       const controls=this.el('div',this.contentEl,undefined,'mwb-usage-controls'),context=this.options.context||this.view.usageContext||{classId:'',courseId:''};
       this.classInput=this.field(controls,'班级代号');this.classInput.value=context.classId||'';this.classInput.maxLength=200;
       this.courseInput=this.field(controls,'课程代号');this.courseInput.value=context.courseId||'';this.courseInput.maxLength=200;
@@ -9755,11 +9787,12 @@ const mwbAssemblyLibrary = (() => { const module = {exports:{}};
 // Durable, create-only import receipts. Source notes are not edited by diagnosis
 // or staging. Transfer containers deliberately carry original bytes separately
 // from remapped candidates and never claim to implement an external QTI format.
-const B=()=>require('node:buffer').Buffer;
-const sha=value=>require('node:crypto').createHash('sha256').update(value).digest('hex');
-const uuid=()=>require('node:crypto').randomUUID();
+const mobile=typeof MWB_MOBILE_BUILD!=='undefined'&&MWB_MOBILE_BUILD;
+const sha=value=>mobile ? mwbPortableSha256(value) : require('node:crypto').createHash('sha256').update(value).digest('hex');
+const uuid=()=>mobile ? mwbPortableRandomUuid() : require('node:crypto').randomUUID();
 const ROOT='Mathsemble/待入库',PROFILE='mathsemble-question-json-v1',TRANSFER='mathsemble-transfer-v1';
 const MAX_BYTES=64*1024*1024,MAX_FILES=2000;
+const MAX_PACKAGE_BYTES=96*1024*1024;
 const fail=(code,message)=>Object.assign(new Error(message),{code});
 function plain(value,depth=0,seen=new Set()) {
   if(depth>32)throw fail('LIBRARY_DATA','数据嵌套过深');
@@ -9780,22 +9813,40 @@ function pathOf(raw) {
 const issue=(code,message,path='',severity='warning',extra={})=>({code,message,path,severity,...extra});
 const sourceKind=metadata=>/knowledge|知识/.test(String(metadata.note_type||metadata.type||''))?'knowledge':'question';
 function binary(value) {
-  if(typeof value==='string')return B().from(value,'utf8');
-  if(value instanceof Uint8Array)return B().from(value);
-  if(value instanceof ArrayBuffer)return B().from(new Uint8Array(value));
+  if(typeof value==='string')return new TextEncoder().encode(value);
+  if(value instanceof Uint8Array)return new Uint8Array(value);
+  if(value instanceof ArrayBuffer)return new Uint8Array(value.slice(0));
   throw fail('LIBRARY_BYTES','文件内容必须为字符串或二进制');
 }
-function decode(base64) {
-  if(typeof base64!=='string'||base64.length>MAX_BYTES*1.4||!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(base64))throw fail('LIBRARY_BYTES','Base64 编码无效');
-  const bytes=B().from(base64,'base64');if(bytes.toString('base64')!==base64)throw fail('LIBRARY_BYTES','Base64 编码不是规范形式');return bytes;
+function encodeBase64(bytes) {
+  if (typeof bytes.toBase64==='function') return bytes.toBase64();
+  const parts=[];
+  for(let i=0;i<bytes.length;i+=16384)parts.push(String.fromCharCode(...bytes.subarray(i,i+16384)));
+  return btoa(parts.join(''));
+}
+function decode(base64,limit=MAX_BYTES) {
+  if(typeof base64!=='string'||base64.length>Math.ceil(limit/3)*4||base64.length%4||/[^A-Za-z0-9+/=]/.test(base64))
+    throw fail('LIBRARY_BYTES','Base64 编码无效');
+  let bytes;
+  try {
+    if(typeof Uint8Array.fromBase64==='function') bytes=Uint8Array.fromBase64(base64,{lastChunkHandling:'strict'});
+    else {
+      const raw=atob(base64);
+      bytes=new Uint8Array(raw.length);
+      for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+      if(encodeBase64(bytes)!==base64)throw fail('LIBRARY_BYTES','Base64 编码不是规范形式');
+    }
+  } catch {throw fail('LIBRARY_BYTES','Base64 编码不是规范形式');}
+  if(bytes.length>limit)throw fail('LIBRARY_BUDGET','材料超过字节预算');
+  return bytes;
 }
 const utf8=bytes=>new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
-function fileRecord(path,bytes,kind='asset') {bytes=binary(bytes);return {path:pathOf(path),kind,bytes:bytes.length,sha256:sha(bytes),base64:bytes.toString('base64')};}
-function checkedFiles(files) {
+function fileRecord(path,bytes,kind='asset') {bytes=binary(bytes);return {path:pathOf(path),kind,bytes:bytes.length,sha256:sha(bytes),base64:encodeBase64(bytes)};}
+function checkedFiles(files,limit=MAX_BYTES) {
   if(!Array.isArray(files)||!files.length||files.length>MAX_FILES)throw fail('LIBRARY_FILES','文件数量须为 1–2000');
   const paths=new Set();let total=0;
   return files.map(raw=>{const row=plain(raw),path=pathOf(row.path),key=path.toLowerCase();if(paths.has(key))throw fail('LIBRARY_PATH','包内路径重名（含大小写）：'+path);paths.add(key);
-    const bytes=decode(row.base64);total+=bytes.length;if(total>MAX_BYTES)throw fail('LIBRARY_BUDGET','材料超过 64 MiB 字节预算');
+    const bytes=decode(row.base64,limit);total+=bytes.length;if(total>limit)throw fail('LIBRARY_BUDGET','材料超过字节预算');
     if(row.bytes!==bytes.length||row.sha256!==sha(bytes))throw fail('LIBRARY_INTEGRITY','文件摘要或字节数不符：'+path);
     if(!['source','asset','plan','sidecar','archive'].includes(row.kind))throw fail('LIBRARY_KIND','未知文件类别：'+path);if(row.sourceKind!==undefined&&!['question','knowledge'].includes(row.sourceKind))throw fail('LIBRARY_KIND','未知源文类别：'+path);return row;});
 }
@@ -9838,7 +9889,10 @@ function createLibraryService({vault,core,assemblyService,parseYaml,collectMedia
     try {return await Promise.race([Promise.resolve().then(()=>vault.readBinary?vault.readBinary(file):vault.read(file)).then(binary),new Promise((_,reject)=>{timer=setTimeout(()=>reject(fail('LIBRARY_TIMEOUT','读取材料超时：'+file.path)),timeout);onAbort=()=>reject(Object.assign(new Error('操作已取消'),{name:'AbortError'}));options.signal?.addEventListener('abort',onAbort,{once:true});})]);}
     finally{clearTimeout(timer);options.signal?.removeEventListener('abort',onAbort);}}
   async function ensureFolder(path){let current='';for(const part of pathOf(path).split('/')){current=current?current+'/'+part:part;let node=vault.getAbstractFileByPath(current);if(!node){try{await vault.createFolder(current);}catch(error){node=vault.getAbstractFileByPath(current);if(!Array.isArray(node?.children))throw error;}node=vault.getAbstractFileByPath(current);}if(!Array.isArray(node?.children))throw fail('LIBRARY_CONFLICT','目录已被文件占用：'+current);}}
-  async function create(path,bytes){pathOf(path);if(vault.getAbstractFileByPath(path))throw fail('LIBRARY_CONFLICT','目标已存在，未覆盖：'+path);await ensureFolder(path.slice(0,path.lastIndexOf('/')));if(vault.getAbstractFileByPath(path))throw fail('LIBRARY_CONFLICT','目标已存在，未覆盖：'+path);
+  async function create(path,bytes,assertCurrent=()=>{}){
+    assertCurrent();pathOf(path);if(vault.getAbstractFileByPath(path))throw fail('LIBRARY_CONFLICT','目标已存在，未覆盖：'+path);
+    await ensureFolder(path.slice(0,path.lastIndexOf('/')));
+    assertCurrent();if(vault.getAbstractFileByPath(path))throw fail('LIBRARY_CONFLICT','目标已存在，未覆盖：'+path);
     bytes=binary(bytes);if(vault.createBinary)return vault.createBinary(path,bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength));return vault.create(path,utf8(bytes));}
   async function resolve(target,sourcePath){if(resolveDependency){const value=await resolveDependency(target,sourcePath);if(value)return typeof value==='string'?value:value.path;}
     const path=normalizedTarget(sourcePath,target),direct=String(target).split(/[?#]/)[0];if(path&&vault.getAbstractFileByPath(path))return path;if(vault.getAbstractFileByPath(direct))return direct;
@@ -9868,8 +9922,9 @@ function createLibraryService({vault,core,assemblyService,parseYaml,collectMedia
   function unknown(value,known,path,loss){for(const key of Object.keys(value))if(!known.includes(key))loss.push({code:'unknown-field-preserved',path,field:key,disposition:'原件完整保留；不自动映射该字段'});}
   async function stageImport(raw,options={}) {return serial(async()=>{
     check(options);const input=plain(raw),targetRoot=pathOf(input.targetRoot||'导入题库');if(targetRoot.split('/').some(part=>part.startsWith('.')||part.toLowerCase()==='mathsemble'))throw fail('LIBRARY_PATH','源卡目标不能位于隐藏配置或插件侧车目录');
-    const profile=input.profile,originals=(input.files||[]).map((row,i)=>fileRecord(pathOf(row.path||'input-'+i),row.base64!==undefined?decode(row.base64):binary(row.text),'asset'));
-    checkedFiles(originals);const idMap=plain(input.idMap||{});for(const [from,to]of Object.entries(idMap))if(!from||typeof to!=='string'||!to.trim()||/[\x00-\x1f]/.test(to))throw fail('LIBRARY_ID','ID 映射无效');
+    const profile=input.profile,inputLimit=profile===TRANSFER?MAX_PACKAGE_BYTES:MAX_BYTES;
+    const originals=(input.files||[]).map((row,i)=>fileRecord(pathOf(row.path||'input-'+i),row.base64!==undefined?decode(row.base64,inputLimit):binary(row.text),'asset'));
+    checkedFiles(originals,inputLimit);const idMap=plain(input.idMap||{});for(const [from,to]of Object.entries(idMap))if(!from||typeof to!=='string'||!to.trim()||/[\x00-\x1f]/.test(to))throw fail('LIBRARY_ID','ID 映射无效');
     const digest=objectHash({profile,targetRoot,originals,idMap}),batchId='batch-'+digest.slice(0,24),base=batchPath(batchId);
     if(vault.getAbstractFileByPath(base+'/manifest.json')){const existing=await loadBatch(batchId);if(existing.inputDigest!==digest)throw fail('LIBRARY_CONFLICT','批次摘要冲突');return existing;}
     const issues=[],lossReport=[],referenceMap=[],files=[];let sourceFiles=[];
@@ -9880,7 +9935,7 @@ function createLibraryService({vault,core,assemblyService,parseYaml,collectMedia
           for(const item of value.items){if(typeof item.markdown!=='string'||!item.metadata||typeof item.metadata!=='object'||Array.isArray(item.metadata))throw fail('LIBRARY_PROFILE','结构化题目需要 path、markdown 和 metadata 对象');unknown(item,['path','markdown','metadata'],original.path+':'+item.path,lossReport);
             const markdown='---\n'+JSON.stringify(plain(item.metadata))+'\n---\n'+item.markdown;sourceFiles.push(fileRecord(item.path,markdown,'source'));}
           for(const asset of value.assets||[]){const bytes=decode(asset.base64);if(asset.sha256&&asset.sha256!==sha(bytes))throw fail('LIBRARY_INTEGRITY','JSON 资源摘要不符');unknown(asset,['path','base64','sha256'],original.path+':'+asset.path,lossReport);sourceFiles.push(fileRecord(asset.path,bytes,'asset'));}}
-      }else if(profile===TRANSFER){if(originals.length!==1)throw fail('LIBRARY_PROFILE','一次暂存一个材料包');const transfer=validateTransferPackage(JSON.parse(utf8(decode(originals[0].base64))));unknown(transfer,['schemaVersion','format','packageId','createdAt','files','references','issues','integrity'],originals[0].path,lossReport);sourceFiles=transfer.files;issues.push(...transfer.issues.map(row=>({...row,severity:row.severity||'warning'})));for(const row of sourceFiles)unknown(row,['path','kind','sourceKind','bytes','sha256','base64'],row.path,lossReport);
+      }else if(profile===TRANSFER){if(originals.length!==1)throw fail('LIBRARY_PROFILE','一次暂存一个材料包');const transfer=validateTransferPackage(JSON.parse(utf8(decode(originals[0].base64,inputLimit))));unknown(transfer,['schemaVersion','format','packageId','createdAt','files','references','issues','integrity'],originals[0].path,lossReport);sourceFiles=transfer.files;issues.push(...transfer.issues.map(row=>({...row,severity:row.severity||'warning'})));for(const row of sourceFiles)unknown(row,['path','kind','sourceKind','bytes','sha256','base64'],row.path,lossReport);
       }else throw fail('LIBRARY_PROFILE','未知导入 profile，原件已保留但禁止提交');
       sourceFiles=checkedFiles(sourceFiles);
     }catch(error){issues.push(issue(error.code||'invalid-input',error.message,'','error'));sourceFiles=[];}
@@ -9908,14 +9963,14 @@ function createLibraryService({vault,core,assemblyService,parseYaml,collectMedia
         bytes=binary(markdown);candidateItems.push({path:mapping[row.path],kind:row.sourceKind||sourceKind(nextMetadata),markdown,metadata:nextMetadata});
       }catch(error){issues.push(issue(error.code||'source-parse',error.message,row.path,'error'));}
     }
-    files.push({...row,targetPath:mapping[row.path],stagePath:base+'/candidates/'+String(files.length).padStart(4,'0')+'.bin',base64:bytes.toString('base64'),bytes:bytes.length,sha256:sha(bytes),originalSha256:row.sha256});}
+    files.push({...row,targetPath:mapping[row.path],stagePath:base+'/candidates/'+String(files.length).padStart(4,'0')+'.bin',base64:encodeBase64(bytes),bytes:bytes.length,sha256:sha(bytes),originalSha256:row.sha256});}
     const originalIndex=core.buildIndex(originalItems),candidateIndex=core.buildIndex(candidateItems),oldById=new Map(originalIndex.items.filter(item=>item.id).map(item=>[item.id,item]));
     for(const row of files)if(row.kind==='plan')try{
       const plan=core.validatePlan(JSON.parse(utf8(decode(row.base64))));
       for(const entry of plan.entries){if(entry.kind==='section')continue;const old=(entry.sourceId&&oldById.get(entry.sourceId))||originalIndex.items.find(item=>item.path===entry.sourcePath);
         if(!old||old.fingerprint!==entry.sourceFingerprint)throw fail('LIBRARY_PLAN_SOURCE','方案来源缺失或已变化，不能自动迁移：'+entry.sourcePath);
         const next=candidateIndex.items.find(item=>item.path===mapping[old.path]);if(!next)throw fail('LIBRARY_PLAN_SOURCE','方案来源不在包内');Object.assign(entry,{sourceId:next.id||'',sourcePath:next.path,sourceFingerprint:next.fingerprint});}
-      const bytes=binary(json(core.validatePlan(plan)));Object.assign(row,{base64:bytes.toString('base64'),bytes:bytes.length,sha256:sha(bytes)});
+      const bytes=binary(json(core.validatePlan(plan)));Object.assign(row,{base64:encodeBase64(bytes),bytes:bytes.length,sha256:sha(bytes)});
       lossReport.push({code:'plan-reference-remapped',path:row.path,disposition:'新候选仅更新明确来源映射；原方案字节与摘要保留'});
     }catch(error){issues.push(issue(error.code||'plan-schema',error.message,row.path,'error'));}
     for(const row of files)if(['sidecar','archive'].includes(row.kind))lossReport.push({code:'opaque-history-preserved',path:row.path,disposition:'原字节完整携带；历史内部路径/摘要保持原义，不作为当前可执行记录恢复'});
@@ -9924,8 +9979,8 @@ function createLibraryService({vault,core,assemblyService,parseYaml,collectMedia
       originals:originals.map((row,i)=>({...row,stagePath:base+'/originals/'+String(i).padStart(4,'0')+'.bin'})),files,issues,idMap,assetMap:mapping,referenceMap,lossReport};
     // Stage files are deterministic and verified when recovering an interrupted
     // staging write. A mismatching existing file is never overwritten.
-    for(const row of [...batch.originals,...files]){check(options);const existing=vault.getAbstractFileByPath(row.stagePath);if(existing){if(sha(await readBytes(existing))!==row.sha256)throw fail('LIBRARY_CONFLICT','暂存材料被修改：'+row.stagePath);}else await create(row.stagePath,decode(row.base64));}
-    batch.manifestDigest=objectHash(batch);await create(base+'/manifest.json',json(batch));return batch;
+    for(const row of [...batch.originals,...files]){check(options);const existing=vault.getAbstractFileByPath(row.stagePath);if(existing){if(sha(await readBytes(existing,options))!==row.sha256)throw fail('LIBRARY_CONFLICT','暂存材料被修改：'+row.stagePath);}else await create(row.stagePath,decode(row.base64,inputLimit),()=>check(options));}
+    batch.manifestDigest=objectHash(batch);await create(base+'/manifest.json',json(batch),()=>check(options));return batch;
   });}
   async function events(batchId){const out=[];for(const file of vault.getAbstractFileByPath(batchPath(batchId)+'/events')?.children||[]){if(file.extension!=='json')continue;const row=plain(JSON.parse(utf8(await readBytes(file))));if(row.batchId!==batchId||!Number.isSafeInteger(row.sequence)||row.sequence<1)throw fail('LIBRARY_BATCH','提交日志所属批次或顺序错误');out.push(row);}return out.sort((a,b)=>a.sequence-b.sequence);}
   async function event(batchId,type,data){const log=await events(batchId),sequence=(log.at(-1)?.sequence||0)+1,row={schemaVersion:1,batchId,eventId:newId(),sequence,time:timestamp(),type,...plain(data)};await create(batchPath(batchId)+'/events/'+String(sequence).padStart(8,'0')+'.json',json(row));return row;}
@@ -9951,7 +10006,7 @@ function createLibraryService({vault,core,assemblyService,parseYaml,collectMedia
       // Persist intent first. A rejected create may have written bytes: without
       // an acknowledged created receipt it remains unverified, never auto-owned.
       await event(batchId,'intent',{path:row.targetPath,sha256:row.sha256});current();
-      try {const bytes=await readBytes(staged);if(sha(bytes)!==row.sha256)throw fail('LIBRARY_INTEGRITY','暂存候选变化');current();writingPath=row.targetPath;await create(row.targetPath,bytes);writingPath=null;await event(batchId,'created',{path:row.targetPath,sha256:row.sha256});created.push(row.targetPath);}
+      try {const bytes=await readBytes(staged,options);if(sha(bytes)!==row.sha256)throw fail('LIBRARY_INTEGRITY','暂存候选变化');current();writingPath=row.targetPath;await create(row.targetPath,bytes,current);writingPath=null;await event(batchId,'created',{path:row.targetPath,sha256:row.sha256});created.push(row.targetPath);}
       catch(error){return {status:'partial',batchId,created,issues:[issue('write-unverified','创建结果需核对，未覆盖或删除：'+error.message,row.targetPath,'error')]};}
     }
     current();await event(batchId,'committed',{paths:batch.files.map(row=>row.targetPath)});return {status:'complete',batchId,created,issues:[]};
@@ -9977,7 +10032,7 @@ function createLibraryService({vault,core,assemblyService,parseYaml,collectMedia
     async function capture(path,kind){pathOf(path);if(seen.has(path))return;seen.add(path);const file=vault.getAbstractFileByPath(path);if(!file||Array.isArray(file.children)){issues.push(issue('missing-file','缺少待封装文件',path,'error'));return;}
       const bytes=await readBytes(file,options);check(options);totalBytes+=bytes.length;if(totalBytes>MAX_BYTES||files.length>=MAX_FILES)throw fail('LIBRARY_BUDGET','材料超过文件数或 64 MiB 字节预算');if(vault.getAbstractFileByPath(path)!==file||sha(await readBytes(file,options))!==sha(bytes))throw fail('LIBRARY_CHANGED','封装期间文件变化：'+path);files.push(fileRecord(path,bytes,kind));
       if(kind==='asset'&&/\.svg$/i.test(path)){
-        const svg=bytes.toString('utf8'),targets=[];
+        const svg=new TextDecoder().decode(bytes),targets=[];
         for(const match of svg.matchAll(/\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))|url\(\s*(?:"([^"]*)"|'([^']*)'|([^\s)]+))\s*\)|@import\s+(?:"([^"]*)"|'([^']*)')/gi))targets.push(match.slice(1).find(value=>value!==undefined)||'');
         if(targets.some(target=>target.trim()&&!/^(?:#|data:)/i.test(target.trim())))issues.push(issue('svg-external-dependency','SVG 含未封装的相对或外部引用（含图片／字体／样式）',path,'warning'));
       }
@@ -9996,8 +10051,22 @@ function createLibraryService({vault,core,assemblyService,parseYaml,collectMedia
     checkedFiles(files);check(options);const body={schemaVersion:1,format:TRANSFER,packageId:newId(),createdAt:timestamp(),files,references,issues};return {package:{...body,integrity:objectHash(body)},issues,status:issues.length?'partial':'complete'};
   }
   const stageTransfer=(value,{targetRoot='导入题库',idMap={},...options}={})=>stageImport({profile:TRANSFER,targetRoot,idMap,files:[{path:'transfer.json',text:JSON.stringify(value)}]},options);
-  return {diagnose,stageImport,listBatches,loadBatch,inspectBatch,commitBatch,undoBatch,exportTransfer,stageTransfer,
-    openSource:path=>assemblyService.openSource(path),profiles:['markdown',PROFILE,TRANSFER],limits:{maxFiles:MAX_FILES,maxBytes:MAX_BYTES}};
+  function saveTransfer(value,options={}) {
+    return serial(async()=>{
+      check(options);
+      const bytes=binary(value);
+      if(bytes.length>MAX_PACKAGE_BYTES)throw fail('LIBRARY_BUDGET','材料包 JSON 超过 96 MiB，请拆分方案后再封装');
+      validateTransferPackage(JSON.parse(value));
+      const id=newId();
+      if(typeof id!=='string'||! /^[A-Za-z0-9_-]{1,96}$/.test(id))throw fail('LIBRARY_PATH','材料包文件标识无效');
+      const path='Mathsemble/材料包/mathsemble-materials-'+id+'.json';
+      await create(path,bytes,()=>check(options));
+      return path;
+    });
+  }
+  return {diagnose,stageImport,listBatches,loadBatch,inspectBatch,commitBatch,undoBatch,exportTransfer,stageTransfer,saveTransfer,
+    openSource:path=>assemblyService.openSource(path),profiles:['markdown',PROFILE,TRANSFER],
+    limits:{maxFiles:MAX_FILES,maxBytes:MAX_BYTES,maxTransferBytes:MAX_PACKAGE_BYTES}};
 }
 module.exports={createLibraryService,analyzeLibrary,validateTransferPackage};
 
@@ -10005,7 +10074,7 @@ return module.exports; })();
 const mwbAssemblyLibraryUi = (() => { const module = {exports:{}};
 'use strict';
 
-module.exports=function createLibraryModal({Modal,Notice,service,getPlan}={}) {
+module.exports=function createLibraryModal({Modal,Notice,service,getPlan,saveTransfer}={}) {
   return class LibraryModal extends Modal {
     constructor(app){super(app);this.libraryEditor=true;this.closed=false;this.busy=false;this.batch=null;this.transfer=null;}
     el(tag,parent,text){const node=this.contentEl.ownerDocument.createElement(tag);if(text!==undefined)node.textContent=String(text);parent?.appendChild(node);return node;}
@@ -10016,7 +10085,7 @@ module.exports=function createLibraryModal({Modal,Notice,service,getPlan}={}) {
       try{return await fn({signal:controller.signal,isCurrent:()=>!this.closed&&this.controller===controller&&!controller.signal.aborted});}
       catch(error){this.message(error.message||String(error),error.name!=='AbortError');}
       finally{if(this.controller===controller)this.controller=null;this.busy=false;if(!this.closed)this.controls();}}
-    controls(){for(const node of this.contentEl.querySelectorAll('input,select,button'))node.disabled=this.busy&&node.dataset.libraryNavigation!=='true';if(this.commitButton)this.commitButton.disabled=this.busy||!this.batch||!this.confirm.checked||this.batch.status==='blocked'||this.batch.issues.some(row=>row.severity==='error');if(this.undoButton)this.undoButton.disabled=this.busy||!this.batch||!this.confirm.checked;}
+    controls(){for(const node of this.contentEl.querySelectorAll('input,select,button,textarea'))node.disabled=this.busy&&node.dataset.libraryNavigation!=='true';if(this.commitButton)this.commitButton.disabled=this.busy||!this.batch||!this.confirm.checked||this.batch.status==='blocked'||this.batch.issues.some(row=>row.severity==='error');if(this.undoButton)this.undoButton.disabled=this.busy||!this.batch||!this.confirm.checked;}
     async onOpen(){this.modalEl.classList.add('mwb-library-modal');this.contentEl.classList.add('mwb-library');this.el('h2',this.contentEl,'题库诊断与待入库');
       this.el('p',this.contentEl,'先核对原件、问题与损耗报告，再确认创建新文件。不会自动合并重复题、改号或覆盖已有材料。');
       const nav=this.el('div',this.contentEl);this.panels={};for(const [id,label]of [['diagnose','集中诊断'],['batch','待入库批次'],['transfer','材料包']]){const button=this.button(nav,label,async()=>this.show(id));button.dataset.libraryNavigation='true';button.onclick=()=>{if(!this.closed)this.show(id);};const panel=this.el('section',this.contentEl);panel.dataset.libraryPanel=id;this.panels[id]=panel;}
@@ -10033,25 +10102,59 @@ module.exports=function createLibraryModal({Modal,Notice,service,getPlan}={}) {
       this.commitButton=this.button(batch,'确认入库',options=>this.commit(options));this.undoButton=this.button(batch,'撤销本批创建',options=>this.undo(options));
       const transfer=this.panels.transfer;this.el('p',transfer,'导出当前编排所引用源卡、本地图片与方案。含教师答案和隐藏资源，请作为教师私有材料保管。外链、未知依赖及历史旁车内部路径会明确报告；本格式不是 QTI。');
       this.sidecars=this.field(transfer,'另携带旁车路径（每行一个，可留空）','textarea');this.archives=this.field(transfer,'另携带归档目录（每行一个，可留空）','textarea');
-      this.button(transfer,'封装当前编排',options=>this.pack(options));this.packageSummary=this.el('div',transfer);this.packageText=this.field(transfer,'材料包 JSON','textarea');this.packageText.rows=10;
-      this.button(transfer,'下载材料包 JSON',()=>this.download());this.button(transfer,'将此材料包暂存待入库',options=>this.stagePackage(options));
+      this.button(transfer,'封装当前编排',options=>this.pack(options));this.packageSummary=this.el('div',transfer);
+      if(saveTransfer){
+        this.button(transfer,'保存材料包 JSON 到库内',options=>this.savePackage(options));
+        this.packageFile=this.field(transfer,'选择已有材料包 JSON');this.packageFile.type='file';this.packageFile.accept='.json,application/json';
+      }
+      this.packageText=this.field(transfer,saveTransfer?'或粘贴材料包 JSON':'材料包 JSON','textarea');this.packageText.rows=saveTransfer?3:10;
+      if(!saveTransfer)this.button(transfer,'下载材料包 JSON',()=>this.download());
+      this.button(transfer,'将此材料包暂存待入库',options=>this.stagePackage(options));
       this.show('diagnose');await this.action('读取批次列表',options=>this.refresh(options));this.controls();}
     show(id,preserveOperation=false){if(!preserveOperation&&this.activePanel&&this.activePanel!==id)this.controller?.abort();this.activePanel=id;for(const [name,panel]of Object.entries(this.panels))panel.hidden=name!==id;}
     valid(options={}){return !this.closed&&(!options.isCurrent||options.isCurrent());}
     listIssues(parent,issues){const list=this.el('ul',parent);for(const row of issues){const item=this.el('li',list,(row.severity==='error'?'阻断：':'')+row.message+(row.path?' · '+row.path:''));if(row.path?.endsWith('.md'))this.button(item,'打开原文',()=>service.openSource(row.path));}return list;}
     async scan(options){const report=await service.diagnose(options);if(!this.valid(options))return;this.diagnosticList.replaceChildren();this.el('p',this.diagnosticList,report.counts.items+' 份素材，'+report.issues.length+' 项诊断。疑似重复仅为人工核对候选。');this.listIssues(this.diagnosticList,report.issues);this.message('诊断完成，未修改源文。');}
     async refresh(options={}){const batches=await service.listBatches();if(!this.valid(options))return;const value=this.batchSelect.value;this.batchSelect.replaceChildren();this.el('option',this.batchSelect,'选择批次').value='';for(const batch of batches)this.el('option',this.batchSelect,batch.batchId+' · '+batch.status+' · '+batch.count+' 文件').value=batch.batchId;this.batchSelect.value=this.batch?.batchId||value;}
-    async stage(options){if(!this.inputFiles.files.length)throw Error('先选择原件');if([...this.inputFiles.files].reduce((n,file)=>n+file.size,0)>(service.limits?.maxBytes||64*1024*1024)||this.inputFiles.files.length>(service.limits?.maxFiles||2000))throw Error('原件超过文件数量或 64 MiB 字节预算');const files=[];for(const file of this.inputFiles.files){if(!options.isCurrent())throw Object.assign(Error('操作已取消'),{name:'AbortError'});const bytes=new Uint8Array(await file.arrayBuffer());let raw='';for(let i=0;i<bytes.length;i+=32768)raw+=String.fromCharCode(...bytes.subarray(i,i+32768));files.push({path:file.webkitRelativePath||file.name,base64:btoa(raw)});}
-      const batch=await service.stageImport({profile:this.profile.value,files,targetRoot:this.targetRoot.value,idMap:this.idMap.value.trim()?JSON.parse(this.idMap.value):{}},options);if(!this.valid(options))return;await this.refresh(options);await this.openBatch(batch.batchId,options);if(this.valid(options))this.message('原件与候选已暂存；尚未进入素材目录。');}
+    async readOriginals(input,profile,options){
+      const transfer=profile==='mathsemble-transfer-v1',limit=(transfer?service.limits?.maxTransferBytes:service.limits?.maxBytes)||64*1024*1024;
+      if(!input.length)throw Error('先选择原件');
+      if(transfer&&input.length!==1)throw Error('一次暂存一个材料包');
+      if([...input].reduce((n,file)=>n+file.size,0)>limit||input.length>(service.limits?.maxFiles||2000))throw Error('原件超过文件数量或 '+(limit/1024/1024)+' MiB 字节预算');
+      const files=[];
+      for(const file of input){
+        if(!this.valid(options))throw Object.assign(Error('操作已取消'),{name:'AbortError'});
+        const bytes=new Uint8Array(await file.arrayBuffer());
+        if(!this.valid(options))throw Object.assign(Error('操作已取消'),{name:'AbortError'});
+        const parts=[];
+        if(typeof bytes.toBase64!=='function')for(let i=0;i<bytes.length;i+=16384)parts.push(String.fromCharCode(...bytes.subarray(i,i+16384)));
+        files.push({path:file.webkitRelativePath||file.name,base64:typeof bytes.toBase64==='function'?bytes.toBase64():btoa(parts.join(''))});
+      }
+      return files;
+    }
+    importOptions(){return {targetRoot:this.targetRoot.value,idMap:this.idMap.value.trim()?JSON.parse(this.idMap.value):{}};}
+    async stage(options){const profile=this.profile.value,files=await this.readOriginals(this.inputFiles.files,profile,options);
+      const batch=await service.stageImport({profile,files,...this.importOptions()},options);if(!this.valid(options))return;await this.refresh(options);await this.openBatch(batch.batchId,options);if(this.valid(options))this.message('原件与候选已暂存；尚未进入素材目录。');}
     async openBatch(id,options={}){if(!id)throw Error('先选择批次');const batch=await service.inspectBatch(id,options);if(!this.valid(options))return;this.batch=batch;this.confirm.checked=false;this.show('batch',true);this.batchSummary.replaceChildren();this.el('h3',this.batchSummary,batch.batchId+' · '+batch.status);this.el('p',this.batchSummary,batch.originals.length+' 份原件，'+batch.files.length+' 个候选文件；原件摘要与候选摘要分别保存。');this.listIssues(this.batchSummary,batch.issues);
       const losses=this.el('details',this.batchSummary);this.el('summary',losses,'损耗、未知字段及映射报告（'+batch.lossReport.length+'）');for(const loss of batch.lossReport)this.el('p',losses,(loss.path||'')+' '+(loss.field||'')+'：'+loss.disposition);
       const files=this.el('details',this.batchSummary);this.el('summary',files,'候选路径与 ID／资源映射');for(const row of batch.files)this.el('p',files,row.path+' → '+row.targetPath);this.el('pre',files,JSON.stringify(batch.idMap,null,2));
       const log=this.el('details',this.batchSummary);this.el('summary',log,'提交与撤销日志');this.el('pre',log,JSON.stringify(batch.commitLog,null,2));this.controls();}
     async commit(options){if(!this.confirm.checked||!this.batch)throw Error('先核对并确认本批材料');const result=await service.commitBatch(this.batch.batchId,{...options,confirmed:true});if(!this.valid(options))return;await this.openBatch(this.batch.batchId,options);if(!this.valid(options))return;this.message(result.status==='complete'?'本批入库完成；仅创建新文件。':'入库未完整完成，请查看冲突／日志；已创建文件保留。',result.status!=='complete');if(result.issues?.length)this.listIssues(this.batchSummary,result.issues);}
     async undo(options){if(!this.confirm.checked||!this.batch)throw Error('先核对并确认撤销');const result=await service.undoBatch(this.batch.batchId,{...options,confirmed:true});if(!this.valid(options))return;await this.openBatch(this.batch.batchId,options);if(!this.valid(options))return;this.message(result.status==='complete'?'已撤销本批确认创建且内容未变的文件；原件与日志保留。':'部分文件无法撤销；已编辑或归属不明的材料未删除。',result.status!=='complete');if(result.issues?.length)this.listIssues(this.batchSummary,result.issues);}
-    async pack(options){const plan=await getPlan?.();if(!plan)throw Error('先打开包含素材的编排方案');const lines=node=>node.value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);const result=await service.exportTransfer({plan,sidecarPaths:lines(this.sidecars),archivePaths:lines(this.archives)},options);if(!this.valid(options))return;this.transfer=result.package;this.packageText.value=JSON.stringify(result.package);this.packageSummary.replaceChildren();this.el('p',this.packageSummary,result.package.files.length+' 个文件；'+(result.status==='complete'?'已捕获范围完整。':'存在未封装依赖或其他缺口，请核对。'));this.listIssues(this.packageSummary,result.issues);this.message('材料包已准备；未写入源文或正式素材目录。');}
+    async pack(options){const plan=await getPlan?.();if(!plan)throw Error('先打开包含素材的编排方案');const lines=node=>node.value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);const result=await service.exportTransfer({plan,sidecarPaths:lines(this.sidecars),archivePaths:lines(this.archives)},options);if(!this.valid(options))return;this.transfer=result.package;if(!saveTransfer)this.packageText.value=JSON.stringify(result.package);this.packageSummary.replaceChildren();this.el('p',this.packageSummary,result.package.files.length+' 个文件；'+(result.status==='complete'?'已捕获范围完整。':'存在未封装依赖或其他缺口，请核对。'));this.listIssues(this.packageSummary,result.issues);this.message('材料包已准备；未写入源文或正式素材目录。');}
+    async savePackage(options){if(!this.transfer)throw Error('先封装当前编排');const path=await saveTransfer(JSON.stringify(this.transfer),options);if(this.valid(options))this.message('材料包已保存到 '+path+'。');else if(typeof Notice==='function')new Notice('材料包已保存到 '+path+'。');}
     download(){if(!this.packageText.value)throw Error('先封装或粘贴材料包');const blob=new Blob([this.packageText.value],{type:'application/json'}),url=URL.createObjectURL(blob),link=this.el('a',this.contentEl,'');link.href=url;link.download='mathsemble-materials.json';link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}
-    async stagePackage(options){const value=JSON.parse(this.packageText.value),batch=await service.stageTransfer(value,{...options,targetRoot:this.targetRoot.value,idMap:this.idMap.value.trim()?JSON.parse(this.idMap.value):{}});if(!this.valid(options))return;await this.refresh(options);await this.openBatch(batch.batchId,options);if(this.valid(options))this.message('材料包已校验并暂存，确认前不会创建正式材料。');}
+    async stagePackage(options){
+      const picked=this.packageFile?.files,profile='mathsemble-transfer-v1',input=this.importOptions();
+      let batch;
+      if(picked?.length){const files=await this.readOriginals(picked,profile,options);batch=await service.stageImport({profile,files,...input},options);}
+      else {
+        const pasted=this.packageText.value.trim();
+        if(!pasted&&(!saveTransfer||!this.transfer))throw Error('先选择、粘贴或封装材料包');
+        batch=await service.stageTransfer(pasted?JSON.parse(pasted):this.transfer,{...options,...input});
+      }
+      if(!this.valid(options))return;await this.refresh(options);await this.openBatch(batch.batchId,options);if(this.valid(options))this.message('材料包已校验并暂存，确认前不会创建正式材料。');
+    }
     onClose(){this.closed=true;this.controller?.abort();this.controller=null;this.batch=null;this.transfer=null;this.contentEl.replaceChildren();}
   };
 };
@@ -10218,9 +10321,9 @@ return module.exports; })();
 const mwbAssemblyBlueprintUi = (() => { const module = {exports:{}};
 'use strict';
 
-module.exports = function createBlueprintModal({Modal,Component,Notice,core,engine,service,renderMarkdown}) {
+module.exports = function createBlueprintModal({Modal,Component,Notice,core,engine,service,renderMarkdown,mobile=false,newId}) {
   const clone = value => JSON.parse(JSON.stringify(value));
-  const uid = () => globalThis.crypto?.randomUUID?.() || 'b_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2);
+  const uid = newId || (() => globalThis.crypto?.randomUUID?.() || 'b_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2));
   const types = core.questionTypeLabels;
   const text = error => error?.message || String(error);
   const body = value => value.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)\s*(?:\r?\n|$)/,'');
@@ -10239,7 +10342,11 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
     async action(label,fn) {
       if(this.busy||this.closed)return;
       this.busy=true;const controller=this.controller=new AbortController();this.status(label+'…');this.updateBusy();
-      try {return await fn({signal:controller.signal,isCurrent:()=>!this.closed&&this.controller===controller&&!controller.signal.aborted,config:clone(this.view.settings)});}
+      const isCurrent=()=>!this.closed&&this.controller===controller&&!controller.signal.aborted;
+      const onProgress=mobile ? ({processed,total})=>{
+        if(isCurrent())this.status(label+' · 正在核对素材 '+processed+' / '+total);
+      } : undefined;
+      try {return await fn({signal:controller.signal,isCurrent,config:clone(this.view.settings),onProgress});}
       catch(error){this.status(text(error),error?.name!=='AbortError');}
       finally {if(this.controller===controller)this.controller=null;this.busy=false;if(!this.closed)this.updateBusy();}
     }
@@ -10312,13 +10419,33 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
       });
     }
     options(name) {
-      const items=(this.view.index?.items||[]).filter(item=>item.kind==='question');
-      const values=items.flatMap(item=>name==='tier'?item.tiers:name==='method'?item.methods.map(value=>core.parseKnowledgeRef(value).target):name==='knowledge'?item.knowledgeNodes:[item[name]]).filter(value=>value!==undefined&&value!==null&&value!=='');
+      const index=this.view.index;
+      if(!this.optionCache||this.optionIndex!==index){
+        this.optionIndex=index;this.optionCache=new Map();
+      }
+      if(this.optionCache?.has(name))return this.optionCache.get(name);
+      const items=(index?.items||[]).filter(item=>item.kind==='question');
+      const values=items.flatMap(item=>{
+        if(name==='tier')return item.tiers;
+        if(name==='method')return item.methods.map(value=>core.parseKnowledgeRef(value).target);
+        if(name==='knowledge')return item.knowledgeNodes;
+        if(name==='role')return item.roles||[item.role];
+        if(name==='teachingStage')return item.teachingStages||[];
+        if(name==='section'){
+          const related=item.metadata?.related_section_names;
+          return [item.section,...(Array.isArray(related)?related:[])];
+        }
+        if(name==='familyId')return core.relatedFamilies(item);
+        return [item[name]];
+      }).filter(value=>value!==undefined&&value!==null&&value!=='');
       if(name==='questionType')values.push(...Object.keys(types));
       if(name==='difficulty')values.push(1,2,3,4,5);
-      return [...new Set(values.map(String))].sort((a,b)=>a.localeCompare(b,'zh-CN',{numeric:true}));
+      const options=[...new Set(values.map(String))].sort((a,b)=>a.localeCompare(b,'zh-CN',{numeric:true}));
+      this.optionCache?.set(name,options);
+      return options;
     }
     filter(parent,row,name,label) {
+      if(mobile)return this.touchFilter(parent,row,name,label);
       const input=this.field(parent,label,'select');input.multiple=true;input.size=3;input.dataset.filter=name;
       const selected=Array.isArray(row.filters[name])?row.filters[name]:row.filters[name]?[row.filters[name]]:[];
       const selectedValues=new Set(selected.map(value=>name==='method'?core.parseKnowledgeRef(value).target:String(value)));
@@ -10326,6 +10453,53 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
       for(const value of values){const option=this.el('option',input,name==='questionType'?types[value]||value:value);option.value=value;option.selected=selectedValues.has(value);}
       input.onchange=()=>{row.filters[name]=[...input.selectedOptions].map(option=>name==='difficulty'?Number(option.value):option.value);this.changed();};
       return input;
+    }
+    touchFilter(parent,row,name,label) {
+      const details=this.el('details',parent,undefined,'mwb-blueprint-touch-filter');
+      details.dataset.filter=name;
+      const title=this.el('summary',details);
+      const values=row.filters[name];
+      const selected=new Set((Array.isArray(values)?values:values==null?[]:[values])
+        .map(value=>name==='method'?core.parseKnowledgeRef(value).target:String(value)));
+      const updateTitle=()=>{title.textContent=selected.size ? label+'（已选 '+selected.size+'）' : label+'（不限）';};
+      updateTitle();
+      details.addEventListener('toggle',()=>{
+        if(!details.open||details.childElementCount>1)return;
+        const filterPanel=this.el('div',details,undefined,'mwb-blueprint-touch-options');
+        const query=this.el('input',filterPanel);
+        query.type='search';query.placeholder='查找'+label;query.setAttribute('aria-label','查找'+label);
+        const choices=this.el('div',filterPanel,undefined,'mwb-blueprint-touch-choices');
+        const pageSize=40;
+        let limit=pageSize;
+        const choicesByValue=new Map([...new Set([...this.options(name),...selected])]
+          .map(value=>[value,name==='questionType'?types[value]||value:value]));
+        const render=()=>{
+          const tokens=query.value.normalize('NFKC').trim().toLowerCase();
+          const matches=[...choicesByValue].filter(([value,text])=>
+            !tokens||value.normalize('NFKC').toLowerCase().includes(tokens)||text.normalize('NFKC').toLowerCase().includes(tokens));
+          const visible=matches.slice(0,limit);
+          const shown=new Set(visible.map(([value])=>value));
+          for(const value of selected)if(!shown.has(value))visible.push([value,choicesByValue.get(value)]);
+          choices.replaceChildren();
+          if(!matches.length)this.el('p',choices,'没有匹配的选项','mwb-assembly-muted');
+          for(const [value,text] of visible) {
+            const option=this.el('label',choices,undefined,'mwb-blueprint-touch-choice');
+            const input=this.el('input',option);
+            input.type='checkbox';input.checked=selected.has(value);
+            this.el('span',option,text);
+            input.onchange=()=>{
+              if(input.checked)selected.add(value);else selected.delete(value);
+              row.filters[name]=[...selected].map(checked=>name==='difficulty'?Number(checked):checked);
+              updateTitle();this.changed();
+            };
+          }
+          if(matches.length>limit)this.button(choices,'显示更多选项',()=>{limit+=pageSize;render();});
+          this.updateBusy();
+        };
+        query.oninput=()=>{limit=pageSize;render();};
+        render();
+      });
+      return details;
     }
     renderEditor() {
       this.titleInput.value=this.blueprint.title;this.familyLimitInput.value=this.blueprint.constraints.maxPerFamily??'';this.rowsEl.replaceChildren();
@@ -10341,7 +10515,11 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
         this.filter(filters,row,'questionType','题型');this.filter(filters,row,'difficulty','难度');this.filter(filters,row,'tier','教学层次');
         const query=this.field(filters,'题目关键词');query.value=row.filters.query||'';query.onchange=()=>{row.filters.query=query.value;this.changed();};
         const more=this.el('details',panel);this.el('summary',more,'更多条件（同一条件多选为“或”）');const extra=this.el('div',more,undefined,'mwb-blueprint-filter-grid');
-        for(const [key,name] of [['subject','学科'],['knowledge','知识点'],['method','方法'],['role','教学角色'],['source','来源']])this.filter(extra,row,key,name);
+        const extraFilters=[['subject','学科'],['knowledge','知识点'],['method','方法'],['role','教学角色'],['source','来源']];
+        for(const option of [['teachingStage','教学阶段'],['chapter','章节'],['section','小节'],['familyId','题族']]){
+          if(mobile||row.filters[option[0]]?.length)extraFilters.push(option);
+        }
+        for(const [key,name] of extraFilters)this.filter(extra,row,key,name);
         const fixed=this.el('div',panel,undefined,'mwb-blueprint-toolbar');
         const fromPlan=this.field(fixed,'将编排中的题目计入此行','select');this.el('option',fromPlan,'选择已有题目').value='';
         for(const entry of this.view.plan.entries.filter(entry=>entry.kind==='question')){
@@ -10384,8 +10562,8 @@ module.exports = function createBlueprintModal({Modal,Component,Notice,core,engi
       this.renderEditor();this.renderCandidate();
     }
     async replace(slotId,mode='row') {
-      await this.action('更换题目',async()=>{
-        const value=service.replaceBlueprintCandidate(this.candidate,{targetSlotId:slotId,mode,seed:uid()});
+      await this.action('更换题目',async({signal})=>{
+        const value=service.replaceBlueprintCandidate(this.candidate,{targetSlotId:slotId,mode,seed:uid(),signal});
         if(this.closed)return;
         if(value.allocation?.status!=='complete'){this.status((value.allocation?.diagnostics||value.issues||[]).map(item=>item.message).join('；')||'没有满足条件的替代题，原候选保留。',true);return;}
         this.candidate=value;this.renderCandidate();
@@ -10457,7 +10635,7 @@ return module.exports; })();
 const mwbAssemblyFamilyUi = (() => { const module = {exports:{}};
 'use strict';
 
-module.exports = function createFamilyModal({Modal,Component,core,service,renderMarkdown}) {
+module.exports = function createFamilyModal({Modal,Component,core,service,renderMarkdown,mobile=false}) {
   const clone=value=>JSON.parse(JSON.stringify(value));
   const types=core.questionTypeLabels;
   const body=value=>String(value||'').replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)\s*(?:\r?\n|$)/,'');
@@ -10470,14 +10648,18 @@ module.exports = function createFamilyModal({Modal,Component,core,service,render
     button(parent,label,fn) {const node=this.el('button',parent,label);node.type='button';node.onclick=()=>{if(!this.closed&&!node.disabled&&!this.busy)Promise.resolve().then(()=>{if(!this.closed&&node.isConnected&&!node.disabled&&!this.busy)return fn();}).catch(error=>this.status(error.message,true));};return node;}
     check(parent,label,checked=false) {const wrap=this.el('label',parent,undefined,'mwb-family-check');const node=this.el('input',wrap);node.type='checkbox';node.checked=checked;node.setAttribute('aria-label',label);this.el('span',wrap,label);return node;}
     status(message,error=false) {if(this.closed)return;this.statusEl.textContent=message;this.statusEl.classList.toggle('is-error',error);}
-    updateBusy() {for(const node of this.contentEl.querySelectorAll('input,select,button'))node.disabled=this.busy||node.dataset.unavailable==='true';}
+    updateBusy() {for(const node of this.contentEl.querySelectorAll('input,select,button'))
+      node.disabled=node===this.cancelButton?!this.busy:this.busy||node.dataset.unavailable==='true';}
     snapshot() {return {plan:JSON.stringify(this.view.plan),settings:JSON.stringify(this.view.settings),pending:this.view.pendingBlueprintRun,filters:this.useFiltersInput?.checked?JSON.stringify(this.view.filters):null};}
     current(snapshot) {return !this.closed&&!this.view.closed&&!this.view.actionBusy&&!this.view.scanBusy&&JSON.stringify(this.view.plan)===snapshot.plan&&JSON.stringify(this.view.settings)===snapshot.settings&&this.view.pendingBlueprintRun===snapshot.pending&&(snapshot.filters===null||JSON.stringify(this.view.filters)===snapshot.filters);}
     async action(label,fn) {
       if(this.closed||this.busy)return;
       this.busy=true;const controller=this.controller=new AbortController(),snapshot=this.snapshot();this.updateBusy();this.status(label+'…');
       const isCurrent=()=>this.controller===controller&&!controller.signal.aborted&&this.current(snapshot);
-      try {if(!isCurrent())throw new Error('编排工作区正在处理其他操作，请稍后重试');return await fn({signal:controller.signal,isCurrent,config:clone(this.view.settings)},snapshot);}
+      const onProgress=mobile ? ({processed,total})=>{
+        if(isCurrent())this.status(label+' · 正在核对素材 '+processed+' / '+total);
+      } : undefined;
+      try {if(!isCurrent())throw new Error('编排工作区正在处理其他操作，请稍后重试');return await fn({signal:controller.signal,isCurrent,config:clone(this.view.settings),onProgress},snapshot);}
       catch(error){this.status(error.message||String(error),error.name!=='AbortError');}
       finally{if(this.controller===controller)this.controller=null;this.busy=false;if(!this.closed)this.updateBusy();}
     }
@@ -10491,6 +10673,11 @@ module.exports = function createFamilyModal({Modal,Component,core,service,render
       this.unlockInput=this.check(controls,'解除此题配额锁定后换题');
       this.runSelect.onchange=()=>{this.run=undefined;this.invalidate();};this.useFiltersInput.onchange=()=>this.invalidate();this.unlockInput.onchange=()=>this.invalidate();
       this.button(controls,'刷新候选',()=>this.prepare());
+      if(mobile){
+        this.cancelButton=this.el('button',controls,'取消核对');
+        this.cancelButton.type='button';
+        this.cancelButton.onclick=()=>this.controller?.abort();
+      }
       this.statusEl=this.el('p',this.contentEl,'正在查找方案记录…','mwb-family-status');this.statusEl.setAttribute('role','status');
       this.results=this.el('div',this.contentEl,undefined,'mwb-family-results');
       let ready=false;
@@ -10558,7 +10745,7 @@ return module.exports; })();
 const mwbAssemblySimilarityUi = (() => { const module = {exports:{}};
 'use strict';
 
-module.exports = function createSimilarityModal({Modal,Component,core,service,renderMarkdown}) {
+module.exports = function createSimilarityModal({Modal,Component,core,service,renderMarkdown,mobile=false}) {
   const clone=value=>JSON.parse(JSON.stringify(value));
   const modes={family:'同族',knowledge:'同考点',method:'同方法'};
   const types=core.questionTypeLabels;
@@ -10573,7 +10760,7 @@ module.exports = function createSimilarityModal({Modal,Component,core,service,re
     button(parent,label,fn) {const node=this.el('button',parent,label);node.type='button';node.onclick=()=>{if(!this.closed&&!node.disabled&&!this.busy)Promise.resolve().then(()=>{if(!this.closed&&node.isConnected&&!node.disabled&&!this.busy)return fn();}).catch(error=>this.status(error.message,true));};return node;}
     check(parent,label,checked=false) {const wrap=this.el('label',parent,undefined,'mwb-family-check');const node=this.el('input',wrap);node.type='checkbox';node.checked=checked;node.setAttribute('aria-label',label);this.el('span',wrap,label);return node;}
     status(message,error=false) {if(this.closed||!this.statusEl)return;this.statusEl.textContent=message;this.statusEl.classList.toggle('is-error',error);}
-    updateBusy() {for(const node of this.contentEl.querySelectorAll('input,select,button'))node.disabled=this.busy||node.dataset.unavailable==='true';}
+    updateBusy() {for(const node of this.contentEl.querySelectorAll('input,select,button'))node.disabled=node===this.cancelButton?!this.busy:this.busy||node.dataset.unavailable==='true';}
     snapshot() {return {plan:JSON.stringify(this.view.plan),settings:JSON.stringify(this.view.settings),pending:this.view.pendingBlueprintRun,
       index:this.view.index,scan:this.view.scanGeneration,mode:this.modeSelect.value,run:this.runSelect?.value,unlock:!!this.unlockInput?.checked,
       filters:this.useFiltersInput.checked?JSON.stringify(this.view.filters):null};}
@@ -10587,7 +10774,10 @@ module.exports = function createSimilarityModal({Modal,Component,core,service,re
       if(this.closed||this.busy)return;
       this.busy=true;const controller=this.controller=new AbortController(),snapshot=this.snapshot();this.updateBusy();this.status(label+'…');
       const isCurrent=()=>this.controller===controller&&!controller.signal.aborted&&this.current(snapshot);
-      try {if(!isCurrent())throw new Error('编排工作区正在处理其他操作，请稍后重试');return await fn({signal:controller.signal,isCurrent,config:clone(this.view.settings)},snapshot);}
+      const onProgress=mobile?({processed,total})=>{
+        if(isCurrent())this.status(`${label} ${processed} / ${total}…`);
+      }:undefined;
+      try {if(!isCurrent())throw new Error('编排工作区正在处理其他操作，请稍后重试');return await fn({signal:controller.signal,isCurrent,config:clone(this.view.settings),onProgress},snapshot);}
       catch(error){if(!this.closed)this.status(error.message||String(error),error.name!=='AbortError');}
       finally{if(this.controller===controller)this.controller=null;this.busy=false;if(!this.closed)this.updateBusy();}
     }
@@ -10607,6 +10797,8 @@ module.exports = function createSimilarityModal({Modal,Component,core,service,re
         this.unlockInput=this.check(controls,'解除此题配额锁定后换题');this.unlockInput.onchange=()=>this.invalidate();
       }
       this.button(controls,'刷新候选',()=>this.prepare());
+      if(mobile){this.cancelButton=this.el('button',controls,'取消核对');this.cancelButton.type='button';
+        this.cancelButton.onclick=()=>this.controller?.abort();}
       this.statusEl=this.el('p',this.contentEl,'正在读取候选条件…','mwb-family-status');this.statusEl.setAttribute('role','status');
       this.results=this.el('div',this.contentEl,undefined,'mwb-family-results');
       if(!this.entryId){await this.prepare();return;}
@@ -10689,13 +10881,17 @@ const mwbAssemblyView = (() => { const module = {exports:{}};
 // Native Obsidian view. UI state belongs to the workspace; content writes are
 // delegated to explicit service actions. No source Markdown is mutated here.
 module.exports = function createAssemblyView({ItemView, Notice, Component, core, service, renderMarkdown,openBlueprint,openFamily,openSimilarity,
-  usageService,openUsage,openLibrary,openPresentation}) {
+  usageService,openUsage,openLibrary,openPresentation,previewHtmlOnly=false,mobile=false}) {
   const VIEW_TYPE = 'mathsemble-assembly';
   const roles = ['例题', '变式', '训练'];
   const calloutTypes = ['solution','scaffold','thinking','method','conclusion','attention','definition','theorem','success'];
   const typeNames = core.questionTypeLabels;
+  const questionOnlyKeys = new Set(['teachingStage','chapter','section','questionType','familyId','familyState']);
+  const advancedKeys = ['difficulty','role','method','source'];
+  const familyStates = new Map([['classified','已归族'],['unclassified','未归族'],['invalid','字段异常']]);
   const labelOf = value => String(value ?? '').replace(/^\[\[|\]\]$/g, '').split('|').at(-1);
   const sortLabels = new Intl.Collator('zh-CN',{numeric:true}).compare;
+  const searchText = value => value.normalize('NFKC').toLocaleLowerCase();
   const errorText = error => String(error?.message || error);
   const plainBody = markdown => String(markdown || '').replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)\s*(?:\r?\n|$)/, '');
   const planSaveHint = '保存讲义标题、内容顺序、来源引用、本次标题／角色，以及课程信息和默认排版；正文仍来自原笔记。';
@@ -10763,11 +10959,15 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           this.planPath = path;
           this.dirty = !!state.dirty;
           if (state.filters && typeof state.filters === 'object') {
-            delete this.filters.chapter; delete this.filters.section;
+            this.filters={kind:state.filters.kind==='knowledge'?'knowledge':'question',query:''};
             this.setTeachingStages(state.filters.teachingStage);
-            for (const key of ['kind','query','knowledge','subject','chapter','section','questionType','difficulty','tier','role','method','source','familyId','familyState']) {
+            for (const key of ['query','knowledge','subject','chapter','section','questionType','difficulty','tier','role','method','source']) {
               if (typeof state.filters[key] === 'string') this.filters[key] = state.filters[key];
             }
+            const {familyId,familyState} = state.filters;
+            if (typeof familyId==='string' && familyId.trim()) this.filters.familyId=familyId.trim();
+            if (typeof familyState==='string' && familyState && familyState!=='all' &&
+              !(this.filters.familyId && familyState==='classified')) this.filters.familyState=familyState;
           }
         } catch (error) { this.notice('无法恢复旧编排：' + errorText(error)); }
       }
@@ -10801,6 +11001,103 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const wrapper = this.el('label', parent, 'mwb-assembly-field');
       this.el('span', wrapper, '', label);
       return this.el(tag, wrapper);
+    }
+    searchableFilter(parent,key,label) {
+      const field=this.el('div',parent,'mwb-assembly-field');
+      this.el('span',field,'',label);
+      const select=this.el('select',field);
+      select.hidden=true;select.setAttribute('aria-label',label);
+      const menu=this.el('details',field,'mwb-assembly-option-menu');
+      const summary=this.el('summary',menu);
+      const input=this.el('input',menu);input.type='search';input.placeholder='查找'+label;
+      input.setAttribute('aria-label',input.placeholder);
+      const status=this.el('div',menu,'mwb-assembly-muted');status.setAttribute('role','status');
+      const list=this.el('div',menu,'mwb-assembly-option-list');
+      list.setAttribute('role','group');list.setAttribute('aria-label',label+'选项');
+      const pageSize=40;
+      let entries=[],limit=pageSize,composing=false;
+
+      const renderMatches=()=>{
+        const words=searchText(input.value).trim().split(/\s+/).filter(Boolean);
+        const matches=entries.filter(entry=>words.every(word=>entry.text.includes(word)));
+        status.textContent=matches.length?'':'没有匹配的'+label;
+        status.hidden=!!matches.length;
+        list.replaceChildren();
+        let lastGroup='';
+        for(const {option,group} of matches.slice(0,limit)){
+          if(group && group!==lastGroup)this.el('div',list,'mwb-assembly-option-group',group);
+          lastGroup=group;
+          const choice=this.el('button',list,'mwb-assembly-option',option.text);
+          choice.type='button';choice.disabled=option.disabled;
+          choice.dataset.optionValue=option.value;
+          choice.setAttribute('aria-pressed',String(option.selected));
+        }
+        if(matches.length>limit){
+          const more=this.button(list,'显示更多选项',()=>{
+            const last=limit;limit+=pageSize;renderMatches();
+            list.querySelectorAll('[data-option-value]')[last]?.focus();
+          },'mwb-assembly-option-more');
+          more.setAttribute('aria-label','显示更多'+label+'选项');
+        }
+      };
+      const loadChoices=()=>{
+        entries=Array.from(select.options,option=>{
+          const group=option.parentElement.tagName==='OPTGROUP'?option.parentElement.label:'';
+          const text=searchText([option.text,option.value,group,option.dataset.searchTerms||''].join(' '));
+          return {option,group,text};
+        });
+        renderMatches();
+      };
+      const sync=()=>{
+        summary.textContent=select.selectedOptions[0]?.text || '不限';
+        summary.setAttribute('aria-label',label+'：'+summary.textContent);
+        if(field.hidden)menu.open=false;
+        else if(menu.open)loadChoices();
+      };
+      const commit=button=>{
+        if(!button || button.disabled)return;
+        menu.open=false;
+        if(select.value!==button.dataset.optionValue){
+          select.value=button.dataset.optionValue;
+          select.dispatchEvent(new select.ownerDocument.defaultView.Event('change',{bubbles:true}));
+        }
+        summary.focus();
+      };
+      menu.addEventListener('toggle',()=>{
+        if(!menu.isConnected)return;
+        if(!menu.open){input.value='';limit=pageSize;composing=false;entries=[];list.replaceChildren();return;}
+        for(const picker of Object.values(this.filterPickers))if(picker.menu!==menu)picker.menu.open=false;
+        loadChoices();input.focus();
+      });
+      input.addEventListener('input',()=>{limit=pageSize;renderMatches();list.scrollTop=0;});
+      input.addEventListener('compositionstart',()=>{composing=true;});
+      input.addEventListener('compositionend',()=>{composing=false;});
+      list.addEventListener('click',event=>commit(event.target.closest('button[data-option-value]')));
+      menu.addEventListener('focusout',event=>{
+        if(event.relatedTarget && !menu.contains(event.relatedTarget))menu.open=false;
+      });
+      menu.addEventListener('keydown',event=>{
+        if(!menu.open||composing||event.isComposing||event.keyCode===229)return;
+        if(event.key==='Escape'){
+          event.preventDefault();event.stopPropagation();menu.open=false;summary.focus();return;
+        }
+        if(event.target===input && event.key==='Enter'){
+          event.preventDefault();
+          if(input.value.trim()){
+            const matches=list.querySelectorAll('[data-option-value]:not(:disabled)');
+            if(matches.length===1)commit(matches[0]);else matches[0]?.focus();
+          }
+        }else if(['ArrowDown','ArrowUp'].includes(event.key)){
+          const buttons=[...list.querySelectorAll('button:not(:disabled)')];
+          const position=buttons.indexOf(event.target);
+          event.preventDefault();
+          if(event.key==='ArrowDown')buttons[Math.min(position+1,buttons.length-1)]?.focus();
+          else if(position>0)buttons[position-1].focus();
+          else input.focus();
+        }
+      });
+      this.filterPickers[key]={menu,sync};
+      return select;
     }
     panelHeader(parent, step, title, note) {
       const header=this.el('div',parent,'mwb-assembly-panel-header');
@@ -11180,6 +11477,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.planMenuObserver?.disconnect();this.planMenuObserver=null;
       this.selectionSourceCheck?.dispose();this.selectionSourceCheck=null;
       this.scanController?.abort();this.scanBaseline=null;this.scanProgress=null;
+      this.a4PreviewController?.abort();
+      this.entryContentController?.abort();
       this.scanGeneration++; this.previewGeneration++;
       this.releasePreview();
       this.releaseInlinePreviews();
@@ -11322,12 +11621,28 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       save.title=planSaveHint;
       this.undoButton = this.button(primary,'撤销上一步',()=>this.undoLastEdit());
       this.undoButton.dataset.action = 'undo-arrangement';
-      const pdf=service.preview ? this.button(primary, '预览 A4', () => this.runAction('准备临时 A4 预览', async () => {
-        await service.preview(core.validatePlan(this.plan), this.index,this.bindPreviewContext());
-        this.setStatus('临时 A4 预览已打开。需要 Markdown 时，请在方案操作中保存讲义。');
+      const preview=service.preview ? this.button(primary, '预览 A4', () => this.runAction('准备临时 A4 预览', async () => {
+        const context=this.bindPreviewContext();
+        const controller=previewHtmlOnly ? new AbortController() : null;
+        if(controller) {
+          this.a4PreviewController=controller;
+          context.signal=controller.signal;
+          context.onProgress=({processed,total})=>{
+            if(!this.closed&&!controller.signal.aborted)this.setStatus(`正在核对 A4 素材 ${processed} / ${total}…`);
+          };
+        }
+        try {
+          await service.preview(core.validatePlan(this.plan),this.index,context);
+          if(!this.closed)this.setStatus('临时 A4 预览已打开。需要 Markdown 时，请在方案操作中保存讲义。');
+        } catch(error) {
+          if(!controller?.signal.aborted)throw error;
+          if(!this.closed)this.setStatus('已取消 A4 预览。');
+        } finally {
+          if(this.a4PreviewController===controller)this.a4PreviewController=null;
+        }
       }),'mod-cta') : null;
-      if(pdf)pdf.title='按当前编排预览并导出 PDF 或 HTML。';
-      const present=!pdf && openPresentation ? this.button(primary,'逐题投影',()=>openPresentation(this),'mod-cta') : null;
+      if(preview)preview.title=previewHtmlOnly ? '按当前编排预览 A4 并保存独立 HTML。' : '按当前编排预览并导出 PDF 或 HTML。';
+      const present=(!preview||previewHtmlOnly) && openPresentation ? this.button(primary,'逐题投影',()=>openPresentation(this),'mod-cta') : null;
       const menu=this.el('details',primary,'mwb-assembly-plan-menu');
       this.planMenu=menu;
       this.el('summary',menu,'','方案操作');
@@ -11339,7 +11654,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       if(openUsage)this.button(menuActions,'实际使用账本',()=>openUsage(this));
       if(openLibrary)this.button(menuActions,'题库诊断与入库',()=>openLibrary(this));
       if(openPresentation&&!present)this.button(menuActions,'逐题投影',()=>openPresentation(this));
-      if(!pdf)this.el('p',menuBody,'mwb-assembly-muted','保存方案后，可在电脑上打开同一方案导出 A4 学生卷和教师卷。');
+      if(!preview||previewHtmlOnly)this.el('p',menuBody,'mwb-assembly-muted','保存方案后，可在电脑上打开同一方案导出学生版和教师版 PDF。');
       this.button(menuActions, '新建', () => {
         if (this.actionBusy || !this.confirmDiscard('new','新建')) return;
         this.plan = core.createPlan(); this.planPath = null; this.dirty = false; this.pendingBlueprintRun=null;this.undoStep=null;
@@ -11363,7 +11678,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       menu.addEventListener('toggle',()=>this.resizePlanMenu());
       const MenuObserver=this.contentEl.ownerDocument.defaultView?.ResizeObserver;
       if(MenuObserver){this.planMenuObserver=new MenuObserver(()=>this.resizePlanMenu());this.planMenuObserver.observe(this.root);}
-      this.primaryButtons=[save,pdf,present].filter(Boolean);
+      this.primaryButtons=[save,preview,present].filter(Boolean);
       const overview=this.el('div',this.root,'mwb-assembly-overview');
       this.summaryEl=this.button(overview,'',()=>this.switchWorkspaceMode('arrangement'),'mwb-assembly-selected-count');
       this.saveStateEl=this.el('span',overview,'mwb-assembly-save-state');
@@ -11440,31 +11755,35 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const filters = this.el('div', this.left, 'mwb-assembly-filters');
       const filterHeader=this.el('div',filters,'mwb-assembly-section-heading');
       this.el('h4', filterHeader, '', '筛选条件');
-      this.button(filterHeader,'清除筛选',()=>{
-        this.filters={kind:this.filters.kind,query:''};this.limit=100;
-        this.resetUsageFilter();
-        this.resetSearchInput();
-        this.populateFilters();this.renderResults();
-      },'mwb-assembly-text-button');
+      this.button(filterHeader,'清除筛选',()=>this.clearBrowseFilters(),'mwb-assembly-text-button');
       this.filterSelects = {};
+      this.filterPickers = {};
       const basics=this.el('div',filters,'mwb-assembly-filter-grid');
       this.advancedFilters=this.el('details',filters,'mwb-assembly-advanced-filters');
       this.el('summary',this.advancedFilters,'','更多筛选');
       const advanced=this.el('div',this.advancedFilters,'mwb-assembly-filter-grid');
       this.renderStageFilter(basics);
-      const specs = [['subject','学段学科'],['chapter','章节'],['section','小节'],['knowledge','知识点'],['questionType','题型'],['tier','教学分层'],['familyId','题族'],['familyState','题族状态'],['difficulty','难度'],['role','题目角色'],['method','方法'],['source','来源']];
+      const specs = [['subject','学段学科'],['chapter','章节'],['section','小节'],['knowledge','知识点'],['questionType','题型'],['tier','教学分层'],['familyId','题族'],['difficulty','难度'],['role','题目角色'],['method','方法'],['source','来源']];
       for (const [key,label] of specs) {
-        const select = this.field(['difficulty','role','method','source'].includes(key)?advanced:basics,label,'select');
+        const container=advancedKeys.includes(key)?advanced:basics;
+        const select=['knowledge','familyId'].includes(key)?this.searchableFilter(container,key,label):this.field(container,label,'select');
         select.addEventListener('change',()=>{
           if (key==='chapter' && select.value!==this.filters.chapter) delete this.filters.section;
-          this.filters[key]=select.value;this.limit=100;
+          if (key==='familyId') {
+            delete this.filters.familyId; delete this.filters.familyState;
+            if (select.value.startsWith('id:')) this.filters.familyId=select.value.slice(3);
+            if (select.value.startsWith('state:')) this.filters.familyState=select.value.slice(6);
+            this.populateFamilyFilter(select,this.filterCatalog());
+          } else this.filters[key]=select.value;
+          this.limit=100;
+          this.filterPickers[key]?.sync();
           if (['subject','chapter','section'].includes(key)) this.populateFilters(true);
           this.renderResults();
           this.app.workspace.requestSaveLayout?.();
         });
         this.filterSelects[key] = select;
       }
-      this.advancedFilters.open=['difficulty','role','method','source'].some(key=>this.filters[key]);
+      this.advancedFilters.open=advancedKeys.some(key=>this.filters[key]);
       this.populateFilters();
       if(usageService)this.renderUsageFilters(this.left);
       this.tree = this.el('div',this.left,'mwb-assembly-tree');
@@ -11473,19 +11792,18 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     filterCatalog() {
       if (this.catalog?.index===this.index) return this.catalog;
       const scopes=new Map(),nodes=new Map(),nodeOrder=new Map(),familyCounts=new Map();
-      const options=Object.fromEntries(['subject','knowledge','method','tier','familyId','familyState',
+      const optionSets=()=>Object.fromEntries(['subject','knowledge','method','tier',
         'questionType','source','difficulty','role'].map(key=>[key,new Set()]));
+      const options={question:optionSets(),knowledge:optionSets()};
       const scope=(map,key)=>{
         if (!map.has(key)) map.set(key,{children:new Map(),knowledge:new Set(),nodeKeys:new Set()});
         return map.get(key);
       };
       for (const item of this.index.items) {
         if (item.kind==='knowledge') { nodeOrder.set(item.key,nodes.size);nodes.set(item.key,item); }
-        for (const [key,values] of Object.entries(options)) {
-          if ((key==='familyId'||key==='familyState') && item.kind!=='question') continue;
+        for (const [key,values] of Object.entries(options[item.kind])) {
           const raw=key==='knowledge'?item.knowledgeNodes:key==='tier'?item.tiers:key==='role'?item.roles:
-            key==='method'?item.methods.map(value=>core.parseKnowledgeRef(value).target):
-            key==='familyId'&&item.familyState==='classified'?core.relatedFamilies(item):item[key];
+            key==='method'?item.methods.map(value=>core.parseKnowledgeRef(value).target):item[key];
           for (const value of Array.isArray(raw)?raw:[raw])
             if (value!==null && value!==undefined && value!=='') values.add(String(value));
         }
@@ -11503,21 +11821,100 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           }
         }
       }
-      this.catalog={index:this.index,scopes,nodes,nodeOrder,familyCounts,options,empty:new Map(),selectOptions:new WeakMap()};
+      this.catalog={index:this.index,scopes,nodes,nodeOrder,familyCounts,options,empty:new Map(),selectOptions:new WeakMap(),
+        resolveKnowledge:core.createKnowledgeFilterResolver(this.index.items),knowledgeChoices:new WeakMap()};
       return this.catalog;
+    }
+    knowledgeChoices(catalog,rawValues) {
+      const cached=catalog.knowledgeChoices.get(rawValues);
+      if (cached) return cached;
+      const byMatch=new Map(),spellings=new Map(),resolve=catalog.resolveKnowledge;
+      for (const raw of rawValues) {
+        if (raw==='all') continue;
+        const match=resolve(raw), signature=JSON.stringify(match);
+        if(!spellings.has(signature))spellings.set(signature,[]);
+        spellings.get(signature).push(raw);
+        let value=raw;
+        if (match.literalTarget===null && JSON.stringify(resolve(match.nodeKey))===signature) value=match.nodeKey;
+        const previous=byMatch.get(signature);
+        // Prefer the plain spelling when the card uses both a tag and a decorated link.
+        if (previous===undefined || (value===core.parseKnowledgeRef(value).target && previous!==core.parseKnowledgeRef(previous).target))
+          byMatch.set(signature,value);
+      }
+      const searchTerms=new Map([...byMatch].map(([signature,value])=>[value,spellings.get(signature).join(' ')]));
+      const choices={values:new Set(byMatch.values()),byMatch,searchTerms};
+      catalog.knowledgeChoices.set(rawValues,choices);
+      return choices;
+    }
+    knowledgeOptionLabels(values,nodes) {
+      const labels=new Map(), seen=new Set(), repeated=new Set();
+      for (const value of values) {
+        const label=nodes.get(value)?.title || core.parseKnowledgeRef(value).label;
+        if (seen.has(label)) repeated.add(label);
+        seen.add(label);labels.set(value,label);
+      }
+      for (const [value,label] of labels) {
+        if (repeated.has(label)) {
+          const node=nodes.get(value);
+          const detail=node?'知识页 '+node.path:core.parseKnowledgeRef(value).target;
+          labels.set(value,label+'（'+detail+'）');
+        }
+      }
+      return labels;
+    }
+    filterApplies(key) {
+      if (this.filters.kind!=='knowledge') return true;
+      if (questionOnlyKeys.has(key)) return false;
+      return !advancedKeys.includes(key) || this.filterCatalog().options.knowledge[key].size>0;
+    }
+    browseFilters() {
+      if (this.filters.kind!=='knowledge') return this.filters;
+      return Object.fromEntries(Object.entries(this.filters).filter(([key])=>this.filterApplies(key)));
+    }
+    populateFamilyFilter(select,catalog) {
+      const {familyId='',familyState=''}=this.filters;
+      const legacy=!!familyState && (!familyStates.has(familyState) || (familyId && familyState!=='classified'));
+      const extra=familyId && !catalog.familyCounts.has(familyId)?familyId:'';
+      const legacyLabel=legacy?[familyId,familyStates.get(familyState)||familyState].filter(Boolean).join(' + '):'';
+      const previous=catalog.selectOptions.get(select);
+      if (!previous || previous.extra!==extra || previous.legacyLabel!==legacyLabel) {
+        select.replaceChildren();this.el('option',select,'','不限').value='';
+        const states=this.el('optgroup',select);states.label='归族状态';
+        for (const [value,label] of familyStates) this.el('option',states,'',label).value='state:'+value;
+        const ids=[...catalog.familyCounts.keys()];
+        if (extra) ids.push(extra);
+        if (ids.length) {
+          const families=this.el('optgroup',select);families.label='具体题族';
+          for (const id of ids.sort(sortLabels)) {
+            this.el('option',families,'',id+'（'+(catalog.familyCounts.get(id)||0)+' 题）').value='id:'+id;
+          }
+        }
+        // Keep the empty result of a contradictory old layout until the user changes it.
+        if (legacyLabel) {
+          const option=this.el('option',select,'','旧筛选：'+legacyLabel+'（无匹配）');
+          option.value='legacy';option.disabled=true;
+        }
+        catalog.selectOptions.set(select,{extra,legacyLabel});
+      }
+      select.value=legacy?'legacy':familyId?'id:'+familyId:familyState?'state:'+familyState:'';
     }
     populateFilters(scopeOnly=false) {
       if (!this.filterSelects) return;
-      const catalog=this.filterCatalog(), {nodes,familyCounts,empty}=catalog;
+      const catalog=this.filterCatalog(), {nodes,empty}=catalog;
       const filters=this.filters,questionTab=filters.kind==='question',ready=this.indexState==='ready';
+      const options=catalog.options[questionTab?'question':'knowledge'];
       const chapters=catalog.scopes.get(filters.subject||'')?.children || empty;
-      if (ready && filters.chapter && !chapters.has(filters.chapter)) {
+      if (questionTab && ready && filters.chapter && !chapters.has(filters.chapter)) {
         delete filters.chapter; delete filters.section;
       }
       const chapter=chapters.get(filters.chapter),sections=chapter?.children || empty;
-      if (ready && filters.section && !sections.has(filters.section)) delete filters.section;
+      if (questionTab && ready && filters.section && !sections.has(filters.section)) delete filters.section;
       const scope=questionTab && chapter && (chapter.children.get(filters.section)||chapter);
-      const knowledge=scope?scope.knowledge:catalog.options.knowledge;
+      const choices=this.knowledgeChoices(catalog,scope?scope.knowledge:options.knowledge), knowledge=choices.values;
+      if (ready && filters.knowledge==='all') delete filters.knowledge;
+      const equivalent=filters.knowledge && filters.knowledge!=='all' && !knowledge.has(filters.knowledge) &&
+        choices.byMatch.get(JSON.stringify(catalog.resolveKnowledge(filters.knowledge)));
+      if (ready && equivalent) filters.knowledge=equivalent;
       if (ready && scope && filters.knowledge && !knowledge.has(filters.knowledge) && !scope.nodeKeys.has(filters.knowledge)) {
         // Older saved layouts can identify a note by its alias or bare ID.
         if (nodes.has(filters.knowledge) || !core.filterItems(this.index,{kind:'question',subject:filters.subject,
@@ -11525,14 +11922,16 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       }
       this.stageField.hidden=!questionTab;
       for (const input of this.stageField.querySelectorAll('input')) input.checked=!!filters.teachingStage?.includes(input.value);
-      this.filterSelects.chapter.parentElement.hidden=!questionTab;
-      this.filterSelects.section.parentElement.hidden=!questionTab;
       this.filterSelects.section.disabled=!filters.chapter || !sections.size;
       const scopeValues={chapter:chapters,section:sections,knowledge};
       for (const [key,select] of Object.entries(this.filterSelects)) {
+        select.parentElement.hidden=!this.filterApplies(key) ||
+          (advancedKeys.includes(key) && !options[key].size && !filters[key]);
+        if (select.parentElement.hidden) {this.filterPickers[key]?.sync();continue;}
         if (scopeOnly && !Object.hasOwn(scopeValues,key)) continue;
-        const values=scopeValues[key] || catalog.options[key];
-        let current=String(filters[key]||'');
+        if (key==='familyId') {this.populateFamilyFilter(select,catalog);this.filterPickers[key].sync();continue;}
+        const values=scopeValues[key] || options[key];
+        let current=String((key==='knowledge' && equivalent) || filters[key] || '');
         if(['knowledge','method'].includes(key)&&['','~','[]'].includes(core.parseKnowledgeRef(current).target)){
           current='';filters[key]='';
         }
@@ -11542,23 +11941,47 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         if (!previous || previous.values!==values || previous.extra!==extra || previous.prompt!==prompt) {
           const sorted=[...values.keys()];
           if (extra) sorted.push(extra);
+          const knowledgeLabels=key==='knowledge'?this.knowledgeOptionLabels(sorted,nodes):null;
           select.replaceChildren();this.el('option',select,'',prompt).value='';
           for (const value of sorted.sort(sortLabels)) {
-            const node=key==='knowledge'?nodes.get(value):null;
-            const label=node?node.title:key==='familyId'?value+'（'+(familyCounts.get(value)||0)+' 题）':
-              key==='familyState'?({classified:'已归族',unclassified:'未归族',invalid:'字段异常'}[value]||value):
-              key==='questionType'?typeNames[value]||value:labelOf(value);
-            this.el('option',select,'',label).value=value;
+            const label=knowledgeLabels?knowledgeLabels.get(value):key==='questionType'?typeNames[value]||value:labelOf(value);
+            const option=this.el('option',select,'',label);option.value=value;
+            if(key==='knowledge'){
+              const node=nodes.get(value);
+              option.dataset.searchTerms=[choices.searchTerms.get(value),node?.path,...(node?.aliases||[])].filter(Boolean).join(' ');
+            }
           }
           catalog.selectOptions.set(select,{values,extra,prompt});
         }
         select.value=current;
+        this.filterPickers[key]?.sync();
       }
+      this.advancedFilters.hidden=advancedKeys.every(key=>this.filterSelects[key].parentElement.hidden);
     }
     usageContext() { return {classId:this.usageFilter.classId.trim(),courseId:this.usageFilter.courseId.trim()}; }
+    clearBrowseFilters() {
+      this.filters={kind:this.filters.kind,query:''};
+      this.limit=100;
+      this.resetUsageFilter();
+      this.resetSearchInput();
+      this.populateFilters();
+      this.renderResults();
+    }
+    syncUsageMode() {
+      if(!this.usageModeSelect)return;
+      this.usageModeSelect.value=this.usageFilter.mode;
+      this.usageDaysInput.disabled=this.usageFilter.mode!=='unused';
+      this.usageDaysInput.parentElement.hidden=this.usageDaysInput.disabled;
+    }
     resetUsageFilter() {
-      this.usageFilter.mode='all';const select=this.root?.querySelector('[data-usage-field="mode"]');if(select)select.value='all';
+      this.usageFilter.mode='all';
+      this.syncUsageMode();
       this.usageGeneration++;this.app.workspace.requestSaveLayout?.();
+    }
+    clearUsageCondition() {
+      this.limit=100;
+      this.resetUsageFilter();
+      this.renderResults();
     }
     async refreshUsage({render=true}={}) {
       if(!usageService)return;
@@ -11575,10 +11998,14 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       }catch(error){if(!this.closed&&generation===this.usageGeneration){this.usageState='error';this.usageError=errorText(error);}}
       if(render&&!this.closed&&generation===this.usageGeneration)this.renderResults();
     }
+    filterByUsage(items,ledger=this.usageLedger,now=this.usageNow) {
+      if(!usageService||this.usageFilter.mode==='all')return items;
+      if(!ledger||this.usageState!=='ready')throw new Error(this.usageState==='loading'?'正在读取使用记录，请稍候':this.usageError||'请先填写班级或课程并刷新使用记录');
+      return usageService.filterUsage(items,ledger,{context:this.usageContext(),mode:this.usageFilter.mode,days:this.usageFilter.days,now});
+    }
     usageIndex(index=this.index,ledger=this.usageLedger,now=this.usageNow) {
       if(!usageService||this.usageFilter.mode==='all')return index;
-      if(!ledger||this.usageState!=='ready')throw new Error(this.usageState==='loading'?'正在读取使用记录，请稍候':this.usageError||'请先填写班级或课程并刷新使用记录');
-      const eligible=new Set(usageService.filterUsage(index.items,ledger,{context:this.usageContext(),mode:this.usageFilter.mode,days:this.usageFilter.days,now}));
+      const eligible=new Set(this.filterByUsage(index.items,ledger,now));
       // Keep knowledge nodes for normal knowledge-tag resolution. Filtering the
       // question pool must not change the meaning of a shared knowledge tag.
       return {...index,items:index.items.filter(item=>item.kind==='knowledge'||eligible.has(item))};
@@ -11593,8 +12020,9 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       }
       const mode=this.field(body,'使用条件','select');mode.dataset.usageField='mode';
       for(const [value,label] of [['all','不限'],['unused','本班／课程近期未用'],['taught-not-assigned','已讲但尚未布置']])this.el('option',mode,'',label).value=value;
-      mode.value=this.usageFilter.mode;mode.addEventListener('change',()=>{this.usageFilter.mode=mode.value;this.app.workspace.requestSaveLayout?.();void this.refreshUsage();});
       const days=this.field(body,'近期天数');days.type='number';days.min='1';days.max='36500';days.step='1';days.value=String(this.usageFilter.days);days.dataset.usageField='days';
+      this.usageModeSelect=mode;this.usageDaysInput=days;this.syncUsageMode();
+      mode.addEventListener('change',()=>{this.usageFilter.mode=mode.value;this.limit=100;this.syncUsageMode();this.app.workspace.requestSaveLayout?.();void this.refreshUsage();});
       days.addEventListener('change',()=>{const value=Number(days.value);if(!Number.isSafeInteger(value)||value<1||value>36500){days.value=String(this.usageFilter.days);this.notice('请输入 1 至 36500 的整数天数');return;}this.usageFilter.days=value;this.app.workspace.requestSaveLayout?.();void this.refreshUsage();});
       this.button(body,'刷新使用记录',()=>this.refreshUsage());
       if(openUsage)this.button(body,'登记或查看使用',()=>openUsage(this));
@@ -11719,7 +12147,10 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const tools=this.el('div',this.center,'mwb-assembly-search');
       this.tabs=this.el('div',tools,'mwb-assembly-tabs');
       for(const [kind,label] of [['question','题目'],['knowledge','知识']]) {
-        const tab=this.button(this.tabs,label,()=>{this.resetSearchInput();this.filters.kind=kind;this.limit=100;this.populateFilters(true);this.updateTabs();this.renderResults();});
+        const tab=this.button(this.tabs,label,()=>{
+          this.resetSearchInput();this.filters.kind=kind;this.limit=100;
+          this.populateFilters();this.updateTabs();this.renderResults();this.app.workspace.requestSaveLayout?.();
+        });
         tab.dataset.kind=kind;
       }
       this.searchInput=this.field(tools,'搜索名称、正文与标签');this.searchInput.type='search';this.searchInput.value=this.filters.query||'';
@@ -11738,19 +12169,28 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     }
     renderActiveFilters() {
       if(!this.activeFilters)return;this.activeFilters.replaceChildren();
-      const labels={query:'搜索',subject:'学段学科',teachingStage:'教学阶段',chapter:'章节',section:'小节',questionType:'题型',difficulty:'难度',tier:'教学分层',role:'题目角色',knowledge:'知识点',method:'方法',source:'来源',familyId:'题族',familyState:'题族状态'};
+      const labels={query:'搜索',subject:'学段学科',teachingStage:'教学阶段',chapter:'章节',section:'小节',questionType:'题型',difficulty:'难度',tier:'教学分层',role:'题目角色',knowledge:'知识点',method:'方法',source:'来源',familyId:'题族'};
       for(const [key,label] of Object.entries(labels)){
-        if (this.filters.kind==='knowledge' && ['chapter','section','teachingStage'].includes(key)) continue;
-        const value=String(this.filters[key]||'');if(!value)continue;
+        if (!this.filterApplies(key)) continue;
+        const value=String(this.filters[key] || (key==='familyId' && this.filters.familyState) || '');if(!value)continue;
         const select=this.filterSelects?.[key];
         const display=key==='teachingStage'?this.filters.teachingStage.join('、'):select?.selectedOptions?.[0]?.textContent||labelOf(value);
         const chip=this.button(this.activeFilters,`${label}：${display} ×`,()=>{
-          delete this.filters[key];if (key==='chapter') delete this.filters.section;this.limit=100;
+          delete this.filters[key];if (key==='chapter') delete this.filters.section;
+          if (key==='familyId') delete this.filters.familyState;
+          this.limit=100;
           if(key==='query')this.resetSearchInput();
           this.populateFilters();this.renderResults();
           this.app.workspace.requestSaveLayout?.();
         },'mwb-assembly-filter-chip');
         chip.dataset.filterKey=key;chip.setAttribute('aria-label',`清除${label}筛选`);
+      }
+      if(usageService&&this.usageFilter.mode!=='all'){
+        const {mode,days,classId,courseId}=this.usageFilter;
+        const label=mode==='unused'?`近 ${days} 天未用`:'已讲但尚未布置';
+        const scope=[classId,courseId].filter(Boolean).join('／');
+        const chip=this.button(this.activeFilters,[scope,label].filter(Boolean).join(' · ')+' ×',()=>this.clearUsageCondition(),'mwb-assembly-filter-chip');
+        chip.dataset.filterKey='usage';chip.setAttribute('aria-label','清除实际使用筛选');
       }
       this.activeFilters.hidden=!this.activeFilters.childElementCount;
     }
@@ -11797,23 +12237,27 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.renderSelection();
       const previews=this.beginInlinePreviews('results');
       this.results.replaceChildren();
+      const filters=this.browseFilters();
       let items=[];
       try{
-        items=core.filterItems(this.usageIndex(),this.filters);
-        if(usageService&&this.usageFilter.mode!=='all')items=usageService.filterUsage(items,this.usageLedger,
-          {context:this.usageContext(),mode:this.usageFilter.mode,days:this.usageFilter.days,now:this.usageNow});
+        const matches=core.filterItems(this.index,filters);
+        items=this.filterByUsage(matches);
+      } catch(error){
+        this.resultsSummary.textContent='使用筛选未就绪';
+        const empty=this.emptyState(this.results,'使用记录待核对',errorText(error));
+        if(usageService&&this.usageFilter.mode!=='all')this.button(empty,'清除使用条件',()=>this.clearUsageCondition());
+        return;
       }
-      catch(error){this.resultsSummary.textContent='使用筛选未就绪';this.emptyState(this.results,'使用记录待核对',errorText(error));return;}
       let familySummary='';
-      if(this.filters.familyId&&core.familyGroups){
+      if(this.filters.kind==='question'&&this.filters.familyId&&core.familyGroups){
         const family=core.familyGroups(this.index).groups.find(value=>value.familyId===this.filters.familyId);
         if(family){const detail=[...Object.entries(family.tiers),...Object.entries(family.roles)].map(([label,count])=>`${label} ${count}`);familySummary=` · 题族共 ${family.count} 题`+(detail.length?'（'+detail.join('、')+'）':'');this.renderFamilyOverview(family,items.length);}
       }
       if(!items.length){
         const empty=this.emptyState(this.results,'没有匹配内容',this.index.items.length?'试试减少筛选条件，或更换关键词。':'先在“内容目录”中配置题库或知识目录，再刷新素材。');
-        if(Object.entries(this.filters).some(([key,value])=>key!=='kind'&&value))this.button(empty,'清除筛选',()=>{
-          this.filters={kind:this.filters.kind,query:''};this.limit=100;this.resetUsageFilter();this.resetSearchInput();this.populateFilters();this.renderResults();
-        });
+        const hasContentFilter=Object.entries(filters).some(([key,value])=>key!=='kind'&&value);
+        if(hasContentFilter || (usageService&&this.usageFilter.mode!=='all'))
+          this.button(empty,'清除筛选',()=>this.clearBrowseFilters());
         else if(!this.index.items.length)this.button(empty,'配置内容目录',()=>{this.configDetails.open=true;this.switchPane('filters');this.questionRootsInput.focus();});
       }
       this.appendResultPage(items,previews,0,familySummary);
@@ -12289,17 +12733,31 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       if(this.closed||!row.isConnected||this.actionBusy||this.scanBusy)return;
       const plan=this.plan,config=JSON.stringify(this.settings);
       await this.runAction('核对内容范围与分值',async()=>{
-        const options={config:this.settings,isCurrent:()=>!this.closed&&this.plan===plan&&JSON.stringify(this.settings)===config};
-        const run=this.pendingBlueprintRun||(runPath?await service.loadBlueprintRun(runPath,plan):undefined);
-        const result=await service.updateEntryContent(plan,entryId,patch,{...options,...(run?{run}:{})});
-        if(this.closed||this.plan!==plan)return;
-        this.index=result.index;this.indexState='ready';
-        if (JSON.stringify(plan) === JSON.stringify(result.plan)) {
-          this.setStatus('本次内容范围与分值没有变化。');
-          return;
+        const controller=mobile ? new AbortController() : null;
+        if(controller)this.entryContentController=controller;
+        const signal=controller?.signal;
+        const options={config:this.settings,signal,isCurrent:()=>!signal?.aborted&&!this.closed&&
+          this.plan===plan&&JSON.stringify(this.settings)===config,
+          onProgress:mobile?({processed,total})=>{
+            if(!this.closed&&!signal.aborted)this.setStatus(`正在核对分值与片段来源 ${processed} / ${total}…`);
+          }:undefined};
+        try {
+          const run=this.pendingBlueprintRun||(runPath?await service.loadBlueprintRun(runPath,plan):undefined);
+          const result=await service.updateEntryContent(plan,entryId,patch,{...options,...(run?{run}:{})});
+          if(!options.isCurrent())return;
+          this.index=result.index;this.indexState='ready';
+          if (JSON.stringify(plan) === JSON.stringify(result.plan)) {
+            this.setStatus('本次内容范围与分值没有变化。');
+            return;
+          }
+          this.setPlan(result.plan,'调整内容范围与分值',result.run||null);
+          this.setStatus('已更新本次内容范围与分值；原题卡保持不变。');
+        } catch(error) {
+          if(!signal?.aborted)throw error;
+          if(!this.closed)this.setStatus('已取消核对内容范围与分值。');
+        } finally {
+          if(this.entryContentController===controller)this.entryContentController=null;
         }
-        this.setPlan(result.plan,'调整内容范围与分值',result.run||null);
-        this.setStatus('已更新本次内容范围与分值；原题卡保持不变。');
       });
     }
     renderOrderingShell() {
@@ -13255,10 +13713,11 @@ const mwbExportArchive = (() => { const module = {exports:{}};
 
 // An export observer, not an output writer: existing PDF/HTML saves remain in
 // the host. This service only writes new, run-scoped evidence and archives.
-let nodeCrypto, nodeBuffer;
+const mobile=typeof MWB_MOBILE_BUILD!=='undefined'&&MWB_MOBILE_BUILD;
+let nodeCrypto;
 const crypto = () => nodeCrypto || (nodeCrypto = require('node:crypto'));
-const BufferType = () => nodeBuffer || (nodeBuffer = require('node:buffer').Buffer);
-const digest = value => crypto().createHash('sha256').update(value).digest('hex');
+const digest = value => mobile ? mwbPortableSha256(value) : crypto().createHash('sha256').update(value).digest('hex');
+const randomId = () => mobile ? mwbPortableRandomUuid() : crypto().randomUUID();
 const STATES = new Set(['prepared','saving','saved','unverified','failed','cancelled','not-run']);
 const EDITIONS = new Set(['student','teacher','document']);
 const ORIGINS = new Set(['question','document','folder','assembly']);
@@ -13293,10 +13752,9 @@ function rootPath(value) {
   return path;
 }
 function bytesOf(value) {
-  const B=BufferType();
-  if (typeof value === 'string') return B.from(value,'utf8');
-  if (value instanceof Uint8Array) return B.from(value);
-  if (value instanceof ArrayBuffer) return B.from(new Uint8Array(value));
+  if (typeof value === 'string') return new TextEncoder().encode(value);
+  if (value instanceof Uint8Array) return new Uint8Array(value);
+  if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0));
   throw failure('ARCHIVE_BYTES_INVALID','产物字节必须为文字、Uint8Array 或 ArrayBuffer');
 }
 function safeErrorMessage(value) {
@@ -13321,7 +13779,7 @@ function descriptor(value) {
 }
 
 function createExportArchiveService({vault,validatePlan,now = ()=>new Date(),
-  newId = ()=>crypto().randomUUID(),recordsRoot = 'Mathsemble/导出记录',archivesRoot = 'Mathsemble/材料归档'} = {}) {
+  newId = randomId,recordsRoot = 'Mathsemble/导出记录',archivesRoot = 'Mathsemble/材料归档'} = {}) {
   if (!vault || typeof vault.getAbstractFileByPath !== 'function' || typeof vault.create !== 'function' ||
       typeof vault.createFolder !== 'function' || typeof vault.createBinary !== 'function')
     throw failure('ARCHIVE_ADAPTER_INVALID','缺少 Vault 写入适配器');
