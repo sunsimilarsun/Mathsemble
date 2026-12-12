@@ -8,6 +8,9 @@ const FORBIDDEN = new Set(['__proto__', 'prototype', 'constructor']);
 const ROLES = Object.freeze({example:'例题', '例题':'例题', variant:'变式', '变式':'变式',
   practice:'训练', problem:'训练', '训练':'训练', '练习':'训练'});
 const TIERS = ['核心','基础','培优','扩展'];
+const QUESTION_TYPE_LABELS = Object.freeze({__proto__:null, choice:'单选', multiple_choice:'多选', fill_blank:'填空',
+  true_false:'判断', short_answer:'解答', calculation:'计算', proof:'证明', comprehensive:'综合',
+  concept_discrimination:'概念辨析', condition_conversion:'条件转化', thought:'思考'});
 const text = value => typeof value === 'string' ? value.trim() : '';
 const fold = value => String(value ?? '').normalize('NFKC').toLocaleLowerCase().trim();
 const list = value => [...new Set((Array.isArray(value) ? value : typeof value === 'string' ? [value] : [])
@@ -588,7 +591,7 @@ function resolvePlan(plan,index) {
 
 module.exports={buildIndex,filterItems,selectQuestions,addSelectedQuestions,createPlan,addItem,addSection,removeEntry,moveEntry,getSections,moveSection,updateEntry,
   resolvePlan,validatePlan,defaultCourse,defaultOutputSettings,validateCourse,validateOutputSettings,
-  normalizeRole,normalizeFamilyMetadata,familyGroups,parseKnowledgeRef,fingerprint,
+  normalizeRole,normalizeFamilyMetadata,familyGroups,parseKnowledgeRef,fingerprint,QUESTION_TYPE_LABELS,
   splitFrontmatter:fragments.splitFrontmatter,
   validateScore:fragments.validateScore,validateFragmentRef:fragments.validateFragmentRef,
   listFragments:fragments.listFragments,resolveFragment:fragments.resolveFragment};

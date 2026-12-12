@@ -17,8 +17,8 @@ const context = {
   require: name => name === 'obsidian' ? obsidian : require(name),
   console, Buffer,
 };
-vm.runInNewContext(source + '\n;globalThis.metadataReview = { metadataOf, metadataAudit, teachingRoleMetadata, MODE_DEFAULTS };', context);
-const { metadataOf, metadataAudit, teachingRoleMetadata, MODE_DEFAULTS } = context.metadataReview;
+vm.runInNewContext(source + '\n;globalThis.metadataReview = { metadataOf, metadataAudit, teachingRoleMetadata, MODE_DEFAULTS, collectExamItems, isQuestion, transformQuestion };', context);
+const { metadataOf, metadataAudit, teachingRoleMetadata, MODE_DEFAULTS, collectExamItems, isQuestion, transformQuestion } = context.metadataReview;
 const fromFields = fields => metadataOf({ markdown: `---\n${fields}\n---\nQuestion text` });
 
 test('both paper editions start with no optional card metadata selected', () => {
@@ -105,4 +105,26 @@ test('document-kind type does not conflict with question_type while legacy quest
   assert.deepEqual(Array.from(metadataAudit(fromFields('type: fill_blank\nquestion_type: choice')).warnings),
     ['question_type 与 type 题型冲突']);
   assert.ok(metadataAudit(fromFields('type: 题卡\nquestion_type: unknown')).warnings.includes('question_type 不在正式题型枚举中'));
+});
+
+test('guided questions enter folder exams and use their corresponding student and teacher projections', () => {
+  const cases = [
+    {type:'concept_discrimination', group:'judgment', body:'判定命题（!{对}）', answer:'对'},
+    {type:'condition_conversion', group:'fill', body:'转写条件 ?{转化结果}', answer:'转化结果'},
+    {type:'thought', group:'solution', body:'试给出构造。\n\n> [!answer]- 答案\n> 一种构造', answer:'一种构造'},
+  ];
+  const records = cases.map(({type,body}) => ({file:{path:`${type}.md`},
+    markdown:`---\ntype: 题卡\nquestion_type: ${type}\n---\n${body}`}));
+  const exam = collectExamItems(records);
+  assert.equal(exam.items.length,cases.length);
+  for (const {type,group,answer} of cases) {
+    const item = exam.items.find(item => item.file.path === `${type}.md`);
+    assert.equal(item.group,group);
+    const metadata = metadataOf(item);
+    assert.equal(metadata.question_type,type);
+    assert.ok(isQuestion(metadata));
+    assert.deepEqual(Array.from(item.metadataAudit.warnings),[]);
+    assert.ok(!transformQuestion(item.markdown,'student').includes(answer));
+    assert.ok(transformQuestion(item.markdown,'teacher').includes(answer));
+  }
 });

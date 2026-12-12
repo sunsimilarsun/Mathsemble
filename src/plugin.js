@@ -3109,7 +3109,8 @@ const META_FIELDS = Object.freeze([
 ]);
 const FIELD_KEYS = META_FIELDS.map(x=>x.key);
 const MODE_DEFAULTS = Object.freeze({student:[],teacher:[]});
-const QUESTION_TYPE_LABEL = Object.freeze({choice:'单选',multiple_choice:'多选',fill_blank:'填空',true_false:'判断',short_answer:'解答',calculation:'计算',proof:'证明',comprehensive:'综合'});
+const QUESTION_TYPE_LABEL = Object.freeze({choice:'单选',multiple_choice:'多选',fill_blank:'填空',true_false:'判断',short_answer:'解答',calculation:'计算',proof:'证明',comprehensive:'综合',
+  concept_discrimination:'概念辨析',condition_conversion:'条件转化',thought:'思考'});
 const ROLE_LABEL = Object.freeze({example:'例题',variant:'变式',practice:'练习',assessment:'检测',test:'检测',homework:'作业'});
 function textValue(x) {
   if (x == null || x === '') return '';
@@ -3160,7 +3161,7 @@ function addMetaBlock(document, parent, meta, fields, position='below') {
 module.exports={META_FIELDS,FIELD_KEYS,MODE_DEFAULTS,formatMeta,sourceLabel,addMetaBlock};
 
 return module.exports; })();
-const { documentChunks } = (() => { const module = {exports:{}};
+const { documentChunks, MAX_DOCUMENT_CHARS: MWB_MAX_DOCUMENT_CHARS } = (() => { const module = {exports:{}};
 'use strict';
 const MAX_DOCUMENT_CHARS = 1000000;
 // Splits at top-level headings only outside code/math blocks; no Markdown is
@@ -3385,7 +3386,7 @@ function objectiveTypeFromFrontmatter(markdown) {
     else legacyType = value;
   }
   const type = (questionType || legacyType).replace(/[\s_-]+/g, '');
-  return /^(?:choice|singlechoice|single|multiplechoice|multichoice|multiselect|fillblank|fillin|blank|truefalse|judgment|objective|select|单选题?|多选题?|选择题?|填空题?|判断题?)$/.test(type);
+  return /^(?:choice|singlechoice|single|multiplechoice|multichoice|multiselect|fillblank|fillin|blank|conditionconversion|truefalse|judgment|conceptdiscrimination|objective|select|单选题?|多选题?|选择题?|填空题?|条件转化|判断题?|概念辨析)$/.test(type);
 }
 
 function studentSpacePlan(markdown, options = {}) {
@@ -4081,7 +4082,7 @@ function objectiveTypeFromFrontmatter(markdown) {
     else legacyType = value;
   }
   const type = (questionType || legacyType).replace(/[\s_-]+/g, '');
-  return /^(?:choice|singlechoice|single|multiplechoice|multichoice|multiselect|fillblank|fillin|blank|truefalse|judgment|objective|select|单选题?|多选题?|选择题?|填空题?|判断题?)$/.test(type);
+  return /^(?:choice|singlechoice|single|multiplechoice|multichoice|multiselect|fillblank|fillin|blank|conditionconversion|truefalse|judgment|conceptdiscrimination|objective|select|单选题?|多选题?|选择题?|填空题?|条件转化|判断题?|概念辨析)$/.test(type);
 }
 
 function studentSpacePlan(markdown, options = {}) {
@@ -4361,9 +4362,9 @@ function classifyQuestionType(raw) {
   const s = String(raw ?? '').trim().toLowerCase().replace(/[\s_-]+/g, '');
   if (/^(choice|singlechoice|single|单选题?|单项选择题?|单选)$/.test(s)) return 'single';
   if (/^(multiplechoice|multichoice|multiselect|多选题?|多项选择题?)$/.test(s)) return 'multiple';
-  if (/^(fillblank|fillin|blank|填空题?|填空)$/.test(s)) return 'fill';
-  if (/^(truefalse|judgment|判断题?|判断)$/.test(s)) return 'judgment';
-  if (/^(shortanswer|calculation|proof|comprehensive|longanswer|constructedresponse|solution|subjective|calculate|计算题?|证明题?|应用题?|解答题?|解答)$/.test(s)) return 'solution';
+  if (/^(fillblank|fillin|blank|conditionconversion|填空题?|填空|条件转化)$/.test(s)) return 'fill';
+  if (/^(truefalse|judgment|conceptdiscrimination|判断题?|判断|概念辨析)$/.test(s)) return 'judgment';
+  if (/^(shortanswer|calculation|proof|comprehensive|thought|longanswer|constructedresponse|solution|subjective|calculate|计算题?|证明题?|应用题?|解答题?|解答|思考)$/.test(s)) return 'solution';
   return 'other';
 }
 const GROUPING_MODES = Object.freeze([
@@ -4390,7 +4391,8 @@ function metadataAudit(meta) {
   // Current templates use type for the document kind (for example 题卡).
   // Only a recognized legacy question type can conflict with question_type.
   if (meta?.question_type && legacy !== 'other' && formal !== legacy) warnings.push('question_type 与 type 题型冲突');
-  if (meta?.question_type && !['choice','multiple_choice','fill_blank','true_false','short_answer','calculation','proof','comprehensive'].includes(String(meta.question_type).toLowerCase())) {
+  if (meta?.question_type && !['choice','multiple_choice','fill_blank','true_false','short_answer','calculation','proof','comprehensive',
+    'concept_discrimination','condition_conversion','thought'].includes(String(meta.question_type).toLowerCase())) {
     warnings.push('question_type 不在正式题型枚举中');
   }
   if (meta?.knowledge_nodes !== undefined && !Array.isArray(meta.knowledge_nodes)) {
@@ -4569,7 +4571,7 @@ const LIVE_MATH_CLASS = 'mwb-live-answer-math';
 function normalizedQuestionType(fm) {
   const type = String(fm?.question_type || fm?.type || '').trim().toLowerCase().replace(/[\s_-]/g, '');
   if (/^(singlechoice|multiplechoice|choice|multichoice|multiselect|单选|单项选择|多选|多项选择|选择题)$/.test(type)) return 'choice';
-  if (/^(fillblank|fill|blank|填空|填空题)$/.test(type)) return 'fill';
+  if (/^(fillblank|fill|blank|conditionconversion|填空|填空题|条件转化)$/.test(type)) return 'fill';
   return 'other';
 }
 
@@ -5196,6 +5198,19 @@ function mwbHandoutScope(app, file) {
       return [...headers,...selected].join('\n');
     }};
 }
+async function mwbOpenHandoutExportIndex(app, file, snapshot) {
+  if (snapshot.expandedMarkdown.length <= MWB_MAX_DOCUMENT_CHARS) return false;
+  const link = snapshot.entries[0].record.metadata.mathsemble_export_index;
+  if (typeof link !== 'string' || !link.trim()) return false;
+  const index = app.metadataCache.getFirstLinkpathDest(link.split('#',1)[0],file.path);
+  if (!index || index.path === file.path || index.extension !== 'md') {
+    throw new Error('无法定位分章导出入口：' + link);
+  }
+  await app.workspace.openLinkText(link,file.path,true);
+  new Notice('已打开分章导出目录，请打开所需章节再运行 A4 命令。');
+  return true;
+}
+
 function mwbSourceEventRelevant(scope, file, oldPath = '') {
   const target = mwbSourceScopePath(scope);
   const paths = [file?.path, oldPath].filter(Boolean);
@@ -5589,6 +5604,9 @@ const FORBIDDEN = new Set(['__proto__', 'prototype', 'constructor']);
 const ROLES = Object.freeze({example:'例题', '例题':'例题', variant:'变式', '变式':'变式',
   practice:'训练', problem:'训练', '训练':'训练', '练习':'训练'});
 const TIERS = ['核心','基础','培优','扩展'];
+const QUESTION_TYPE_LABELS = Object.freeze({__proto__:null, choice:'单选', multiple_choice:'多选', fill_blank:'填空',
+  true_false:'判断', short_answer:'解答', calculation:'计算', proof:'证明', comprehensive:'综合',
+  concept_discrimination:'概念辨析', condition_conversion:'条件转化', thought:'思考'});
 const text = value => typeof value === 'string' ? value.trim() : '';
 const fold = value => String(value ?? '').normalize('NFKC').toLocaleLowerCase().trim();
 const list = value => [...new Set((Array.isArray(value) ? value : typeof value === 'string' ? [value] : [])
@@ -6169,7 +6187,7 @@ function resolvePlan(plan,index) {
 
 module.exports={buildIndex,filterItems,selectQuestions,addSelectedQuestions,createPlan,addItem,addSection,removeEntry,moveEntry,getSections,moveSection,updateEntry,
   resolvePlan,validatePlan,defaultCourse,defaultOutputSettings,validateCourse,validateOutputSettings,
-  normalizeRole,normalizeFamilyMetadata,familyGroups,parseKnowledgeRef,fingerprint,
+  normalizeRole,normalizeFamilyMetadata,familyGroups,parseKnowledgeRef,fingerprint,QUESTION_TYPE_LABELS,
   splitFrontmatter:fragments.splitFrontmatter,
   validateScore:fragments.validateScore,validateFragmentRef:fragments.validateFragmentRef,
   listFragments:fragments.listFragments,resolveFragment:fragments.resolveFragment};
@@ -7752,7 +7770,8 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
         (inside(file.path,config.questionRoots) || inside(file.path,config.knowledgeRoots))),
       kind(path,name,metadata) {
         const type = String(metadata.question_type || metadata.type || '').toLowerCase();
-        const question = /^(choice|single_choice|multiple_choice|fill_blank|true_false|short_answer|calculation|proof|comprehensive|单选题?|多选题?|填空题?|判断题?|解答题?)$/.test(type);
+        const question = Object.hasOwn(core.QUESTION_TYPE_LABELS,type) ||
+          /^(single_choice|单选题?|多选题?|填空题?|判断题?|解答题?|概念辨析|条件转化|思考)$/.test(type);
         if (question && inside(path,config.questionRoots)) return 'question';
         if (inside(path,config.knowledgeRoots) && !/^(README|章节导航|待补清单)\.md$/i.test(name)) return 'knowledge';
         return null;
@@ -7841,18 +7860,24 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
 
   // Only plain source records go to the per-vault store. TFiles, derived IDs
   // and links belong to the current session; rebuild them from the live scope.
-  const browseStoreVersion = 1;
+  const browseStoreVersion = 2;
   let storeQueue = Promise.resolve(), writeFailed = false;
   async function restoreBrowse(key,io) {
     if (!browseStore?.load) return null;
     try {
       const snapshot = await io.run(()=>browseStore.load(),'读取本机选材索引');
-      if (snapshot?.version !== browseStoreVersion || JSON.stringify(snapshot.config) !== key ||
+      const version = snapshot?.version;
+      if ((version !== 1 && version !== browseStoreVersion) || JSON.stringify(snapshot.config) !== key ||
           !Array.isArray(snapshot.entries)) return null;
       const rows = new Map();
       for (const row of snapshot.entries) {
         if (!row || typeof row.path !== 'string' || !validStoredStamp(row)) continue;
         rows.set(row.path,rows.has(row.path) ? null : row);
+      }
+      // Version 1 could record a newly supported question as a skipped file.
+      // Recheck those files while retaining cached sources for recognized notes.
+      if (version === 1) {
+        for (const [path,row] of rows) if (row?.record === null) rows.delete(path);
       }
       return rows;
     } catch (error) {
@@ -9461,7 +9486,7 @@ const mwbAssemblyBlueprintUi = (() => { const module = {exports:{}};
 module.exports = function createBlueprintModal({Modal,Component,Notice,core,engine,service,renderMarkdown}) {
   const clone = value => JSON.parse(JSON.stringify(value));
   const uid = () => globalThis.crypto?.randomUUID?.() || 'b_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2);
-  const types = {choice:'单选',multiple_choice:'多选',fill_blank:'填空',true_false:'判断',short_answer:'解答',calculation:'计算',proof:'证明',comprehensive:'综合'};
+  const types = core.QUESTION_TYPE_LABELS;
   const text = error => error?.message || String(error);
   const body = value => value.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)\s*(?:\r?\n|$)/,'');
   const row = n => ({rowId:uid(),label:'配额 '+n,count:1,filters:{}});
@@ -9699,7 +9724,7 @@ const mwbAssemblyFamilyUi = (() => { const module = {exports:{}};
 
 module.exports = function createFamilyModal({Modal,Component,core,service,renderMarkdown}) {
   const clone=value=>JSON.parse(JSON.stringify(value));
-  const types={choice:'单选',multiple_choice:'多选',fill_blank:'填空',true_false:'判断',short_answer:'解答',calculation:'计算',proof:'证明',comprehensive:'综合'};
+  const types=core.QUESTION_TYPE_LABELS;
   const body=value=>String(value||'').replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)\s*(?:\r?\n|$)/,'');
   return class FamilyModal extends Modal {
     constructor(app,plugin,view,entryId) {
@@ -9801,7 +9826,7 @@ const mwbAssemblySimilarityUi = (() => { const module = {exports:{}};
 module.exports = function createSimilarityModal({Modal,Component,core,service,renderMarkdown}) {
   const clone=value=>JSON.parse(JSON.stringify(value));
   const modes={family:'同族',knowledge:'同考点',method:'同方法'};
-  const types={choice:'单选',multiple_choice:'多选',fill_blank:'填空',true_false:'判断',short_answer:'解答',calculation:'计算',proof:'证明',comprehensive:'综合'};
+  const types=core.QUESTION_TYPE_LABELS;
   const body=value=>String(value||'').replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)\s*(?:\r?\n|$)/,'');
   return class SimilarityModal extends Modal {
     constructor(app,plugin,view,{sourceKey,entryId}={}) {
@@ -9933,7 +9958,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
   const VIEW_TYPE = 'mathsemble-assembly';
   const roles = ['例题', '变式', '训练'];
   const calloutTypes = ['solution','scaffold','thinking','method','conclusion','attention','definition','theorem','success'];
-  const typeNames = {choice:'单选',multiple_choice:'多选',fill_blank:'填空',true_false:'判断',short_answer:'解答',calculation:'计算',proof:'证明',comprehensive:'综合'};
+  const typeNames = core.QUESTION_TYPE_LABELS;
   const labelOf = value => String(value ?? '').replace(/^\[\[|\]\]$/g, '').split('|').at(-1);
   const sortLabels = new Intl.Collator('zh-CN',{numeric:true}).compare;
   const errorText = error => String(error?.message || error);
@@ -12966,19 +12991,28 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
           }
           contents = snapshots.get(target.path).markdown;
         }
+        const adjacent = lastHeading?.index === previous ? lastHeading : null;
+        const courseView = adjacent?.counted && /^#课程视图[ \t]+\d+$/.test(subpath);
+        const questionTarget = isRoot && !prefix.trim() && !listIndent && (!subpath || courseView) && isQuestionNote?.(contents);
         if (subpath) {
           contents = await selectSubpath?.(target, contents, subpath);
           if (typeof contents !== 'string' || !contents.trim())
             throw new Error('无法定位嵌入的标题或块：' + where);
         }
         embeddedLinks.push({sourcePath:path, target:link+rawSubpath, ...(wiki ? {} : {syntax:match.syntax})});
-        const wholeQuestion = isRoot && !prefix.trim() && !listIndent && !subpath && isQuestionNote?.(contents);
-        const visibleSource = wholeQuestion ? questionOutputSource(contents) : contents;
+        // A course view under an explicit question heading supplies its body.
+        // The view selector and its internal title are two source navigation
+        // headings, not further question boundaries in the printed handout.
+        const viewHeading = /^#{1,6}[ \t]+课程视图[ \t]+\d+[ \t]*(?:\r?\n|$)/;
+        const questionView = courseView && viewHeading.test(contents);
+        const question = questionTarget && (!subpath || questionView);
+        const visibleSource = question
+          ? questionOutputSource(questionView ? contents.replace(viewHeading, '') : contents)
+          : contents;
         const linkCount = embeddedLinks.length;
-        let expanded = await visit(visibleSource,target.path,target,[...chain,key],false,!!subpath || !!wholeQuestion);
+        let expanded = await visit(visibleSource,target.path,target,[...chain,key],false,!!subpath || !!question);
         let title = '', closeQuestion = false;
-        if (wholeQuestion) {
-          const adjacent = lastHeading?.index === previous ? lastHeading : null;
+        if (question) {
           const section = adjacent && !adjacent.counted && materialSection(adjacent.label);
           // This header introduces the following card. Use a section level in
           // the projection so two adjacent H5s do not create an empty strict block.
@@ -12986,7 +13020,7 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
           const outer = section ? null : adjacent;
           if (!outer?.counted) questionNumber++;
           if (!outer) title = numberedQuestionHeading(questionNumber);
-          else setNumber(outer.index);
+          else if (!questionView) setNumber(outer.index);
           if (linkCount !== embeddedLinks.length) expanded=questionOutputSource(expanded);
           // Explicit hand-written H5 blocks can include teaching notes after the
           // embed. Preserve their existing scope; generated blocks end with the card.
@@ -15367,6 +15401,7 @@ module.exports = class MathsemblePlugin extends Plugin {
         if (!file) {new Notice('请先打开 Markdown 文件');return;}
         try {
           const scope=mwbHandoutScope(this.app,file), snapshot=await mwbReadSourceSnapshot(this.app.vault,scope);
+          if (await mwbOpenHandoutExportIndex(this.app,file,snapshot)) return;
           new PreviewModal(this.app,this,file,snapshot.expandedMarkdown,null,
             {documentMode:true,sourceScope:scope,sourceSnapshot:snapshot}).open();
         } catch(error) {new Notice('读取讲义失败：'+(error?.message || error),10000);}

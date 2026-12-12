@@ -169,6 +169,8 @@ Callout 类型及显隐选项不决定题目边界。嵌套结构必须写出引
 
 原生 Obsidian 中 `+/-` 仍有展开／折叠含义；导出只转换临时副本。阅读视图的“显示／隐藏答案”按钮和命令属于当前阅读视图的显示操作，不改变 Markdown、A4 版本或方案选项。
 
+长讲义的连续阅读页可以在 frontmatter 设置 `mathsemble_export_index: "./README.md#PDF 导出"`。展开正文超过 A4 长文上限时，导出命令会打开该库内索引，在那里选择能单独导出的章或节。索引与连续阅读页应共用同一正文来源。
+
 ## 6. 选择和填空答案槽
 
 ```markdown
@@ -250,6 +252,7 @@ Callout 类型及显隐选项不决定题目边界。嵌套结构必须写出引
 现行生产模板采用十一个核心字段：`type`、`id`、`subject`、`question_type`、`difficulty`、`teaching_tier`、`source`、`role`、`knowledge_nodes`、`family_id`、`methods`；允许保留已有 `年级`、`aliases`、`parent_id`。模板事实源为内容库的[题目文件规范](../../../Markdown/数学教学/模板&规范/题库/题目文件规范.md)。插件继续兼容没有对象类型 `type` 的旧十字段题卡，不自动迁移源文。
 
 - `type: 题卡` 表示对象类型，题型读取 `question_type`。只有旧 `type` 值确实属于题型别名（例如 `choice`、`fill_blank`）时，才检查其与 `question_type` 是否冲突。
+- 导学题型 `concept_discrimination`、`condition_conversion`、`thought` 分别保留概念辨析、条件转化、思考的独立选材筛选，按题型组卷时分别归入判断、填空、解答。
 - role 为例题、变式、训练；兼容读取历史英文值，不在索引时自动迁移源文。
 - 知识点与方法为列表，允许空列表。family_id 允许 null，仅表示同族，不推断母题关系。
 - 题族筛选与换题读取已有 `family_id`：仅去掉字符串首尾空白，区分大小写；缺失、null 或空白表示未归族，数组、数字等非字符串值标为异常。未归族题不会被合成一个题族。`parent_id` 只有显式填写有效 ID 才建立母题引用；缺失、歧义、自指、循环和跨族关系显示诊断，不根据“例题／变式”角色补写。换题仅更新方案来源引用，题卡原文不改写，详见[题族功能](FAMILIES.md)。

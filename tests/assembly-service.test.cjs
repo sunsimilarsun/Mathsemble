@@ -93,6 +93,31 @@ test('damaged cached rows are reread and a directory change only invalidates tha
   await service.browseIndex(roots);assert.deepEqual(f.reads,[b]);
 });
 
+test('a v1 browse snapshot rechecks skipped guided questions while reusing recognized cards',async t=>{
+  const existing='题库/旧题.md', ignored='题库/README.md';
+  const types=['concept_discrimination','condition_conversion','thought'];
+  const newCards=Object.fromEntries(types.map(type=>[`题库/${type}.md`,
+    source({id:type,type:'题卡',question_type:type},'题干')]));
+  const f=fixture({[existing]:q(),[ignored]:'目录',...newCards});
+  let stored={version:1,config:roots,entries:[...f.nodes.values()].filter(node=>node.extension==='md')
+    .map(node=>({path:node.path,...node.stat,record:node.path===existing ?
+      {path:existing,kind:'question',markdown:node.content,metadata:{id:'Q1',question_type:'fill_blank'}} : null}))};
+  const store={load:async()=>stored,save:async snapshot=>{stored=snapshot;}};
+  const first=createService(f.plugin,{...f.deps,browseStore:store});
+  const reopened=createService(f.plugin,{...f.deps,browseStore:store});
+  t.after(()=>{first.disposeBrowseIndex();reopened.disposeBrowseIndex();});
+  const fresh=await first.browseIndex(roots);
+  assert.deepEqual(f.reads.sort(),[ignored,...Object.keys(newCards)].sort());
+  assert.equal(fresh.items.length,types.length+1);
+  for (const type of types) assert.deepEqual(core.filterItems(fresh,{questionType:type}).map(item=>item.id),[type]);
+  await first.flushBrowseStore();
+  assert.equal(stored.version,2);
+  first.disposeBrowseIndex();
+  f.reads.length=0;
+  assert.equal((await reopened.browseIndex(roots)).items.length,types.length+1);
+  assert.deepEqual(f.reads,[]);
+});
+
 test('a total browse deadline is a scan failure, independent of individual file timeouts',async t=>{
   const f=fixture({'题库/A.md':q('A')});
   t.after(()=>f.service.disposeBrowseIndex());

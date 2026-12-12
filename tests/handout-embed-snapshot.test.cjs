@@ -13,7 +13,7 @@ const obsidian = {Plugin:class {}, Modal:class {}, Notice:class {}, ItemView:cla
   resolveSubpath:(cache, subpath) => cache[subpath]};
 const context = {module:{exports:{}}, require:name => name === 'obsidian' ? obsidian : require(name),
   performance, setTimeout, clearTimeout, console};
-const api = vm.runInNewContext(plugin + '\n({mwbHandoutScope,mwbReadSourceSnapshot,mwbSameSourceSnapshot,mwbWatchSource,mwbHandoutQuestionPlan,handoutPlan})',context);
+const api = vm.runInNewContext(plugin + '\n({mwbHandoutScope,mwbReadSourceSnapshot,mwbSameSourceSnapshot,mwbWatchSource,mwbHandoutQuestionPlan,handoutPlan,mwbOpenHandoutExportIndex})',context);
 
 function fixture() {
   const file = {path:'lecture/M02.md',extension:'md',body:'##### Example\n\n![[Card]]\n\n##### More\n\nText'};
@@ -110,4 +110,55 @@ test('a method section directly before a card retains its title without an empty
   assert.deepEqual(Array.from(plan.headings,h=>h.level),[4,5]);
   assert.equal(plan.groups.length,1);
   assert.match(snapshot.expandedMarkdown,/^#### 方法总结$/m);
+});
+
+test('a linked course view fills the preceding question without adding nested question boundaries', async () => {
+  const {vault,file,card} = fixture();
+  file.body = [
+    '##### 例题1 已知 $x=2$，求 $x^2$。', '', '![[Card#课程视图 0]]', '', '> [!method] 方法', '> 课内总结',
+    '', '##### 例题2 下一题', '', '下一题题干'
+  ].join('\n');
+  card.body = [
+    '---', 'type: 题卡', '---', '# Card', '',
+    '## 课程视图 0', '', '##### 题目', '', '<!-- question: {"view": 0} -->', '',
+    '指定题干。', '', '###### 小问', '', '指定小问。', '', '> [!answer]-', '> 参考答案',
+    '', '## 课程视图 1', '', '不要印出这一题。'
+  ].join('\n');
+  const metadataCache = {
+    getFirstLinkpathDest:() => card,
+    getFileCache:() => ({'#课程视图 0':{start:{line:5,col:0},end:{line:19,col:0}}}),
+  };
+  const snapshot = await api.mwbReadSourceSnapshot(vault, api.mwbHandoutScope({vault,metadataCache},file));
+  const plan = api.mwbHandoutQuestionPlan(snapshot.expandedMarkdown);
+  assert.deepEqual(Array.from(plan.errors),[]);
+  assert.equal(plan.groups.length,2);
+  assert.deepEqual(Array.from(plan.groups, group=>group.answerCount),[1,0]);
+  assert.match(snapshot.expandedMarkdown,/已知 \$x=2\$，求 \$x\^2\$。/);
+  assert.match(snapshot.expandedMarkdown,/指定题干。[\s\S]*?^###### 小问$/m);
+  assert.match(snapshot.expandedMarkdown,/课内总结/);
+  assert.doesNotMatch(snapshot.expandedMarkdown,/课程视图|##### 题目|不要印出/);
+  assert.doesNotMatch(api.handoutPlan(plan.markdown,'student').markdown,/参考答案/);
+  assert.match(api.handoutPlan(plan.markdown,'teacher').markdown,/参考答案/);
+});
+
+test('oversized handouts may route the normal A4 command to their declared export index', async () => {
+  const {file} = fixture();
+  const link = 'README.md#PDF 导出';
+  const index = {path:'lecture/README.md',extension:'md'};
+  const calls = [];
+  const app = {
+    metadataCache:{getFirstLinkpathDest:(target,source) => target==='README.md' && source===file.path ? index : null},
+    workspace:{openLinkText:(...args) => calls.push(args)},
+  };
+  const snapshot = {
+    expandedMarkdown:'a'.repeat(1000001),
+    entries:[{record:{metadata:{mathsemble_export_index:link}}}],
+  };
+  assert.equal(await api.mwbOpenHandoutExportIndex(app,file,snapshot),true);
+  assert.deepEqual(calls,[[link,file.path,true]]);
+  assert.equal(await api.mwbOpenHandoutExportIndex(app,file,{...snapshot,expandedMarkdown:'Short'}),false);
+  snapshot.entries[0].record.metadata = {};
+  assert.equal(await api.mwbOpenHandoutExportIndex(app,file,snapshot),false);
+  snapshot.entries[0].record.metadata.mathsemble_export_index = 'Missing.md';
+  await assert.rejects(api.mwbOpenHandoutExportIndex(app,file,snapshot),/无法定位分章导出入口/);
 });
