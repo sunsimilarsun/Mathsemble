@@ -5,11 +5,14 @@
 module.exports = function createAssemblyView({ItemView, Notice, Component, core, service, renderMarkdown,openBlueprint,openFamily,openSimilarity,
   usageService,openUsage,openLibrary,openPresentation,previewHtmlOnly=false,mobile=false}) {
   const VIEW_TYPE = 'mathsemble-assembly';
-  const categories = {knowledge:'知识点',method:'方法',question:'题库'};
+  // The three quick libraries are views over the question mount, never new
+  // plan kinds. Keep the actual type in filters for search, draw and recheck.
+  const libraries = {concept_discrimination:'辨析库',condition_conversion:'转化库',thought:'思考库'};
+  const categories = {knowledge:'知识点',method:'方法',question:'题库',...libraries};
   const roles = ['例题', '变式', '训练'];
   const calloutTypes = ['solution','scaffold','thinking','method','conclusion','attention','definition','theorem','success'];
   const typeNames = core.questionTypeLabels;
-  const questionOnlyKeys = new Set(['teachingStage','section','questionType','familyId','familyState']);
+  const questionOnlyKeys = new Set(['teachingStage','section','questionType','examType','familyId','familyState']);
   const advancedKeys = ['difficulty','role','method','source'];
   const familyStates = new Map([['classified','已归族'],['unclassified','未归族'],['invalid','字段异常']]);
   const labelOf = value => String(value ?? '').replace(/^\[\[|\]\]$/g, '').split('|').at(-1);
@@ -69,7 +72,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     getDisplayText() { return this.plan?.title || '选材与编排'; }
     getIcon() { return 'layers'; }
     getState() {
-      return {plan:this.plan,planPath:this.planPath,dirty:this.dirty,filters:this.filters,contentCategory:this.contentCategory(),usageFilter:this.usageFilter,workspaceMode:this.workspaceMode};
+      return {plan:this.plan,planPath:this.planPath,dirty:this.dirty,filters:this.filters,contentCategory:this.activeLibrary(),usageFilter:this.usageFilter,workspaceMode:this.workspaceMode};
     }
     async setState(state, result) {
       if (state?.plan) {
@@ -87,11 +90,14 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
             const previousSubject=this.filters.subject;
             this.filters={kind:state.filters.kind==='knowledge'?'knowledge':'question',query:''};
             this.documentCategory=state.contentCategory==='method'?'method':'knowledge';
+            if(core.EXAM_TYPES.includes(state.filters.examType)) this.filters.examType=state.filters.examType;
             this.setTeachingStages(state.filters.teachingStage);
             for (const key of ['query','knowledge','subject','chapter','section','questionType','difficulty','tier','role','method','source']) {
               if (typeof state.filters[key] === 'string') this.filters[key] = state.filters[key];
             }
             if(this.filters.subject===undefined && previousSubject!==undefined)this.filters.subject=previousSubject;
+            this.cardLibrary=this.filters.kind==='question' && Object.hasOwn(libraries,state.contentCategory) ? state.contentCategory : '';
+            if(this.cardLibrary)this.filters.questionType=this.cardLibrary;
             const {familyId,familyState} = state.filters;
             if (typeof familyId==='string' && familyId.trim()) this.filters.familyId=familyId.trim();
             if (typeof familyState==='string' && familyState && familyState!=='all' &&
@@ -929,15 +935,29 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     contentCategory() {
       return this.filters.kind==='knowledge'?(this.documentCategory||'knowledge'):'question';
     }
+    activeLibrary() {
+      return this.cardLibrary || this.contentCategory();
+    }
     directoryDraftKey() {
       return this.directorySubject()+'/'+this.contentCategory();
     }
     setContentCategory(category) {
-      this.filters.kind=category==='question'?'question':'knowledge';
+      const library=Object.hasOwn(libraries,category)?category:'';
+      if (library) {
+        // Keep the teaching topic. Sections, families and question-specific
+        // constraints in the main bank often do not exist on the short cards.
+        const {subject,chapter,query}=this.filters;
+        this.filters={kind:'question',subject,query:query||'',questionType:library};
+        if(chapter)this.filters.chapter=chapter;
+      } else {
+        if(this.cardLibrary)delete this.filters.questionType;
+        this.filters.kind=category==='question'?'question':'knowledge';
+      }
+      this.cardLibrary=library;
       this.documentCategory=category==='method'?'method':'knowledge';
     }
     switchContentCategory(category) {
-      if(this.contentCategory()===category)return;
+      if(this.activeLibrary()===category)return;
       this.resetSearchInput();
       this.setContentCategory(category);
       this.limit=100;
@@ -1005,6 +1025,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       for(const [category,label] of Object.entries(categories)){
         const button=this.button(this.tabs,label,()=>this.switchContentCategory(category));
         button.dataset.kind=category;
+        if(Object.hasOwn(libraries,category))button.title='只看'+typeNames[category]+'题卡，沿用题库目录';
+        if(category==='question')button.title='全部题卡，含辨析、转化和思考';
       }
       const config = this.el('details',categoryField,'mwb-assembly-config');
       this.configDetails=config;
@@ -1033,7 +1055,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.el('summary',this.advancedFilters,'','更多筛选');
       const advanced=this.el('div',this.advancedFilters,'mwb-assembly-filter-grid');
       this.renderStageFilter(basics);
-      const specs = [['chapter','章节'],['section','小节'],['knowledge','知识点'],['questionType','题型'],['tier','教学分层'],['familyId','题族'],['difficulty','难度'],['role','题目角色'],['method','方法'],['source','来源']];
+      const specs = [['chapter','章节'],['section','小节'],['knowledge','知识点'],['questionType','题型'],['examType','考试类型'],['tier','教学分层'],['familyId','题族'],['difficulty','难度'],['role','题目角色'],['method','方法'],['source','来源']];
       for (const [key,label] of specs) {
         const container=advancedKeys.includes(key)?advanced:basics;
         const select=['knowledge','familyId'].includes(key)?this.searchableFilter(container,key,label):this.field(container,label,'select');
@@ -1068,8 +1090,10 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           resolveKnowledge:core.createKnowledgeFilterResolver(this.index.items)};
       }
       const subject=this.filters.subject || '';
-      if (this.catalog.subjects.has(subject)) return this.catalog.subjects.get(subject);
-      const items=subject?core.filterItems(this.index,{subject}):this.index.items;
+      const scopeKey=JSON.stringify([subject,this.cardLibrary||'']);
+      if (this.catalog.subjects.has(scopeKey)) return this.catalog.subjects.get(scopeKey);
+      let items=subject?core.filterItems(this.index,{subject}):this.index.items;
+      if(this.cardLibrary)items=items.filter(item=>item.kind!=='question'||item.questionType===this.cardLibrary);
       const chapters={question:new Map(),knowledge:new Map()};
       const legacyChapters={question:new Map(),knowledge:new Map()};
       const nodes=new Map(),methodNotes=[],nodeOrder=new Map(),familyCounts=new Map();
@@ -1095,10 +1119,10 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           for (const f of core.relatedFamilies(item)) familyCounts.set(f,(familyCounts.get(f)||0)+1);
         }
         if (category==='method') continue;
-        const key=core.itemChapterKey(item);
-        if (!key) continue;
-        const raw=core.itemChapterRaw(item);
-        const destinations=(core.itemChapterKeys?.(item) || [key]).map(chapter=>{
+        const keys=core.itemChapterKeys(item);
+        if (!keys.length) continue;
+        const key=core.itemChapterKey(item),raw=core.itemChapterRaw(item);
+        const destinations=keys.map(chapter=>{
           const entry=scope(chapters[item.kind],chapter);
           entry.highSchoolOnly=entry.highSchoolOnly!==false && item.subject==='高中数学';
           return entry;
@@ -1124,6 +1148,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           for (const nodeKey of nodeKeys) destination.nodeKeys.add(nodeKey);
         }
       }
+      options.question.examType=new Set(core.EXAM_TYPES);
       // Most notes live directly under a chapter. A question's resolved links
       // place those notes in a section when the note has no explicit section.
       for (const maps of [chapters,legacyChapters]) {
@@ -1144,7 +1169,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       // selectable values and nodes is scoped to the active subject.
       const catalog={items,chapters,legacyChapters,nodes,methodNotes,nodeOrder,familyCounts,options,empty:new Map(),knowledgeChoices:new WeakMap(),
         resolveKnowledge:this.catalog.resolveKnowledge,selectOptions:this.catalog.selectOptions};
-      this.catalog.subjects.set(subject,catalog);
+      this.catalog.subjects.set(scopeKey,catalog);
       return catalog;
     }
     knowledgeChoices(catalog,rawValues) {
@@ -1185,6 +1210,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       return labels;
     }
     filterApplies(key) {
+      if (this.cardLibrary && key==='questionType')return false;
       if (this.filters.kind!=='knowledge') return true;
       if (key==='chapter') return this.contentCategory()==='knowledge' && this.filterCatalog().chapters.knowledge.size>0;
       if (key==='section') return this.contentCategory()==='knowledge' && !!this.selectedChapter(this.filterCatalog(),'knowledge')?.children.size;
@@ -1265,6 +1291,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       const current=options[this.contentCategory()];
       for (const key of ['questionType','tier',...advancedKeys]) {
         // The knowledge tab can temporarily hide filters kept for the question tab.
+        if(this.cardLibrary && key==='questionType')continue;
         const values=current[key].size?current[key]:options.question[key];
         if (filters[key] && !values.has(filters[key])) delete filters[key];
       }
@@ -1328,7 +1355,8 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           if (extra) sorted.push(extra);
           const knowledgeLabels=key==='knowledge'?this.knowledgeOptionLabels(sorted,nodes):null;
           select.replaceChildren();this.el('option',select,'',prompt).value='';
-          for (const value of sorted.sort(key==='chapter'?(a,b)=>sortLabels(core.chapterLabel(a),core.chapterLabel(b)):sortLabels)) {
+          if (key!=='examType') sorted.sort(key==='chapter'?(a,b)=>sortLabels(core.chapterLabel(a),core.chapterLabel(b)):sortLabels);
+          for (const value of sorted) {
             const label=knowledgeLabels?knowledgeLabels.get(value):key==='questionType'?typeNames[value]||value:key==='chapter' && chapters.get(value)?.highSchoolOnly?core.chapterDisplayLabel(value):labelOf(value);
             const option=this.el('option',select,'',label);option.value=value;
             if(key==='knowledge'){
@@ -1346,6 +1374,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     usageContext() { return {classId:this.usageFilter.classId.trim(),courseId:this.usageFilter.courseId.trim()}; }
     clearBrowseFilters() {
       this.filters={kind:this.filters.kind,query:'',subject:this.filters.subject};
+      if(this.cardLibrary)this.filters.questionType=this.cardLibrary;
       this.limit=100;
       this.resetUsageFilter();
       this.resetSearchInput();
@@ -1580,7 +1609,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     }
     renderActiveFilters() {
       if(!this.activeFilters)return;this.activeFilters.replaceChildren();
-      const labels={query:'搜索',teachingStage:'教学阶段',chapter:'章节',section:'小节',questionType:'题型',difficulty:'难度',tier:'教学分层',role:'题目角色',knowledge:'知识点',method:'方法',source:'来源',familyId:'题族'};
+      const labels={query:'搜索',teachingStage:'教学阶段',chapter:'章节',section:'小节',questionType:'题型',examType:'考试类型',difficulty:'难度',tier:'教学分层',role:'题目角色',knowledge:'知识点',method:'方法',source:'来源',familyId:'题族'};
       for(const [key,label] of Object.entries(labels)){
         if (!this.filterApplies(key)) continue;
         const value=String(this.browseFilterValue(key) || (key==='familyId' && this.filters.familyState) || '');if(!value)continue;
@@ -1611,6 +1640,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       if(this.closed)return;
       if(this.contentCategory()!=='question'){this.setContentCategory('question');this.syncSubjectControls();}
       const subject=this.filters.subject;
+      this.cardLibrary='';
       this.filters={...filters};if(subject!==undefined)this.filters.subject=subject;
       this.limit=100;
       this.resetUsageFilter?.();this.clearItemPreview();
@@ -1637,7 +1667,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
     }
     updateTabs() {
       for(const button of this.tabs?.querySelectorAll('button')||[]) {
-        const active=button.dataset.kind===this.contentCategory();button.classList.toggle('is-active',active);button.setAttribute('aria-pressed',String(active));
+        const active=button.dataset.kind===this.activeLibrary();button.classList.toggle('is-active',active);button.setAttribute('aria-pressed',String(active));
       }
     }
     renderResults() {
@@ -1670,7 +1700,9 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         const family=core.familyGroups(this.filterCatalog()).groups.find(value=>value.familyId===this.filters.familyId);
         if(family){const detail=[...Object.entries(family.tiers),...Object.entries(family.roles)].map(([label,count])=>`${label} ${count}`);familySummary=` · 题族共 ${family.count} 题`+(detail.length?'（'+detail.join('、')+'）':'');this.renderFamilyOverview(family,items.length);}
       }
-      if(!items.length){
+      if(!items.length && this.cardLibrary && !this.filterCatalog().options.question.questionType.size){
+        this.emptyState(this.results,'当前学段暂无'+typeNames[this.cardLibrary]+'题卡','可切换学段，或在题库目录中核对已挂载的题卡。');
+      } else if(!items.length){
         const hasContentFilter=Object.entries(filters).some(([key,value])=>!['kind','subject','contentCategory'].includes(key)&&value);
         const filtered=hasContentFilter || (usageService&&this.usageFilter.mode!=='all');
         const empty=this.emptyState(this.results,'没有匹配内容',filtered?'试试减少筛选条件，或更换关键词。':'请核对当前类别挂载的内容目录，再刷新素材。');
@@ -1682,10 +1714,19 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.updateSelectedRows();
       this.restoreWorkspaceAnchor('library');
     }
+    renderExamSources(parent,item) {
+      for (const source of item.examSources || []) {
+        const label=core.examCitation(source);
+        const parts=[label.includes(source.exam_type)?'':source.exam_type,label,
+          source.original_score?'原卷 '+source.original_score+' 分':''];
+        const line=this.el('div',parent,'mwb-exam-origin',parts.filter(Boolean).join(' · '));
+        if (source.paper_id) line.title=source.paper_id;
+      }
+    }
     appendResultPage(items,previews,start,familySummary) {
       const end=Math.min(items.length,this.limit);
       const unit={question:'道题',knowledge:'篇知识',method:'篇方法'}[this.contentCategory()];
-      this.resultsSummary.textContent=`找到 ${items.length} ${unit}，显示 ${end} 条`+familySummary;
+      this.resultsSummary.textContent=(this.cardLibrary?libraries[this.cardLibrary]+' · ':'')+`找到 ${items.length} ${unit}，显示 ${end} 条`+familySummary;
       let firstTitle;
       for(const item of items.slice(start,end)) {
         const row=this.el('article',this.results,'mwb-assembly-result');
@@ -1698,6 +1739,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         const info=[item.subject,item.kind==='question'?(typeNames[item.questionType]||item.questionType):'整篇'+noteKindLabel(item),item.difficulty?`难度 ${item.difficulty}`:'',item.tier,(item.roles || [item.role]).join(' / ')].filter(Boolean);
         const badges=this.el('div',row,'mwb-assembly-badges');
         for(const text of info)this.el('span',badges,'mwb-assembly-badge',text);
+        this.renderExamSources(row,item);
         const usage=this.usageStats.get(item.key);
         if(usage?.lastUsed)this.el('span',badges,'mwb-assembly-badge','本班／课程上次使用 '+new Date(usage.lastUsed).toLocaleDateString());
         const related=this.relatedKnowledge(item);
@@ -1806,6 +1848,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
         };
         const preview=this.button(row,`${position+1}. ${item.title}`,open,'mwb-assembly-result-title');
         preview.title=item.title+'\n'+item.path+'\n点击查看完整内容';
+        this.renderExamSources(row,item);
         this.el('div',row,'mwb-assembly-muted',[typeNames[item.questionType]||item.questionType,item.tier,item.difficulty?`难度 ${item.difficulty}`:''].filter(Boolean).join(' · '));
         this.addInlinePreview(previews,row,item);
         const footer=this.el('div',row,'mwb-assembly-card-footer');
@@ -1914,6 +1957,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
       this.button(controls,'收起预览',()=>this.clearItemPreview(undefined,true),'mwb-assembly-preview-back');
       this.button(controls,item.kind==='knowledge'?'整篇加入':'加入编排',()=>this.add(item),'mwb-assembly-preview-add');
       this.button(controls,'打开原文',()=>service.openSource(item.path));
+      this.renderExamSources(this.preview,item);
       this.el('p',this.preview,'mwb-assembly-result-path',item.path);
       this.updateSelectedRows();
       const related=this.relatedKnowledge(item);
@@ -2513,6 +2557,7 @@ module.exports = function createAssemblyView({ItemView, Notice, Component, core,
           const message={changed:'源文已变化。可打开原文核对，再点击“接受来源更新”。',missing:'找不到源文件，请恢复来源并刷新素材，或移除此项。',conflict:'来源身份冲突，请修正后刷新素材。', 'fragment-missing':'稳定片段已缺失；请恢复锚点或切回整题／整篇。','fragment-invalid':'来源片段契约有误，请打开原文核对。'}[status];
           if(message)this.el('p',row,'mwb-assembly-error',message);
           if(status==='ok'&&item){
+            this.renderExamSources(row,item);
             let previewItem=item;
             if(entry.fragmentRef){
               try{previewItem={...item,markdown:core.resolveFragment(item,entry.fragmentRef).markdown};}

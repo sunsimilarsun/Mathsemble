@@ -384,14 +384,15 @@ test('settings reject traversal and non-folders, preserving unrelated plugin dat
   assert.equal(f.writes.length,0);
 });
 
-test('concurrent embedded-card and assembly preferences survive each other and preserve other settings',async()=>{
+test('concurrent numbering, embedded-card and assembly preferences preserve each other and other settings',async()=>{
   const f=fixture({'题库/题.md':q(),'知识/集合.md':k()},{unrelated:{keep:true}});
   const prefs={showTitle:false,metaSelections:{reading:['source'],student:[],teacher:['difficulty']}};
-  await Promise.all([f.service.saveSettings(roots),f.service.saveEmbeddedCardDisplay(prefs)]);
-  assert.deepEqual(f.getStored(),{unrelated:{keep:true},assemblySettings:unboundSettings,embeddedCardDisplay:prefs});
+  await Promise.all([f.service.saveSettings(roots),f.service.saveShowQuestionNumbers(false),f.service.saveEmbeddedCardDisplay(prefs)]);
+  assert.deepEqual(f.getStored(),{unrelated:{keep:true},assemblySettings:unboundSettings,showQuestionNumbers:false,embeddedCardDisplay:prefs});
   const changed={...prefs,showFilename:false};
-  await Promise.all([f.service.saveEmbeddedCardDisplay(changed),f.service.saveSettings({...roots,recursive:false})]);
-  assert.deepEqual(f.getStored(),{unrelated:{keep:true},assemblySettings:{...unboundSettings,recursive:false},embeddedCardDisplay:changed});
+  await Promise.all([f.service.saveEmbeddedCardDisplay(changed),f.service.saveSettings({...roots,recursive:false}),f.service.saveShowQuestionNumbers(true)]);
+  assert.throws(()=>f.service.saveShowQuestionNumbers('false'),/布尔值/);
+  assert.deepEqual(f.getStored(),{unrelated:{keep:true},assemblySettings:{...unboundSettings,recursive:false},showQuestionNumbers:true,embeddedCardDisplay:changed});
   assert.deepEqual(f.writes,[]);
 });
 
@@ -582,7 +583,7 @@ test('v1-v4 stored plans keep private card and occurrence metadata while all mat
       for(const privateText of ['原卡标题','私人题目来源','首行原题名','首行题标','方案内标题','变式','6.5 分'])assert(!output.includes(privateText));
       assert(output.includes('完整知识正文'));
     }
-    assert(f.nodes.get(reference).content.includes('![[题库/题.md]]'));
+    assert(f.nodes.get(reference).content.includes('!![[题库/题.md]]'));
     assert(preview.markdown.includes('>1.</span>\n\n函数题干 ?{1}。'));
     if(version===4)assert.equal(preview.sourceMap.find(row=>row.kind==='question').score,6.5);
     assert.equal(before,JSON.stringify(loaded));assert.equal(f.nodes.get(path).content,json);assert.equal(f.nodes.get('题库/题.md').content,originalCard);
@@ -721,11 +722,14 @@ test('default Markdown export links whole questions, while the expanded copy and
   const first=await f.service.exportMarkdown(f.plan,f.index),second=await f.service.exportMarkdown(f.plan,f.index);
   assert.notEqual(first,second);assert.match(first,/^Mathsemble\/讲义\/.*\.md$/);
   assert.match(f.nodes.get(first).content,/完整知识正文/);
-  assert.match(f.nodes.get(first).content,/^!\[\[题库\/题\.md\]\]$/m);
+  assert.match(f.nodes.get(first).content,/^!!\[\[题库\/题\.md\]\]$/m);
+  assert.doesNotMatch(f.nodes.get(first).content,/<!-- 题目 -->|^!!\[\]$|mwb-auto-question-number/m);
   assert(!f.nodes.get(first).content.includes('最小值'));
   const expanded=await f.service.exportMarkdown(f.plan,f.index,{questionFormat:'expanded'});
   assert.match(f.nodes.get(expanded).content,/函数最小值为 \?\{1\}/);
-  assert(!f.nodes.get(expanded).content.includes('![[题库/题.md]]'));
+  assert.match(f.nodes.get(expanded).content,/^!!\[\]$/m);
+  assert.doesNotMatch(f.nodes.get(expanded).content,/mwb-auto-question-number/);
+  assert(!f.nodes.get(expanded).content.includes('!![[题库/题.md]]'));
   assert.match((await f.service.compile(f.plan,f.index)).markdown,/函数最小值为 \?\{1\}/);
   for(const [path,content]of before)assert.equal(f.nodes.get(path).content,content);
   assert(f.writes.every(([,path])=>path.startsWith('Mathsemble')));
@@ -736,7 +740,7 @@ test('saving a whole-card link does not resolve nested note embeds or copy broke
   const f=await prepared({'题库/外层.md':q('Q2','嵌套整题\n\n![[题库/题]]\n\n![旧配图](未捕获.png)')});
   const plan=core.addItem(core.createPlan('嵌入示例'),f.index.items.find(item=>item.id==='Q2'));
   const path=await f.service.exportMarkdown(plan,f.index);
-  assert.deepEqual(f.nodes.get(path).content.split('\n').filter(l=>l.startsWith('!')),['![[题库/外层.md]]']);
+  assert.deepEqual(f.nodes.get(path).content.split('\n').filter(l=>l.startsWith('!')),['!![[题库/外层.md]]']);
   assert(!f.nodes.get(path).content.includes('嵌套整题'));
   await assert.rejects(f.service.exportMarkdown(plan,f.index,{questionFormat:'expanded'}),/暂不支持嵌入 Markdown/);
 });

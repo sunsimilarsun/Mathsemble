@@ -60,8 +60,6 @@ function diagnoseParents(items,ids,issues) {
     const parent=matches[0];
     if (parent.kind!=='question') {item.parentRef.status='non-question';issue('parent-non-question','显式母题 ID 指向知识笔记',{parentId:item.parentId,parentPath:parent.path});continue;}
     item.parentRef={id:item.parentId,status:'resolved',parentKey:parent.key};next.set(item,parent);
-    if (item.familyId && parent.familyId && item.familyId!==parent.familyId)
-      issue('parent-cross-family','显式母题与本题声明了不同题族，请核对原文',{parentId:item.parentId,parentPath:parent.path});
   }
   // Each explicit relation has at most one target; iterative walks avoid a
   // recursion limit on a long imported parent chain. A cycle is reported once.
@@ -357,7 +355,10 @@ function chapterKey(raw, context={}) {
   if (courseBanks.has(folder) && /^高中同步讲义 M55(?:\s|$)/.test(metadata.source || '')) return '17';
   if (bank==='高中题库' && folder==='第15章概率' && /^15\.04 /.test(directory)) return '17';
   if (teachingChapters.has(physical)) {
-    if (!courseBanks.has(folder) || originalPath(path)!==path || !courseDirectories.has(physical)) return teachingChapters.get(physical);
+    // New workbook cards use the current teaching chapter. Historical M-series
+    // cards still require the lesson-based remapping below.
+    if (!courseBanks.has(folder) || originalPath(path)!==path || !courseDirectories.has(physical) ||
+        (metadata.question_type==='condition_conversion' && /《条件转化练习册》/.test(metadata.source||''))) return teachingChapters.get(physical);
   }
   if (physical==='跨章 06A／06B' || physical==='跨章 03／04') return physical;
   const legacy=legacyChapterKey(raw,context);
@@ -451,7 +452,7 @@ function itemChapterKeys(item) {
   const path=teachingFolders(item.path);
   const fromPaper=path[0]==='高中题库' && path[1]==='高考核心10卷'
     ? chapterData.examChapters[item.id] : undefined;
-  return fromPaper?.length ? fromPaper : [itemChapterKey(item)].filter(Boolean);
+  return Array.isArray(fromPaper) && fromPaper.length ? fromPaper : [itemChapterKey(item)].filter(Boolean);
 }
 
 // A former full folder name can cover several current chapters. An old
@@ -465,8 +466,9 @@ function filterChapterCatalog(items, subject) {
     for (const item of items) {
       if (subject && (item.subject !== subject || item.outsideSubjectRoots)) continue;
       const key = itemChapterKey(item), raw = itemChapterRaw(item);
-      if (!key) continue;
+      // Registered exam chapters do not require a chapter folder or alias.
       for (const chapter of itemChapterKeys(item)) keys.add(chapter);
+      if (!key) continue;
       // A partial scan may see just one lesson of a known split directory.
       // Its historical label must keep selecting the original folder.
       if (splitCourseDirectories.has(raw) && (!item.subject || item.subject === '高中数学')) {
@@ -517,6 +519,37 @@ function questionScope(path, metadata, questionRoots) {
     text(metadata.section_id) || (folderLabel(chapterFolder) && folderLabel(sectionFolder));
   const teachingStages = normalizeTeachingStages(metadata.教学阶段);
   return {chapter, section, teachingStages, stageTierContexts:normalizeStageTierContexts(metadata, teachingStages)};
+}
+
+// A typed row is an assertion that the question appeared on that exam.
+// Never promote a free-text citation, a course stage, a path or a paper ID.
+const EXAM_TYPES = Object.freeze(['期末考试','高考真题']);
+function normalizeExamSources(metadata) {
+  const result=[],seen=new Set();
+  if (!Array.isArray(metadata?.exam_sources)) return result;
+  for (const row of metadata.exam_sources) {
+    if (!row || typeof row!=='object' || Array.isArray(row) ||
+        !EXAM_TYPES.includes(row.exam_type) || (Object.hasOwn(row,'relation') && row.relation!=='原题')) continue;
+    const source={exam_type:row.exam_type};
+    for (const key of ['title','paper_id','region','school']) {
+      const value=text(row[key]);
+      if (value) source[key]=value;
+    }
+    if ((typeof row.year==='string'||typeof row.year==='number') && /^[1-9]\d{3}$/.test(row.year)) source.year=Number(row.year);
+    if (Number.isSafeInteger(row.question_number) && row.question_number>0) source.question_number=row.question_number;
+    if (Number.isFinite(row.original_score) && row.original_score>0) source.original_score=row.original_score;
+    const signature=JSON.stringify(source);
+    if (!seen.has(signature)) { seen.add(signature); result.push(source); }
+  }
+  return result;
+}
+
+// The paper title normally already identifies the year, school or national
+// variant. Only compose missing labels. Scores and internal IDs stay private.
+function examCitation(source) {
+  const title=source.title || [source.region,source.school].filter(Boolean).join('') || source.exam_type;
+  const year=source.year && !title.includes(String(source.year)) ? source.year+'年' : '';
+  return year+title+(source.question_number?' 第'+source.question_number+'题':'');
 }
 
 function buildIndex(records, {questionRoots = [],subjectRoots = {},recursive = true} = {}) {
@@ -577,6 +610,7 @@ function buildIndex(records, {questionRoots = [],subjectRoots = {},recursive = t
       tiers, tier:tiers.join(' / '), role:normalizeRole(metadata.role || metadata.teaching_role),
       roles:[...new Set([...list(metadata.roles),...list(metadata.role || metadata.teaching_role)].map(normalizeRole))],
       methods:labels(metadata.methods ?? (contentCategory==='method'?metadata.方法:null)),
+      examSources:kind==='question'?normalizeExamSources(metadata):[],
       source:text(metadata.source), fingerprint:fingerprint(record.markdown)};
     // Keep the original subject available for links and the full library. Once
     // a subject has explicit roots, unbound notes belong only to the legacy view.
@@ -644,6 +678,7 @@ function filterItems(index, filters = {}) {
   const categories = foldedOptions(filters.contentCategory ?? (filters.kind==='knowledge'?'knowledge':null));
   const types = foldedOptions(filters.questionType), difficulty = foldedOptions(filters.difficulty);
   const tiers = foldedOptions(filters.tier), roles = foldedOptions(filters.role);
+  const examTypes = new Set(options(filters.examType));
   const sources = options(filters.source).map(fold);
   const keywords = fold(filters.query).split(/\s+/).filter(Boolean);
   const matchesKnowledge = knowledgeFilter(items, options(filters.knowledge));
@@ -684,6 +719,7 @@ function filterItems(index, filters = {}) {
       (types.size && !types.has(fold(item.questionType))) || (difficulty.size && !difficulty.has(fold(item.difficulty))) ||
       (!contextual && tiers.size && !item.tiers.some(tier => tiers.has(fold(tier)))) || (roles.size && !item.roles.some(role => roles.has(fold(role)))) ||
       (methodTargets.size && !item.methods.some(value => methodTargets.has(fold(parseKnowledgeRef(value).target))))) return false;
+    if (examTypes.size && !item.examSources?.some(source=>examTypes.has(source.exam_type))) return false;
     if (sources.length && !sources.some(value => fold(item.source).includes(value))) return false;
     if (matchesKnowledge && !matchesKnowledge(item)) return false;
     if (keywords.length) {
@@ -981,5 +1017,6 @@ module.exports={questionTypeLabels,chapterLabel,chapterDisplayLabel,chapterOrder
   resolvePlan,validatePlan,defaultCourse,defaultOutputSettings,validateCourse,validateOutputSettings,
   MATH_SUBJECTS,TEACHING_STAGES,normalizeTeachingStages,normalizeRole,normalizeFamilyMetadata,familyGroups,relatedFamilies,parseKnowledgeRef,createKnowledgeFilterResolver,fingerprint,
   splitFrontmatter:fragments.splitFrontmatter,
+  EXAM_TYPES,normalizeExamSources,examCitation,
   validateScore:fragments.validateScore,validateFragmentRef:fragments.validateFragmentRef,
   listFragments:fragments.listFragments,resolveFragment:fragments.resolveFragment};

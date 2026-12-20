@@ -196,7 +196,7 @@ test('whole question references keep a single exact link even with source and cu
   data.plan.entries[2].title='变式（口答）';data.plan.entries[2].score=3;
   const options={questionFormat:'reference',resolveLink:async path=>({path,extension:'md'})};
   const linked=await compileMarkdown(data.plan,data.resolved,options);
-  assert.deepEqual(linked.split('\n').filter(l=>l.startsWith('![[')),data.resolved.map(r=>'![['+r.item.path+']]'));
+  assert.deepEqual(linked.split('\n').filter(l=>l.startsWith('!![[')),data.resolved.map(r=>'!![['+r.item.path+']]'));
   assert.deepEqual(linked.split('\n').filter(l=>l.startsWith('##### ')),[]);
   for (const inside of ['私有步骤','例 A','第二题','第三题','mwb-auto-question-number']) assert(!linked.includes(inside));
   const fixed=await compileMarkdown(data.plan,data.resolved);
@@ -212,7 +212,7 @@ test('non Wiki-safe note paths use an encoded Markdown reference and reject an a
     assert.equal(target,'../'+path);assert.equal(from,'讲义/本节.md');return {path,extension:'md'};
   }};
   const text=await compileMarkdown(data.plan,data.resolved,options);
-  const url=/^!\[\]\(([^)]+)\)$/m.exec(text)[1];
+  const url=/^!!\[\]\(([^)]+)\)$/m.exec(text)[1];
   assert.equal(decodeURIComponent(url),'../'+path);assert(!url.includes('#'));assert(url.includes('%2525'));
   await assert.rejects(compileMarkdown(data.plan,data.resolved,{...options,resolveLink:async()=>({path:'同名.md'})}),/准确引用/);
 });
@@ -252,7 +252,7 @@ test('leading hidden comments do not turn source titles into visible headings wh
     const body=comment+'\n\n# 原卡标题\n\n'+comment+'\n\n##### 变式1 计算公式 $S=ab$ 的整理\n\n正文。\n\n'+
       '<!-- 一个标签 --> 同行仍然可见。\n\n`%%字面量%%`\n\n> [!answer]-\n> 原答案';
     const fixed=await run([{path,markdown:body}]);
-    const linked=await expandHandoutEmbeds('![['+path+']]','讲义/测试.md',{
+    const linked=await expandHandoutEmbeds('!![['+path+']]','讲义/测试.md',{
       resolveLink:async()=>note,readFile:async()=>body,isQuestionNote:()=>true
     });
     for(const rendered of [linked.markdown,fixed]){
@@ -262,13 +262,12 @@ test('leading hidden comments do not turn source titles into visible headings wh
   }
 });
 
-test('a historical question number can touch a parenthesized card source or an actual subquestion',async()=>{
+test('historical headings retain the original number, source and subquestion verbatim',async()=>{
   const {expandHandoutEmbeds}=require('../src/handout-embeds.cjs');
   const labels=['例 1（椭圆调和点列 · 深圳中学期中第 14 题）','变式2-1(深圳卷)','练习3【基础】','第4题[来源]','例5［拓展］','例6（1）求定义域'];
   const source=labels.map(label=>'##### '+label+'\n\n已知椭圆').join('\n\n');
   const {markdown}=await expandHandoutEmbeds(source,'讲义/定比点差法.md',{});
-  const expected=labels.map((_,i)=>numberedQuestionHeading(i+1)+'\n\n'+(i===5?'（1）求定义域\n\n':'')+'已知椭圆').join('\n\n');
-  assert.equal(markdown,expected);
+  assert.equal(markdown,source);
 });
 
 test('original exam points before a stem are omitted, while points in the problem, subquestion and solution are preserved',async()=>{
@@ -285,7 +284,7 @@ test('original exam points before a stem are omitted, while points in the proble
   ]) {
     const markdown='##### 【NCEE-Q19】\n\n'+first+'\n\n'+later;
     const fixed=await run([{path,markdown}]);
-    const linked=await expandHandoutEmbeds('![['+path+']]','讲义/测试.md',{
+    const linked=await expandHandoutEmbeds('!![['+path+']]','讲义/测试.md',{
       resolveLink:async()=>note,readFile:async()=>markdown,isQuestionNote:()=>true
     });
     for(const output of [fixed,linked.markdown]) assert(output.split(numberedQuestionHeading(1))[1].trimStart().startsWith(expected+'\n\n'+later),first);
@@ -302,7 +301,7 @@ test('moving saved scored questions renumbers both without showing either score'
   const fixed=await compileMarkdown(data.plan,data.resolved);
   const linked=await compileMarkdown(data.plan,data.resolved,{questionFormat:'reference',resolveLink});
   for(const output of [fixed,linked]) assert(!/（(?:4\.5|0) 分）/.test(output));
-  const blocks=linked.split(/(?=^!\[\[)/m);
+  const blocks=linked.split(/(?=^!!\[\[)/m);
   assert.equal(blocks.length,3);
   const reordered=[blocks[0],blocks[2].trimEnd(),blocks[1]].join('\n\n');
   const result=await expandHandoutEmbeds(reordered,'成品/换序.md',{
@@ -331,11 +330,15 @@ test('reopening a mixed reference handout preserves inline numbering, selected f
   const rows=core.resolvePlan(plan,index).entries,resolveLink=async path=>byPath.get(path);
   const fixed=await compileMarkdown(plan,rows);
   const linked=await compileMarkdown(plan,rows,{questionFormat:'reference',resolveLink});
-  assert.deepEqual(linked.split('\n').filter(l=>l.startsWith('![[')),['![[库/甲.md]]','![[库/丙.md]]']);
-  const reopened=(await expandHandoutEmbeds(linked,'成品/本节.md',{
+  assert.deepEqual(linked.split('\n').filter(l=>l.startsWith('!![[')),['!![[库/甲.md]]','!![[库/丙.md]]']);
+  const expanded=await compileMarkdown(plan,rows,{questionFormat:'expanded',resolveLink});
+  assert.equal(linked.match(/^!!\[\]$/gm)?.length,1);
+  assert.equal(expanded.match(/^!!\[\]$/gm)?.length,3);
+  assert(!linked.includes('mwb-auto-question-number')&&!expanded.includes('mwb-auto-question-number'));
+  const reopen=async md=>(await expandHandoutEmbeds(md,'成品/本节.md',{
     resolveLink,readFile:async note=>note.markdown,isQuestionNote:()=>true
   })).markdown;
-  for (const output of [fixed,reopened]) {
+  for (const output of [fixed,await reopen(linked),await reopen(expanded)]) {
     const labels=output.split('\n').filter(l=>l.startsWith('##### '));
     assert.deepEqual(labels,[numberedQuestionHeading(1),numberedQuestionHeading(2),numberedQuestionHeading(3)]);
     assert(!output.includes('小测'));

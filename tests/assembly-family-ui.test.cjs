@@ -169,6 +169,97 @@ async function browserCases(sources) {
   const navigationSnapshot=f=>({plan:clone(f.realView.plan),writes:[...f.writes],sources:[...f.nodes.values()].filter(node=>node.extension==='md').map(node=>[node.path,node.content])});
   const assertNoNavigationWrite=(f,before)=>eq(navigationSnapshot(f),before,'family navigation changed the plan or source notes');
 
+  await check('three quick libraries share the question mount, retain scope and add ordinary question entries',async()=>{
+    const f=await fixture({open:false});
+    const cases=[['辨析库','concept_discrimination','P'],['转化库','condition_conversion','T'],['思考库','thought','S']];
+    for(const [,type,id] of cases)f.file('题库/'+id+'.md',question(id,{type}));
+    const view=await openNavigationView(f),paths=()=>questionCards(view).map(card=>card.dataset.sourcePath).sort();
+    const pick=async label=>{button(view.tabs,label).click();await pause();eq([...view.tabs.querySelectorAll('[aria-pressed=true]')].map(b=>b.textContent),[label],'active category');};
+    const root=view.categoryRootsInput.value;
+    await pick('题库');eq(paths().length,7,'all original and special cards');
+    change(view.filterSelects.questionType,'choice');
+    for(const [label,type,id] of cases){
+      await pick(label);
+      eq(view.categoryRootsInput.value,root,'special library created a mount');
+      ok(!view.selection&&view.filterSelects.questionType.parentElement.hidden,'stale candidates or unlocked question type');
+      eq(paths(),['题库/'+id+'.md'],'scope after switch');
+      view.clearBrowseFilters();
+      eq(view.browseFilters().questionType,type,'clear must preserve scope');
+      eq(view.getState().contentCategory,type,'category missing from workspace');
+      view.selectionCount='1';view.drawSelection();
+      eq(view.selection?.items.map(item=>item.id),[id],'selection outside scope');
+    }
+    const saved=clone(view.getState());
+    await pick('知识点');await pick('题库');eq(paths().length,7,'forced type leaked back');
+    await view.setState(saved,{});await pause();
+    eq(view.activeLibrary(),'thought','workspace scope lost');
+    eq(paths(),['题库/S.md'],'workspace results lost');
+    view.switchSubject('初中数学');eq(paths(),[],'empty library leaked other items');
+    eq(view.filters.questionType,'thought','empty scope reset');
+    view.switchSubject('高中数学');
+    for(const [label,,id] of cases){
+      await pick(label);
+      questionCards(view)[0].querySelector('.mwb-assembly-add').click();await pause();
+      ok(view.plan.entries.some(e=>e.sourceId===id&&e.kind==='question'),'wrong entry kind for '+id);
+    }
+    await pick('题库');eq(paths().length,7,'regular bank is incomplete');
+    eq(view.plan.entries.filter(e=>['P','T','S'].includes(e.sourceId)).length,3,'switch lost entries');
+    eq(f.writes,[],'selection must not write notes');
+  });
+
+  await check('quick libraries reset stale exam filters and combine exact exam rows with legacy citations',async()=>{
+    const f=await fixture({open:false}),cases=[['辨析库','concept_discrimination','P'],['转化库','condition_conversion','T'],['思考库','thought','S']];
+    const final={exam_type:'期末考试',title:'市统考'},national={exam_type:'高考真题',title:'全国卷'};
+    for(const [,type,prefix] of cases){
+      const put=(suffix,source,exam_sources,chapter='函数')=>{
+        const id=prefix+suffix;
+        f.file('题库/'+id+'.md',question(id,{type,source,exam_sources,chapter,family:'交叉题族'}));
+      };
+      put('1','甲卷',[final,national]);
+      put('2','乙卷',[final]);
+      put('3','甲卷',[national]);
+      put('4','甲卷',[{...final,relation:'改编'}]);
+      put('5','甲卷',[final],'数列');
+    }
+    const view=await openNavigationView(f),before=navigationSnapshot(f);
+    const ids=()=>questionCards(view).map(row=>row.dataset.sourcePath.slice(3,-3)).sort();
+    const select=(key,value)=>{change(view.filterSelects[key],value);eq(view.filterSelects[key].value,value,'missing '+key+' option');};
+    view.switchSubject('高中数学');
+    view.searchInput.value='合成题干';view.commitSearch();
+    select('chapter','函数');select('examType','高考真题');select('source','甲卷');
+    eq(ids(),['P1','P3','S1','S3','T1','T3'],'ordinary bank exam match');
+    for(const [label,type,prefix] of cases){
+      button(view.tabs,label).click();await pause();
+      eq([view.filters.subject,view.filters.chapter,view.filters.query,view.filters.questionType],
+        ['高中数学','函数','合成题干',type],'lost teaching scope on entering '+label);
+      ok(!view.filters.examType&&!view.filters.source&&!view.filterSelects.examType.parentElement.hidden,'stale exam or hidden selector');
+      eq(ids(),['1','2','3','4'].map(n=>prefix+n),'library, chapter or source leaked');
+      select('examType','期末考试');
+      eq(ids(),[prefix+'1',prefix+'2'],'typed exam must include multi-source cards and exclude adaptations');
+      select('source','甲卷');
+      eq(ids(),[prefix+'1'],'legacy text and structured exam must intersect');
+      view.selectionCount='3';view.drawSelection();
+      eq(view.selection?.items.map(item=>item.id),[prefix+'1'],'draw does not match combined filters');
+    }
+    const saved=clone(view.getState());
+    familyButton(view,'题库/S1.md').click();await pause();
+    ok(!view.filters.examType&&!view.filters.source&&view.activeLibrary()==='question'&&ids().length===15,'family navigation retained a hidden predicate');
+    if(typeof view.returnToResults==='function'){
+      button(view.results,'返回上次结果').click();
+      await until(()=>view.activeLibrary()==='thought'&&ids().join()==='S1','Mac family return did not restore the library and both source filters');
+    }
+    button(view.tabs,'知识点').click();await pause();
+    await view.setState(saved,{});await pause();
+    eq([view.activeLibrary(),view.filterSelects.examType.value,view.filterSelects.source.value,ids()],
+      ['thought','期末考试','甲卷',['S1']],'workspace restore lost library or source controls');
+    view.activeFilters.querySelector('[data-filter-key="examType"]').click();await pause();
+    eq(ids(),['S1','S3','S4'],'removing exam chip also removed the citation filter');
+    select('examType','高考真题');view.clearBrowseFilters();
+    eq(ids(),['S1','S2','S3','S4','S5'],'clear should keep only subject and library');
+    ok(!view.filters.examType&&!view.filters.source&&view.filters.questionType==='thought','clear lost library or retained hidden sources');
+    assertNoNavigationWrite(f,before);
+  });
+
   await check('one family selector distinguishes statuses, reserved-looking family IDs and secondary families',async()=>{
     const f=await fixture({open:false});
     f.file('题库/E.md',question('E',{family:null}));

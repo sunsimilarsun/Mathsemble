@@ -13,6 +13,7 @@ const sharedNames = [
   'mwbAssemblyCore', 'mwbAssemblyMarkdown', 'mwbAssemblyService', 'mwbAssemblyView',
   'mwbAssemblyPresentation', 'mwbAssemblyBrowseStore', 'handoutPlan', 'mwbInlineQuestionNumber',
   'mwbDecorateReadingTypedSlots', 'MwbReadingAnswerController', 'isQuestion', 'mwbRegisterHandoutEditorCommand',
+  'mwbRegisterQuestionNumberViews',
   'typographyCss', 'paginatePrintDocument', 'mwbPrintScriptDiagnostic', 'mwbBeforeDeadline',
   'mwbCreateRenderOwner', 'mwbReleaseRenderOwner', 'mwbRenderMarkdown',
   'mwbRenderColumnMath', 'mwbRenderSignalFor', 'mwbRenderDeadlineFor',
@@ -36,6 +37,7 @@ async function sharedModule() {
   // The desktop source contains named modules, including the edition projector.
   // Link their declarations without running the desktop plugin entry or its imports.
   const source = (await readFile(resolve(root, 'src/plugin.js'), 'utf8'))
+    .replaceAll("require('./assembly-markdown.cjs')",'mwbAssemblyMarkdown')
     .replaceAll("require('./assembly-fragments.cjs')",'MWB_ASSEMBLY_FRAGMENTS')
     .replaceAll("require('./assembly-similarity-text.cjs')",'MWB_ASSEMBLY_SIMILARITY_TEXT');
   const statements = parseAst(source).body;

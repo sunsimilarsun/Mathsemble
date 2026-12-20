@@ -51,7 +51,7 @@ function fixture() {
 test('host picker inserts an unambiguous question link in the live buffer with one undoable edit',async () => {
   const f = fixture();
   await f.run();
-  assert.equal(f.getText(),'## 课堂练习\n![[题库/题 A]]\n');
+  assert.equal(f.getText(),'## 课堂练习\n!![[题库/题 A]]\n');
   assert.equal(f.writes.length,1);
 });
 

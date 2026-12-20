@@ -37,10 +37,13 @@ test('installable mobile package in a browser with only the Obsidian module', as
     await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
     group.after(() => new Promise(resolve => server.close(resolve)));
     const rows = await chromium.runChromeDocument(chrome,null,join(dir,'profile-'+manifest.id),{
+      // One browser page runs the entire 30-case installation suite.
+      // Keep the individual DOM, rendering and operation deadlines unchanged.
+      suiteTimeoutMs:125000,
       url:'http://127.0.0.1:' + server.address().port
     });
     for (const row of rows) await group.test(row.name,() => assert.ifError(row.error && Error(row.error)));
-    assert.equal(rows.length,27);
+    assert.equal(rows.length,30);
   }
   await t.test('Android pilot installation',async group=>{
     const out=await buildMobile(join(dir,'pilot'));

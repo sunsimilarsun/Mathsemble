@@ -42,7 +42,7 @@ test('strict H5: fenced and indented code, quotes, comments, HTML and math do no
  const invalid=['```md\n##### 例1\n```','~~~~\n##### 例1\n~~~~','    ##### 例1','> ##### 例1','> [!note]\n> ##### 例1','<!--\n##### 例1\n-->','<pre>\n##### 例1\n</pre>','<div>\n##### 例1\n</div>','$$\n##### 例1\n$$','\\[\n##### 例1\n\\]','---\nname: t\n##### 例1\n---'];
  for(const text of invalid){const p=a.mwbHandoutQuestionPlan(text+'\n\n##### 题2\n真实题干');assert.equal(p.groups.length,1,text);assert.equal(p.groups[0].title,'题2');}
 });
-test('strict H5: H1-H5 and setext close a block, H5 starts the next, and empty bodies are errors',()=>{
+test('strict H5: only H5 with a body protects a block; empty authored headings remain visible',()=>{
  for(let depth=1;depth<=5;depth++){
   const p=a.mwbHandoutQuestionPlan('##### 例1\n题干\n\n'+'#'.repeat(depth)+' 总结\n正文');
   assert.equal(p.groups[0].end,3);
@@ -50,11 +50,20 @@ test('strict H5: H1-H5 and setext close a block, H5 starts the next, and empty b
   if(depth===5)assert.equal(p.groups[1].title,'总结');
  }
  assert.equal(a.mwbHandoutQuestionPlan('##### 例1\n题干\n\n总结\n====\n说明').groups[0].end,3);
- assert.equal(a.mwbHandoutQuestionPlan('##### 例1\n\n##### 例2\n题干').errors.length,1);
- assert.equal(a.mwbHandoutQuestionPlan('##### 例1\n<!--\n备注\n-->').errors.length,1);
+ const adjacent=a.mwbHandoutQuestionPlan('##### 例1\n\n##### 例2\n题干');
+ assert.equal(adjacent.groups.length,1);
+ assert.equal(adjacent.groups[0].ordinal,null);
+ assert.equal(adjacent.groups[0].leaderToken,adjacent.headings[0].token);
+ assert.equal(adjacent.errors.length,0);
+ const comment=a.mwbHandoutQuestionPlan('##### 例1\n<!--\n备注\n-->');
+ assert.equal(comment.groups.length,0);
+ assert.equal(comment.errors.length,0);
+ assert.match(comment.markdown,/ 例1\n<!--/);
  const untitled=a.mwbHandoutQuestionPlan('#####\n正文');
  assert.equal(untitled.groups.length,1);assert.equal(untitled.errors.length,0);
- assert.equal(untitled.warnings[0].code,'empty-block-title');
+ assert.equal(untitled.warnings.length,0);
+ const broken=a.mwbHandoutQuestionPlan('##### <span class="mwb-auto-question-number">1.</span>\n\n');
+ assert.equal(broken.errors[0].code,'empty-block','generated blank question must not escape diagnostics');
 });
 test('strict H5: multiline metadata paragraphs are not Obsidian Setext headings in any edition',()=>{
  const fixture=setextSources.find(f=>f.name==='six-multiline-metadata-blocks');
@@ -105,6 +114,31 @@ test('strict H5: legacy labels/orphan answers warn; repeated labels have distinc
  assert.equal(a.mwbQuestionHeadingEdit('方法总结',1),'##### 方法总结');
  assert.equal(a.mwbQuestionHeadingEdit('```\n例1\n```',2),null);
  assert.equal(a.mwbQuestionHeadingEdit('> 例1',1),null);
+});
+test('strict H5: a quoted card inside a Callout has a parent while a bare nested answer still warns',()=>{
+ const quoted='> ##### 两数相乘\n>\n> 题干\n>\n> > [!answer]- 答案\n> > SECRET';
+ const nested='> [!note] 引用示例\n>\n'+quoted;
+ const inNote=a.mwbHandoutQuestionPlan(nested);
+ assert.equal(inNote.groups.length,0);
+ assert.equal(inNote.warnings.length,0);
+ assert.doesNotMatch(a.handoutPlan(inNote.markdown,'student').markdown,/SECRET/);
+ assert.match(a.handoutPlan(inNote.markdown,'teacher').markdown,/SECRET/);
+ const bare=a.mwbHandoutQuestionPlan(quoted);
+ assert.deepEqual(Array.from(bare.warnings,w=>w.code),['orphan-answer']);
+});
+test('embedded exam ordinals bound their answers without renumbering the handout',()=>{
+ const text=['##### <span class="mwb-auto-question-number">1.</span>','LECTURE','# 练习',
+  ' ## 解答题',' ###### <span class="mwb-question-set-number">8.</span>','P43-STEM-A',
+  ' ###### 第（1）问',' > [!answer]- 解',' > P43-SECRET-A',
+  ' ###### <span class="mwb-question-set-number">9.</span>','P43-STEM-B',
+  ' > [!answer]- 解',' > P43-SECRET-B','##### <span class="mwb-auto-question-number">2.</span>','NEXT'].join('\n');
+ const p=a.mwbHandoutQuestionPlan(text);
+ assert.deepEqual(Array.from(p.groups,g=>[g.ordinal,g.localOrdinal,g.answerCount]),[[1,null,0],[null,8,1],[null,9,1],[2,null,0]]);
+ assert.equal(p.warnings.length,0);
+ assert.match(p.markdown,/^ ###### <span data-mwb-heading-token=.*mwb-question-set-number/m);
+ assert.doesNotMatch(a.handoutPlan(p.markdown,'student').markdown,/P43-SECRET/);
+ assert.match(a.handoutPlan(p.markdown,'teacher').markdown,/P43-SECRET-A/);
+ assert.match(a.handoutPlan(p.markdown,'teacher').markdown,/P43-SECRET-B/);
 });
 test('strict H5: source markers preserve H1 edition projection and teacher-only choices',()=>{
  const src='# 标题（教师版）\n\n##### 例1\n题干\n\n> [!answer]- 解\n> SECRET\n\n> [!solution]- 思路\n> SECRET2';
@@ -296,6 +330,29 @@ async function browserCases(fixtures,math,setextSources){
   ok(groups[0].firstElementChild.matches('p')&&groups[0].firstElementChild.textContent==='1. First stem'&&groups[0].querySelector('em'),'number should be inline with existing stem');
   ok(groups[1].firstElementChild.textContent==='2.'&&groups[1].children[1].matches('table'),'display-only stem lost its number or structure');
   ok(!root.querySelector('h5,.mwb-auto-question-number'),'internal number heading left behind');
+ });
+ await check('hidden automatic number emits no paragraph, whitespace, tooltip or exported number for a display-only prompt',async()=>{
+  const plan=a.mwbHandoutQuestionPlan('##### <span class="mwb-auto-question-number">1.</span>\n\n| x |\n| --- |\n| 1 |');
+  const root=document.createElement('div');
+  root.innerHTML='<h5><span data-mwb-heading-token="'+plan.headings[0].token+'"></span> '+plan.headings[0].title+
+    '</h5><table><tbody><tr><td>只有表格</td></tr></tbody></table>';
+  a.mwbApplyHandoutQuestions(root,plan,'不应导出.md',false,{showQuestionNumbers:false});
+  ok(root.querySelector('.mwb-exam-question-content').firstElementChild.matches('table'),'unexpected leading block');
+  ok(!root.querySelector('p,h5,.mwb-question-index,.mwb-number-only,.mwb-auto-question-number'),'unexpected visible ordinal');
+  const html=await a.exportHtml(root,'表格','',document);
+  ok(html.includes('data-mwb-show-question-numbers="false"'),'lost hidden-number mode');
+  ok(!html.includes('不应导出.md')&&!html.includes('mwb-auto-question-number')&&!html.includes('mwb-question-index'),'preview metadata leaked');
+ });
+ await check('hiding automatic numbers removes complete local ordinal headings but preserves grouped questions',()=>{
+  const plan=a.mwbHandoutQuestionPlan('## 过关练\n\n###### <span class="mwb-question-set-number">1.</span>\n\n题干不移除');
+  for (const enabled of [true,false]) {
+   const root=document.createElement('div');
+   root.innerHTML='<h2><span data-mwb-heading-token="'+plan.headings[0].token+'"></span> 过关练</h2>' +
+     '<h6><span data-mwb-heading-token="'+plan.headings[1].token+'"></span> <span class="mwb-question-set-number">1.</span></h6><p>题干不移除</p>';
+   a.mwbApplyHandoutQuestions(root,plan,'',false,{showQuestionNumbers:enabled});
+   ok(Boolean(root.querySelector('h6,.mwb-question-set-number'))===enabled,'local heading did not follow display setting');
+   ok(root.querySelector('p')?.textContent==='题干不移除','grouped prompt was removed');
+  }
  });
  await check('unexpected or reordered headings abort rather than guessing',()=>{
   for(const reverse of [false,true]){

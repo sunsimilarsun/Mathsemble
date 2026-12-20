@@ -26,6 +26,17 @@ test('both paper editions start with no optional card metadata selected', () => 
   assert.deepEqual(Array.from(MODE_DEFAULTS.teacher), []);
 });
 
+test('structured exam citations respect field selection, path privacy and the original score boundary', () => {
+  const entry={exam_type:'高考真题',year:2025,title:'新课标I卷',paper_id:'INTERNAL',question_number:8,original_score:5};
+  const display=(value,fields=['source'])=>Array.from(formatMeta({
+    source:'历史记录',source_short:'旧名',exam_sources:[value]
+  },fields),row=>row.value);
+  assert.deepEqual(display(entry,[]),[]);
+  assert.deepEqual(display(entry),['2025年新课标I卷 第8题']);
+  assert.deepEqual(display({...entry,title:'private/note.md'}),[]);
+  assert.deepEqual(display({...entry,relation:'改编'}),['旧名']);
+});
+
 test('printed question type accepts genuine legacy aliases and omits document kinds', () => {
   const printed = meta => Array.from(formatMeta(meta,['question_type']),row=>row.value);
   for (const type of ['题卡','question','知识页','']) assert.deepEqual(printed({type}),[]);

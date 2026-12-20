@@ -67,7 +67,7 @@ function descriptor(value) {
   const bytes=bytesOf(value);return {bytes:bytes.length,sha256:digest(bytes)};
 }
 
-function createExportArchiveService({vault,validatePlan,now = ()=>new Date(),
+function createExportArchiveService({vault,validatePlan,beforeWrite,now = ()=>new Date(),
   newId = randomId,recordsRoot = 'Mathsemble/导出记录',archivesRoot = 'Mathsemble/材料归档'} = {}) {
   if (!vault || typeof vault.getAbstractFileByPath !== 'function' || typeof vault.create !== 'function' ||
       typeof vault.createFolder !== 'function' || typeof vault.createBinary !== 'function')
@@ -84,7 +84,7 @@ function createExportArchiveService({vault,validatePlan,now = ()=>new Date(),
       current=current ? current+'/'+part : part;
       let node=vault.getAbstractFileByPath(current);
       if (!node) {
-        try {await vault.createFolder(current);}
+        try {beforeWrite?.();await vault.createFolder(current);}
         catch (error) {node=vault.getAbstractFileByPath(current);if (!Array.isArray(node?.children)) throw error;}
         node=vault.getAbstractFileByPath(current);
       }
@@ -95,6 +95,7 @@ function createExportArchiveService({vault,validatePlan,now = ()=>new Date(),
     if (vault.getAbstractFileByPath(path)) throw failure('ARCHIVE_PATH_CONFLICT','导出证据已存在，未覆盖：'+path);
     // Vault.create/createBinary are create-only operations. Never modify a file
     // found after this check or retry a rejected write at the same path.
+    beforeWrite?.();
     return binary ? vault.createBinary(path,content.buffer.slice(content.byteOffset,content.byteOffset+content.byteLength)) : vault.create(path,content);
   }
   function beginRun(input,{archive = false} = {}) {
@@ -202,6 +203,7 @@ function createExportArchiveService({vault,validatePlan,now = ()=>new Date(),
           try {
             await ensureFolder(archivesRoot);
             if (vault.getAbstractFileByPath(folder)) throw failure('ARCHIVE_PATH_CONFLICT','材料归档已存在，未覆盖：'+folder);
+            beforeWrite?.();
             await vault.createFolder(folder); // Exclusive run directory; never resume an unknown partial archive.
             const write=async(relative,content,binary=false)=>{
               const path=folder+'/'+relative;

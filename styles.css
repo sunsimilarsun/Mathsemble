@@ -150,6 +150,10 @@
 }
 .mwb-print-document .callout-content > :first-child { margin-top: 0; }
 .mwb-print-document .callout-content > :last-child { margin-bottom: 0; }
+/* TikZJax Next stores white paint as classes. Its theme CSS is absent
+   from the isolated PDF, where a missing fill otherwise defaults to black. */
+.mwb-print-document .tikzjax-figure .tz-paper-fill { fill: #fff; }
+.mwb-print-document .tikzjax-figure .tz-paper-stroke { stroke: #fff; }
 /* TikZJax can invert drawings in dark themes; the paper output stays unfiltered. */
 /* stylelint-disable-next-line selector-type-no-unknown -- MathJax creates mjx-container DOM elements. */
 .mwb-print-document mjx-container svg { filter: none; }
@@ -367,6 +371,24 @@
 /* Source-mapped question containers add no padding or extra height. */
 .mwb-print-document .mwb-handout-question { display: flow-root; margin: 0; padding: 0; }
 .mwb-print-document .mwb-section-leaders { display: flow-root; margin: 0; padding: 0; }
+.mwb-print-document .mwb-toc-page h1 {
+  text-align: center; font-size: 18pt; line-height: 1.4; margin: 0 0 6mm;
+}
+.mwb-print-document .mwb-toc-heading {
+  border-bottom: 1.2pt solid #333; padding-bottom: 3mm; margin: 0 0 4mm;
+  font-size: 15pt; line-height: 1.4; font-weight: 700;
+}
+.mwb-print-document .mwb-toc-entry {
+  display: flex; align-items: baseline; padding: 1.6mm 0;
+  font-size: 11pt; line-height: 1.55; gap: 0.6em;
+}
+.mwb-print-document .mwb-toc-label { min-width: 0; overflow-wrap: anywhere; }
+.mwb-print-document .mwb-toc-entry::after {
+  content: ""; flex: 1 0 1em; border-bottom: 1px dotted #aaa;
+}
+.mwb-print-document .mwb-toc-number {
+  order: 1; flex: 0 0 2.5em; font-variant-numeric: tabular-nums; text-align: right;
+}
 
 /* Physical layout is shared by the A4 preview, saved HTML and PDF. The
  * paginator fills explicit column bodies in reading order, not CSS columns. */
@@ -408,6 +430,9 @@
 .mwb-print-document .mwb-trial-frame > .mwb-paper-body { height: 100%; width: 100%; }
 
 /* Modal-only UI rules below are excluded from export CSS. */
+
+/* Hide only the extra Mathsemble prefix in a native live-preview widget. */
+.mwb-native-question-prefix { display: none; }
 /* Isolate controls and A4 simulation from Obsidian's own note layout. */
 .mwb-modal {
   --mwb-ui-muted: var(--text-muted);
@@ -1044,6 +1069,8 @@ mark.mwb-hover-answer.mwb-reading-answer-math.mwb-choice-answer {
 .mwb-assembly-subject legend { padding:0; margin-bottom:5px; font-size:var(--font-small,13px); font-weight:600; }
 .mwb-assembly-subject-options { display:flex; flex-wrap:wrap; gap:4px; }
 .mwb-assembly-subject-options button { flex:1 1 auto; }
+.mwb-assembly-category .mwb-assembly-subject-options { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); }
+.mwb-assembly-category .mwb-assembly-subject-options button { min-width:0; padding-inline:3px; }
 .mwb-assembly-subject-options button[aria-pressed="true"] { background:var(--interactive-accent); color:var(--text-on-accent); font-weight:600; }
 .mwb-assembly-config { margin:12px 0 8px; padding:10px; background:var(--background-secondary); border-radius:var(--radius-s,5px); }
 .mwb-assembly-config summary,.mwb-assembly-advanced-filters summary { cursor:pointer; font-size:var(--font-small,13px); }
@@ -1110,6 +1137,7 @@ mark.mwb-hover-answer.mwb-reading-answer-math.mwb-choice-answer {
 .mwb-assembly-result-title { display:block; width:100%; min-width:0; background:transparent; box-shadow:none; height:auto; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; text-align:left; padding:2px 56px 2px 0; font-weight:600; color:var(--text-normal); line-height:1.5; }
 .mwb-assembly-selection-row > .mwb-assembly-result-title { padding-right:76px; }
 .mwb-assembly-result-title:hover { color:var(--text-accent); background:transparent; }
+.mwb-exam-origin { margin:4px 0; color:var(--text-normal); font-size:var(--font-ui-small); line-height:1.5; overflow-wrap:anywhere; }
 .mwb-assembly-badges { display:flex; gap:4px; flex-wrap:nowrap; overflow:hidden; margin:3px 0 5px; height:17px; }
 .mwb-assembly-badge { font-size:10px; line-height:1.5; padding:1px 5px; border-radius:3px; color:var(--text-muted); background:var(--background-secondary); white-space:nowrap; }
 .mwb-assembly-card-related { display:none; }

@@ -1,7 +1,7 @@
 'use strict';
 
 const {stripFrontmatter, makeProtector, protectLiterals, rewriteLinks, escapedAt, markdownLinkBounds,
-  cardDisplayParts, numberedQuestionHeading, questionPrefix, stemInHeading, promptHeadingTitle, embeddedCardTitle} =
+  cardDisplayParts, numberedQuestionHeading, embeddedCardTitle} =
   typeof mwbAssemblyMarkdown !== 'undefined' ? mwbAssemblyMarkdown : require('./assembly-markdown.cjs');
 
 function destination(text) {
@@ -13,9 +13,6 @@ function decoded(value) {
   try { return decodeURIComponent(value); } catch { return value; }
 }
 
-function materialSection(label) {
-  return /^[【\[]?\s*(?:知识(?:点|模块|网络|回顾|梳理|总结)?|方法(?:总结|归纳|小结)|课堂小结|归纳总结|概念辨析|要点回顾|复习提要)(?:[】\]：:\s]|$)/.test(label);
-}
 function questionParts(markdown) {
   const body = stripFrontmatter(markdown);
   const literal = makeProtector(body);
@@ -27,192 +24,398 @@ function questionOutputSource(markdown) {
   return questionParts(markdown).body;
 }
 
+const handoutFragments = typeof MWB_ASSEMBLY_FRAGMENTS !== 'undefined'
+  ? MWB_ASSEMBLY_FRAGMENTS : require('./assembly-fragments.cjs');
+const ONLY_COMMENTS = /^[ \t]*(?:<!--[^\n]*?-->[ \t]*)*$/;
+const MANUAL_QUESTION = /^ {0,3}!!\[\](?:[ \t]+(.*?))?[ \t]*$/;
+const LEGACY_MANUAL_QUESTION = /^ {0,3}<!-- 题目 -->[ \t]*$/;
+const GROUP_TYPES = /^(?:试卷|过关练|练习|检测|exam|practice|question-set)$/i;
+const QUOTE_PREFIX = /^(?: {0,3}>[ \t]?)* {0,3}$/;
+const PRIVATE_CALLOUT = /^(?:teacher|answer|solution|scaffold|question)$/i;
+const STABLE_PART = /^#\^([A-Za-z][A-Za-z0-9_-]{0,63})$/;
+const COURSE_VIEW = /^#课程视图[ \t]+(\d+)$/;
+const isMarkdownFile = file => !!file?.path && /\.(?:md|markdown)$/i.test(file.path);
+function isManualQuestionMarker(line) {
+  return MANUAL_QUESTION.test(line) || LEGACY_MANUAL_QUESTION.test(line);
+}
+function isQuestionSetNote(markdown) {
+  const source = markdown.replace(/^\uFEFF/,'').replace(/\r\n?/g,'\n');
+  const frontmatter = /^---[ \t]*\n([\s\S]*?)\n(?:---|\.\.\.)[ \t]*(?:\n|$)/.exec(source)?.[1] || '';
+  for (const line of frontmatter.split('\n')) {
+    const entry = /^(?:type|note_type|object_type):[ \t]*["']?([^"'#\n]+?)["']?(?:[ \t]+#.*)?[ \t]*$/.exec(line);
+    if (entry && GROUP_TYPES.test(entry[1].trim())) return true;
+  }
+  return false;
+}
+function localQuestionHeading(ordinal) {
+  // This is intentionally not the root H5 numbering marker. Root A4
+  // grouping, existing question order and points must not be changed.
+  return '###### <span class="mwb-question-set-number">' + ordinal + '.</span>';
+}
+
 function* lineEmbeds(line, protect) {
-  for (const opening of line.matchAll(/!\[/g)) {
+  for (const opening of line.matchAll(/!+\[/g)) {
     const index = opening.index;
-    if (escapedAt(line, index)) continue;
-    if (line[index+2] === '[') {
-      const close = line.indexOf(']]', index+3);
+    if (escapedAt(line,index)) continue;
+    const bangs = opening[0].length - 1, left = index + bangs;
+    if (line[left+1] === '[') {
+      const close = line.indexOf(']]',left+2);
       if (close < 0) continue;
-      const target = protect.restore(line.slice(index+3, close)).split('|')[0].trim();
-      yield {index, end:close+2, target, syntax:'wiki-embed'};
+      const target = protect.restore(line.slice(left+2,close)).split('|')[0].trim();
+      yield {index,end:close+2,target,syntax:'wiki-embed',bangs};
     } else {
-      const bounds = markdownLinkBounds(line, index+1);
+      const bounds = markdownLinkBounds(line,left);
       if (!bounds) continue;
       const target = destination(protect.restore(line.slice(bounds.start,bounds.close)));
-      if (target) yield {index, end:bounds.close+1, target, syntax:'markdown-image'};
+      if (target) yield {index,end:bounds.close+1,target,syntax:'markdown-image',bangs};
     }
   }
 }
 
-// All paths are vault paths. The host owns Obsidian's link resolution and
-// heading/block boundaries. Expanded text exists only for this render.
-async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile, selectSubpath, isQuestionNote, isQuestionTitle}) {
-  const snapshots = new Map(), embeddedLinks = [], embeddedCards = [];
-  const cardAtLine = new Map();
-  let occurrence = 0, questionNumber = 0, rootLines;
+// Use the same protected tokens and physical source lines for the editor and
+// for the immutable render snapshot. Only the host's card lookup differs.
+function scanSource(raw, excerpt = false) {
+  const normalized = raw.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  const body = excerpt ? normalized : stripFrontmatter(normalized);
+  const frontmatter = normalized.slice(0, normalized.length - body.length);
+  const protect = makeProtector(body);
+  const scanned = protectLiterals(body, protect, {protectLinkDestinations:true, protectHtmlTags:true})
+    .replace(/%%[\s\S]*?(?:%%|$)/g, match => protect.save(match));
+  const lines = scanned.split('\n');
+  let next = frontmatter.split('\n').length - 1, listIndent = 0, container;
+  let answer = false;
+  const callouts = [];
+  const rows = lines.map((line,index) => {
+    const raw = protect.restore(line), start = next;
+    next += raw.split('\n').length;
+    if (line.trim()) {
+      const list = /^( {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)/.exec(line);
+      if (list) listIndent = list[1].length;
+      else if (line.length - line.trimStart().length < listIndent) listIndent = 0;
+    }
+    const block = /^ {0,3}<(div|section|details|table|figure|aside|article|blockquote|ul|ol|template)(?:\s|>)/i.exec(raw);
+    if (block && !container) container = new RegExp('</'+block[1]+'\\s*>','i');
+    const root = !container && !listIndent && !/^(?: {4}|\t| {0,3}>)/.test(raw);
+    const quote = /^((?: {0,3}>[ \t]?)+)/.exec(raw);
+    const depth = (quote?.[1].match(/>/g) || []).length;
+    if (line.trim()) {
+      callouts.length = Math.min(depth,callouts.length);
+      const start = quote && /^\[!([^\]]+)\]/.exec(raw.slice(quote[1].length));
+      if (start && line.startsWith(quote[1])) callouts[depth-1] = {kind:start[1],raw};
+    }
+    const privateQuote = depth > 0 && callouts.some(parent => PRIVATE_CALLOUT.test(parent?.kind || ''));
+    const inContainer = !!container;
+    if (container?.test(raw)) container = null;
+    const heading = root && /^ {0,3}#{1,5}(?:[ \t]|$)/.test(line);
+    const legacy = heading && /^##### <span class="mwb-auto-question-number">\d+\.<\/span>(?:（\d+(?:\.\d+)? 分）)?[ \t]*$/.test(raw);
+    const handmade = root && MANUAL_QUESTION.exec(raw);
+    const manual = !!handmade || (root && LEGACY_MANUAL_QUESTION.test(raw));
+    const inlinePrompt = handmade?.[1]?.trim() || '';
+    // A detached answer is not a question, even when it spans several lines.
+    if (!/^ {0,3}>/.test(line)) answer = false;
+    else if (/^ {0,3}(?:>[ \t]*)+\[![^\]]+\]/.test(line))
+      answer = /^ {0,3}(?:>[ \t]*)+\[!(?:answer|solution)\]/i.test(line);
+    const prompt = !answer && raw.trim() && !/^(?:<!--[\s\S]*-->|%%[\s\S]*%%|-{3,}|>+)$/.test(raw.trim());
+    return {index,start,root,heading,manual,inlinePrompt,legacy,prompt,privateQuote,quoteDepth:depth,calloutHeaders:callouts.filter(Boolean).map(parent=>parent.raw),container:inContainer,list:!!listIndent,cardPath:null};
+  });
+  return {protect,lines,rows,frontmatter,body,end:next};
+}
 
-  async function visit(raw, path, file, chain, isRoot, excerpt = false) {
-    if (isRoot && !raw.includes('![') && !/^#####(?:[ \t]|$)/m.test(raw)) return raw;
-    const normalized = raw.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
-    const body = excerpt ? normalized : stripFrontmatter(normalized);
-    const frontmatter = isRoot ? normalized.slice(0, normalized.length - body.length) : '';
-    const protect = makeProtector(body);
-    // Hide destinations and tag attributes during detection. For relocation
-    // below we reveal them again so source-relative assets keep their owner.
-    let scanned = protectLiterals(body, protect, {protectLinkDestinations:true, protectHtmlTags:true});
-    scanned = scanned.replace(/%%[\s\S]*?(?:%%|$)/g, match => protect.save(match));
+function finishPlan({rows,end}) {
+  const questions = [], warnings = [];
+  let pending;
+  function finish(stop) {
+    if (!pending) return;
+    if (pending.promptStart != null) {
+      questions.push({kind:'manual',start:pending.start,promptStart:pending.promptStart,end:stop,ordinal:questions.length+1});
+    } else if (!pending.legacy) {
+      warnings.push('第 ' + (pending.start+1) + ' 行的手写题目标记后没有题干，已跳过编号。');
+    }
+    pending = null;
+  }
+  for (const row of rows) {
+    if (row.heading || row.manual || row.cardPath || row.passive) finish(row.start);
+    if (row.cardPath) {
+      questions.push({kind:'embedded',start:row.start,promptStart:row.start,end:row.start+1,
+        ordinal:questions.length+1,path:row.cardPath});
+    } else if (row.manual || row.legacy) { pending = row; if (row.inlinePrompt) pending.promptStart = row.start; }
+    else if (pending && row.prompt && pending.promptStart == null) pending.promptStart = row.start;
+  }
+  finish(end);
+  return {questions,warnings};
+}
+
+function planQuestionNumbers(markdown,sourcePath,{resolveLink,isQuestionFile}) {
+  if (!markdown.includes('![') && !markdown.includes('<!-- 题目 -->') && !markdown.includes('mwb-auto-question-number'))
+    return {questions:[],warnings:[]};
+  let source;
+  try { source = scanSource(markdown); }
+  catch (error) {
+    // A partly typed code fence or comment must not leave stale decorations.
+    return {questions:[],warnings:[error.message]};
+  }
+  for (const row of source.rows) {
+    const line = source.lines[row.index];
+    if (!row.root || !/^ {0,3}!+\[/.test(line) || row.manual) continue;
+    const [match] = lineEmbeds(line,source.protect);
+    if (!match || !ONLY_COMMENTS.test(source.protect.restore(line.slice(match.end)))) continue;
+    if (match.bangs === 1) row.prompt = false;
+    if (match.bangs !== 2) continue;
+    const [base,fragment] = match.target.split(/#(.*)/s,2);
+    // Fragment validation needs the frozen Markdown, not an editor guess.
+    if (fragment !== undefined) continue;
+    const link = match.syntax === 'wiki-embed' ? base : decoded(base);
+    if (!link || /^(?:[a-z][\w+.-]*:|\/\/)/i.test(link)) continue;
+    const file = resolveLink(link,sourcePath);
+    if (isMarkdownFile(file) && isQuestionFile(file)) row.cardPath = file.path;
+  }
+  return finishPlan(source);
+}
+
+async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile, selectSubpath, isQuestionNote}) {
+  const snapshots = new Map(), embeddedLinks = [], embeddedCards = [], quotedCardTitles = [];
+  const cardAtLine = new Map(), questionSets = [];
+  let occurrence = 0, rootLines, warnings = [];
+
+  async function visit(raw, path, file, chain, isRoot, excerpt = false, group = null) {
+    if (isRoot && !raw.includes('![') && !raw.includes('<!-- 题目 -->') && !raw.includes('mwb-auto-question-number')) return raw;
+    const source = scanSource(raw,excerpt);
+    const {protect,body,rows,lines} = source;
+    const frontmatter = isRoot ? source.frontmatter : '';
     let marker = 'MWBHANDOUTEMBED';
     while (body.includes(marker)) marker += 'X';
     const children = [];
-    const lines = scanned.split('\n');
     const namespace = 'mwb-embed-' + ++occurrence;
-    let previousContent = -1, lastHeading, listIndent = 0, renumbered = false;
-    const changedHeadings = new Set();
-    const setNumber = (index, stem = '') => {
-      const replacement = numberedQuestionHeading(questionNumber) + (stem ? '\n\n' + stem : '');
-      if (protect.restore(lines[index]) === replacement) return;
-      lines[index] = replacement;
-      changedHeadings.add(index);
-      renumbered = true;
-    };
-
+    let previousContent = -1;
     for (let index = 0; index < lines.length; index++) {
       const line = lines[index];
       const previous = previousContent;
       if (line.trim()) previousContent = index;
-      if (isRoot && line.trim()) {
-        const list = /^( {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)/.exec(line);
-        if (list) listIndent = list[1].length;
-        else if (line.length - line.trimStart().length < listIndent) listIndent = 0;
-        if (/^#####(?:[ \t]|$)/.test(line)) {
-          const label = protect.restore(line).replace(/^#####[ \t]*/, '').replace(/[ \t]+#+[ \t]*$/, '').trim();
-          const auto = /^<span class="mwb-auto-question-number">\d+\.<\/span>(（\d+(?:\.\d+)? 分）)?$/.exec(label);
-          const compiled = previous >= 0 && protect.restore(lines[previous]).trim() === '<!-- mathsemble:compiled-question -->';
-          // "【例 1】求值" is the same explicit question label as "【例 1】 求值".
-          const numberedTitle = label.replace(/^([【\[][^】\]]+[】\]])(?=\S)/, '$1 ');
-          const counted = auto || compiled || questionPrefix(label) || !!isQuestionTitle?.(numberedTitle);
-          if (counted) {
-            questionNumber++;
-            setNumber(index, auto || compiled ? '' : stemInHeading(label));
-          }
-          lastHeading = {index, counted, compiled, auto,label};
-          continue;
-        }
-      }
+      if ((isRoot && rows[index].heading) || rows[index].manual) continue;
       for (const match of lineEmbeds(line, protect)) {
+        const explicitQuestion = match.bangs === 2;
+        const row = rows[index];
+        if (!explicitQuestion && QUOTE_PREFIX.test(line.slice(0,match.index))) row.prompt = false;
         const rawTarget = match.target;
         const hash = rawTarget.indexOf('#');
         const rawLink = hash < 0 ? rawTarget : rawTarget.slice(0, hash);
-        if (/^(?:[a-z][\w+.-]*:|\/\/)/i.test(rawLink)) continue;
         const wiki = match.syntax === 'wiki-embed';
         const link = wiki ? rawLink : decoded(rawLink);
         const rawSubpath = hash < 0 ? '' : rawTarget.slice(hash);
         const subpath = wiki ? rawSubpath : decoded(rawSubpath);
+        const where = protect.restore(line.slice(match.index,match.end)) + '（来源：' +
+          chain.slice(0,-1).concat(chain.at(-1) + ':' + (row.start+1)).join(' → ') + '）';
+        const invalid = message => { throw new Error(message + '：' + where); };
+        if (match.bangs > 2) invalid('嵌入只能使用一个 ! 或两个 !!');
+        if (/^(?:[a-z][\w+.-]*:|\/\/)/i.test(rawLink)) {
+          if (explicitQuestion) invalid('题目嵌入须是库内 Markdown 笔记');
+          continue;
+        }
         const target = link ? await resolveLink(link, path) : file || await resolveLink(path, path);
         const extension = (target?.extension || (target?.path || link).match(/\.([^.\/]+)$/)?.[1] || '').toLowerCase();
-        if (extension && extension !== 'md' && extension !== 'markdown') continue;
-        const where = `${protect.restore(line.slice(match.index, match.end))}（来源：${path}）`;
-        if (!target?.path) throw new Error('找不到嵌入的 Markdown 笔记：' + where);
+        if (extension && extension !== 'md' && extension !== 'markdown') {
+          if (explicitQuestion) invalid('题目嵌入须是库内 Markdown 笔记');
+          continue;
+        }
+        if (!target?.path) invalid('找不到嵌入的 Markdown 笔记');
         const prefix = line.slice(0, match.index), after = line.slice(match.end);
-        if (!/^(?: {0,3}>[ \t]?)* {0,3}$/.test(prefix) || after.trim())
-          throw new Error('请将 Markdown 笔记嵌入单独放在正文或引用的一行：' + where);
+        if (!QUOTE_PREFIX.test(prefix) || !ONLY_COMMENTS.test(protect.restore(after)))
+          invalid('请将 Markdown 笔记嵌入单独放在正文或引用的一行');
+        if (explicitQuestion && (row.list || row.container)) invalid('题目嵌入不能放在列表或 HTML 容器内');
 
         const key = target.path + subpath;
-        if (chain.includes(key)) throw new Error('Markdown 笔记循环嵌入：' + [...chain,key].join(' → '));
+        if (chain.includes(key)) invalid('Markdown 笔记循环嵌入 ' + [...chain,key].join(' → '));
+
         let contents = markdown;
         if (target.path !== sourcePath) {
           if (!snapshots.has(target.path)) {
             const stored = await readFile(target);
-            if (typeof stored !== 'string') throw new Error('无法读取嵌入的 Markdown 笔记：' + where);
+            if (typeof stored !== 'string') invalid('无法读取嵌入的 Markdown 笔记');
             snapshots.set(target.path, {path:target.path, file:target, markdown:stored});
           }
           contents = snapshots.get(target.path).markdown;
         }
-        const adjacent = lastHeading?.index === previous ? lastHeading : null;
-        const standalone = isRoot && !prefix.trim() && !listIndent;
-        const requestedView = adjacent?.counted && /^#课程视图[ \t]+(\d+)$/.exec(subpath);
-        const fromCard = standalone && (!subpath || requestedView) && isQuestionNote?.(contents);
+        const questionNote = !!isQuestionNote?.(contents);
+        const examNote = !explicitQuestion && !questionNote && isQuestionSetNote(contents);
+        if (examNote && group) invalid('题组嵌入超出两层，不允许再嵌题组');
+        // A single-bang reference cannot promote descendants to questions,
+        // except for an explicitly typed exam reached directly from root.
+        const questionSet = examNote && isRoot && !row.list && !row.container;
+        const standalone = (isRoot || !!group?.visible) && row.root && !prefix.trim();
+        const view = COURSE_VIEW.exec(subpath);
+        const requestedView = view && (explicitQuestion ||
+          (previous >= 0 && /^#####(?:[ \t]|$)/.test(lines[previous])));
+        const stablePart = explicitQuestion && STABLE_PART.exec(subpath);
+        if (explicitQuestion && (!questionNote || (subpath && !requestedView && !stablePart)))
+          invalid('题目嵌入仅接受题卡整题、已验证的小问 ID 或课程视图');
+        if (questionSet && subpath && (/^#\^/.test(subpath) ||
+          /^#\s*【?(?:answer|solution|teacher|答案|解答|解析|教师)/i.test(subpath)))
+          invalid('题组仅接受独立的练习章节，不接受答案或教师小节');
+        const activeQuestion = explicitQuestion && standalone;
         let useView = false;
-        if (subpath) {
-          contents = await selectSubpath?.(target, contents, subpath);
-          if (typeof contents !== 'string' || !contents.trim())
-            throw new Error('无法定位嵌入的标题或块：' + where);
-          if (fromCard && requestedView) {
+        if (stablePart) {
+          try {
+            contents = handoutFragments.resolveFragment({kind:'question',markdown:contents},
+              {kind:'question-part',ids:[stablePart[1]]}).markdown;
+          } catch (error) { invalid(error.message); }
+        } else if (subpath) {
+          try { contents = await selectSubpath?.(target, contents, subpath); }
+          catch (error) { invalid(error.message); }
+          if (typeof contents !== 'string' || !contents.trim()) invalid('无法定位嵌入的标题或块');
+          if (questionSet && !/^ {0,3}#{1,6}[ \t]+\S/.test(contents.trimStart()))
+            invalid('题组片段不是独立的练习章节');
+          if (questionNote && requestedView && (standalone || explicitQuestion)) {
             const firstLine = /^#{1,6}[ \t]+课程视图[ \t]+(\d+)[ \t]*\r?(?:\n|$)/.exec(contents);
-            if (firstLine && firstLine[1] === requestedView[1]) {
+            if (firstLine && firstLine[1] === view[1]) {
               contents = contents.slice(firstLine[0].length);
               useView = true;
-            }
+            } else if (explicitQuestion) invalid('无法验证题卡课程视图');
           }
         }
-        embeddedLinks.push({sourcePath:path, target:link+rawSubpath, ...(wiki ? {} : {syntax:match.syntax})});
-        const wholeQuestion = fromCard && (!subpath || useView);
-        const parts = wholeQuestion ? questionParts(contents) : null;
+        embeddedLinks.push({sourcePath:path,target:link+rawSubpath,...(wiki ? {} : {syntax:match.syntax}),
+          ...(questionSet ? {mode:'question-set'} : explicitQuestion ? {mode:'question'} : {})});
+        const wholeQuestion = activeQuestion && !subpath;
+        // Display-only whole cards preserve original prompt, title and
+        // answer boundaries but consume neither a local nor a root ordinal.
+        const quotedCard = isRoot && !!prefix.trim() && !subpath && questionNote;
+        const displayCard = questionNote && !subpath && !activeQuestion && !quotedCard;
+        const parts = activeQuestion || useView || stablePart || quotedCard || displayCard ? questionParts(contents) : null;
+        if (explicitQuestion && parts &&
+          !scanSource(parts.body,true).rows.some(row=>row.prompt && !row.privateQuote))
+          invalid('题卡片段没有可作答的公开题干');
         const visibleSource = parts ? parts.body : contents;
         const linkCount = embeddedLinks.length;
         const childNamespace = 'mwb-embed-' + (occurrence + 1);
-        let expanded = await visit(visibleSource,target.path,target,[...chain,key],false,!!subpath || !!wholeQuestion);
-        let title = '', closeQuestion = false;
-        if (wholeQuestion) {
-          const section = adjacent && !adjacent.counted && materialSection(adjacent.label);
-          // This header introduces the following card. Use a section level in
-          // the projection so two adjacent H5s do not create an empty strict block.
-          if (section) lines[adjacent.index] = lines[adjacent.index].replace(/^#####/, '####');
-          const outer = section ? null : adjacent;
-          if (!outer?.counted) questionNumber++;
-          const outerStem = outer && !outer.auto ? stemInHeading(outer.label) : '';
-          if (!outer) title = numberedQuestionHeading(questionNumber);
-          else setNumber(outer.index,outerStem);
-          // A course-view link selects a section of the card. Its authored
-          // outer H5 names that occurrence; an unselected card title cannot.
-          const sourceHeading = !useView && parts.heading;
-          const outerTitle = outer && !outer.auto && !outer.compiled ? outer.label : '';
-          const sourceTitle = sourceHeading
-            ? await embeddedCardTitle(sourceHeading,contents,target.path,childNamespace,{outputPath:sourcePath,resolveLink})
-            : {title:outerStem ? promptHeadingTitle(outerTitle) : outerTitle};
-          const card = {path:target.path,...sourceTitle};
-          cardAtLine.set(outer ? outer.index : index,{offset:outer ? 0 : 1,card});
-          if (linkCount !== embeddedLinks.length) expanded=questionOutputSource(expanded);
-          // Explicit hand-written H5 blocks can include teaching notes after the
-          // embed. Preserve their existing scope; generated blocks end with the card.
-          closeQuestion = !outer || outer.compiled || outer.auto;
+        let childGroup = null;
+        if (questionSet) {
+          childGroup = {id:'question-set-' + (questionSets.length + 1),sourcePath:path,line:row.start+1,
+            path:target.path,fragment:subpath,visible:!row.privateQuote,questions:[]};
+          questionSets.push(childGroup);
         }
-        const quote = prefix.trimEnd();
-        const quoted = expanded.trimEnd().split('\n').map(row => row ? prefix + row : quote);
+        let expanded = await visit(visibleSource,target.path,target,[...chain,key],false,
+          !!subpath || !!wholeQuestion,childGroup);
+        if (parts && linkCount !== embeddedLinks.length) expanded=questionOutputSource(expanded);
+        // Fold state in the saved Markdown is a reading affordance, not
+        // assessment visibility. A public explicitly declared group must
+        // appear in the projected student edition even if its outer note
+        // Callout is folded. Lift only the expanded group, never siblings
+        // from that Callout and never an explicitly private group. Its own
+        // answer/teacher Callouts retain their original quote depths.
+        const lift = childGroup?.visible && !!prefix.trim();
+        const renderPrefix = lift ? '' : prefix;
+        const quote = renderPrefix.trimEnd();
+        const quoted = expanded.trimEnd().split('\n').map(row => row ? renderPrefix + row : quote);
         // Delimit a transclusion on both sides. Adjacent standalone embeds,
         // including ones inside a quote, stay independent Markdown blocks.
         const block = [quote];
-        if (title) block.push(title, '');
+        const sourceTitle = parts?.heading && (activeQuestion || quotedCard || displayCard)
+          ? await embeddedCardTitle(parts.heading,contents,target.path,childNamespace,{outputPath:sourcePath,resolveLink})
+          : {title:''};
+        if (activeQuestion) {
+          row.cardPath = target.path;
+          row.fragment = subpath;
+          if (isRoot) block.push('', '');
+          else block.push('');
+        } else if ((quotedCard || (isRoot && displayCard)) && parts.heading) block.push(quote,quote);
+        else if (displayCard && sourceTitle.title) block.push(prefix + '###### ' + sourceTitle.title,quote);
+        if (questionSet) row.passive = true;
+        if (isRoot && (activeQuestion || ((quotedCard || displayCard) && parts.heading))) {
+          const placement = activeQuestion ? {} :
+            {quoted:true,...(!explicitQuestion ? {reference:true} : {}),...(displayCard ? {standaloneReference:true} : {})};
+          cardAtLine.set(index,{offset:1,card:{path:target.path,...sourceTitle,...placement}});
+        }
         block.push(...quoted, quote);
-        if (closeQuestion) block.push('<span data-mwb-embed-end=""></span>', '');
-        const child = block.join('\n');
+        if (lift && row.calloutHeaders.length) {
+          // If remaining quoted content still belongs to the source
+          // Callout, reopen its exact headers in the generated copy so
+          // lifting the group does not change their visibility either.
+          const next = lines.slice(index+1).findIndex(line=>line.trim());
+          const following = next < 0 ? null : rows[index+1+next];
+          const followingRaw = next < 0 ? '' : protect.restore(lines[index+1+next]);
+          if (following?.quoteDepth >= row.quoteDepth &&
+              !/^((?: {0,3}>[ \t]?)+)\[![^\]]+\]/.test(followingRaw))
+            block.push(...row.calloutHeaders);
+        }
+        if (isRoot && activeQuestion) block.push('<span data-mwb-embed-end=""></span>', '');
         lines[index] = marker + children.length + 'END';
-        children.push(child);
+        children.push(block);
         break;
       }
     }
-    if (isRoot && !children.length && !renumbered) return raw;
-    if (isRoot) {
-      let original = frontmatter.split('\n').length;
-      rootLines = Array.from({length:original - 1}, (_, i) => i + 1);
-      const replaced = new RegExp('^' + marker + '(\\d+)END$');
-      const restored = lines.map((line, i) => {
-        const index = replaced.exec(line);
-        const value = index ? children[Number(index[1])] : protect.restore(line);
-        const occurrence = cardAtLine.get(i);
-        if (occurrence) {
-          occurrence.card.line = rootLines.length+1+occurrence.offset;
-          embeddedCards.push(occurrence.card);
+    if (isRoot || group?.visible) {
+      const plan = finishPlan(source);
+      const ordinals = new Map(plan.questions.map(q=>[q.start,q.ordinal]));
+      const replaceToken = new RegExp('^' + marker + '(\\d+)END$');
+      if (group) {
+        const rowsByStart = new Map(rows.map(row=>[row.start,row]));
+        const previous = new Map();
+        let selectedLineZero = 0;
+        if (group.fragment && snapshots.has(group.path)) {
+          // In this frame the line numbers are relative to the selected
+          // excerpt; locate the excerpt as captured so diagnostics can map
+          // back to the original note without guessing by title.
+          const whole = snapshots.get(group.path).markdown.replace(/\r\n?/g,'\n');
+          const start = whole.indexOf(raw.replace(/\r\n?/g,'\n'));
+          if (start >= 0) selectedLineZero = whole.slice(0,start).split('\n').length-1;
         }
-        for (const _ of value.split('\n')) {
-          rootLines.push(original);
-          if (!index && !changedHeadings.has(i)) original++;
+        for (const q of plan.questions) {
+          const row = rowsByStart.get(q.start);
+          const details = {kind:q.kind,ordinal:q.ordinal,sourcePath:path,sourceLine:q.start+selectedLineZero+1,
+            ...(q.path ? {path:q.path,fragment:row.fragment || ''} : {})};
+          group.questions.push(details);
+          if (!q.path) continue;
+          const earlier = previous.get(q.path) || [];
+          const repeat = earlier.find(other=>!other.fragment || !details.fragment || other.fragment===details.fragment);
+          if (repeat) warnings.push('题组存在同题重复：' + q.path + '（' + path + ':' +
+            repeat.sourceLine + '、' + details.sourceLine + '）；保留原安排。');
+          earlier.push(details); previous.set(q.path,earlier);
         }
-        if (index || changedHeadings.has(i)) original++;
-        return value;
-      });
-      return frontmatter + restored.join('\n');
+        if (!plan.questions.length) warnings.push('题组中没有可编号的独立题目：' + path + group.fragment);
+        warnings.push(...plan.warnings.map(value=>path + '：' + value));
+        for (const row of rows) {
+          const n = ordinals.get(row.start);
+          if (row.legacy || row.manual) lines[row.index] = n ? localQuestionHeading(n) + (row.inlinePrompt ? '\n\n' + row.inlinePrompt : '') : '';
+          else if (row.cardPath) {
+            const i = Number(replaceToken.exec(lines[row.index])?.[1]);
+            children[i][1] = localQuestionHeading(n);
+          }
+        }
+      }
+      if (isRoot) {
+        warnings.unshift(...plan.warnings);
+        for (const row of rows) {
+          if (row.legacy || row.manual) {
+            const n = ordinals.get(row.start);
+            lines[row.index] = n ? numberedQuestionHeading(n) + (row.inlinePrompt ? '\n\n' + row.inlinePrompt : '') : '';
+          }
+        }
+        if (!children.length && !rows.some(row=>row.manual || row.legacy)) return raw;
+        let original = frontmatter.split('\n').length;
+        rootLines = Array.from({length:original - 1}, (_, i) => i + 1);
+        const replaced = new RegExp('^' + marker + '(\\d+)END$');
+        const restored = lines.map((line, i) => {
+          const index = replaced.exec(line);
+          const block = index && children[Number(index[1])];
+          const occurrence = cardAtLine.get(i);
+          if (occurrence) {
+            occurrence.card.line = rootLines.length+1+occurrence.offset;
+            if (occurrence.card.quoted) quotedCardTitles.push(occurrence.card);
+            else {
+              block[1] = numberedQuestionHeading(ordinals.get(rows[i].start));
+              embeddedCards.push(occurrence.card);
+            }
+          }
+          const value = block ? block.join('\n') : protect.restore(line);
+          const generated = !!index || !!rows[i].inlinePrompt;
+          for (const _ of value.split('\n')) {
+            rootLines.push(original);
+            if (!generated) original++;
+          }
+          if (generated) original++;
+          return value;
+        });
+        return frontmatter + restored.join('\n');
+      }
     }
     let text = protect.restore(lines.join('\n'));
     const literals = makeProtector(text);
@@ -221,11 +424,11 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
     text = literals.restore(await rewriteLinks(protectedText, path, namespace, {outputPath:sourcePath, resolveLink}, literals));
     // Restore only markers emitted in this frame. Child Markdown already
     // uses the handout's path and its own reference/footnote namespace.
-    return frontmatter + text.replace(new RegExp(marker + '(\\d+)END','g'), (_, i) => children[Number(i)]);
+    return frontmatter + text.replace(new RegExp(marker + '(\\d+)END','g'), (_, i) => children[Number(i)].join('\n'));
   }
 
   const expanded = await visit(markdown, sourcePath, null, [sourcePath], true);
-  return {markdown:expanded, dependencies:[...snapshots.values()], embeddedLinks, embeddedCards, ...(rootLines ? {rootLines} : {})};
+  return {markdown:expanded, dependencies:[...snapshots.values()], warnings, embeddedLinks, embeddedCards, quotedCardTitles, questionSets, ...(rootLines ? {rootLines} : {})};
 }
 
-module.exports = {expandHandoutEmbeds,questionOutputSource};
+module.exports = {planQuestionNumbers,expandHandoutEmbeds,questionOutputSource,isManualQuestionMarker};

@@ -6,11 +6,13 @@ const excerpt = (text, limit = 100) => {
 };
 
 const anchor = /^\s*<a\b(?=[^>]*\b(?:id|name)\s*=)[^>]*>\s*<\/a>\s*$/i;
+const manualMarker = /^ {0,3}(?:!!\[\](?:[ \t]+.*)?|<!-- 题目 -->)[ \t]*$/;
 const comment = /^\s*<!--.*-->\s*$/;
 
 function anchorBefore(lines, line) {
   let first = line;
   for (let i = line - 1; i >= 0; i--) {
+    if (manualMarker.test(lines[i])) break;
     if (anchor.test(lines[i])) first = i;
     else if (lines[i].trim() && !comment.test(lines[i])) break;
   }
@@ -19,12 +21,12 @@ function anchorBefore(lines, line) {
 
 function questionGroups(lines, embeds, headings, resolveQuestion) {
   const breaks = new Set(headings.map(heading => heading.first));
-  const embedLine = /^\s*(?:>\s*)*!\[\[[^\]]+\]\]\s*$/;
+  const embedLine = /^\s*(?:>\s*)*!{1,2}\[\[[^\]]+\]\]\s*$/;
   const sectionNote = /^\s*>\s*\[!teacher\][-+]?\s*(?:独立(?:教师)?(?:注|说明)|全(?:章|节|课|班))/;
   for (let i = 0; i < lines.length; i++) {
     // A standalone knowledge fragment can have a #subheading and therefore
     // never appear in the list of whole-note question links.
-    if (anchor.test(lines[i]) || embedLine.test(lines[i]) || sectionNote.test(lines[i]) ||
+    if (manualMarker.test(lines[i]) || anchor.test(lines[i]) || embedLine.test(lines[i]) || sectionNote.test(lines[i]) ||
         /^\s*>\s*\[!(?:question|knowledge)\]/i.test(lines[i])) breaks.add(i);
   }
   const groups = [];
@@ -43,7 +45,7 @@ function questionGroups(lines, embeds, headings, resolveQuestion) {
     // A second card under the same heading is its own occurrence.
     const belowTitle = heading && heading.level >= 3 && heading.level <= 5 &&
       (!groups.length || heading.line > groups[groups.length - 1].line) &&
-      !lines.slice(heading.line + 1, embed.line).some(value => /^\s*(?:>\s*)*!\[/.test(value));
+      !lines.slice(heading.line + 1, embed.line).some(value => manualMarker.test(value) || /^\s*(?:>\s*)*!{1,2}\[/.test(value));
     const first = belowTitle ? heading.first : anchorBefore(lines, numbered ? preceding : embed.line);
     const intro = belowTitle ? excerpt(lines.slice(heading.line + 1, embed.line)
       .filter(value => value.trim() && !anchor.test(value) && !comment.test(value)).join(' ')) : '';
@@ -150,7 +152,7 @@ async function openHandoutEditor(context) {
       position = await choose('新题放在哪里', cursorSides());
       if (!position) return false;
     }
-    await context.apply(core.insertEmbed(text, position.line, context.targetFor(question), position.after, line));
+    await context.apply(core.insertEmbed(text, position.line, context.targetFor(question), position.after, line, context.strictQuestionEmbeds ? 'question' : null));
     return true;
   }
 

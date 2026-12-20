@@ -101,6 +101,10 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
   function savePreference(key,value) {
     return queuePreference(data=>plugin.saveData({...data,[key]:value}));
   }
+  function saveShowQuestionNumbers(value) {
+    if (typeof value !== 'boolean') throw new TypeError('显示自动题号必须为布尔值');
+    return savePreference('showQuestionNumbers',value);
+  }
   function updateSettings(update) {
     return queuePreference(async data=>{
       const next = update(settingsFrom(data));
@@ -619,6 +623,7 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
   }
   const {savePlan,loadPlan} = createPlanSession();
   const basicService = {loadSettings,saveSettings,saveSubjectRoots,saveCategoryRoots,loadLastSubject,saveLastSubject,beginSourceCheck,scan,browseIndex,disposeBrowseIndex,
+    saveShowQuestionNumbers,
     flushBrowseStore:()=>storeQueue,listPlans,createPlanSession,savePlan,loadPlan,compile,exportMarkdown,openSource};
   // Sidecars have their own schema and I/O session. Neither loading an old
   // plan nor using the existing selection/preview routes needs this engine.
@@ -1299,7 +1304,8 @@ module.exports = function createAssemblyService(plugin, {core, compileMarkdown, 
       return {plan:next,index,...(run?{run}:{})};
     } finally {guard?.dispose();io.close();}
   }
-  return {...basicService,saveEmbeddedCardDisplay:value=>savePreference('embeddedCardDisplay',value),preview,
+  return {...basicService,saveEmbeddedCardDisplay:value=>savePreference('embeddedCardDisplay',value),
+    saveNumberedQuestionDisplay:value=>savePreference('numberedQuestionDisplay',value),preview,
     listBlueprints,listBlueprintRuns,createBlueprintSession,saveBlueprint,loadBlueprint,generateBlueprintCandidate,applyBlueprintCandidate,
     replaceBlueprintCandidate,updateBlueprintLocks,validateBlueprintRun,saveBlueprintRun,loadBlueprintRun,verifyBlueprintRun,
     listMatchingBlueprintRuns,prepareFamilyReplacement,applyFamilyReplacement,findSimilarQuestions,

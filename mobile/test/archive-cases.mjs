@@ -110,7 +110,7 @@ export async function runArchiveCases({run,ok,equal,until,button}) {
       return save&&!save.disabled;
     },'A4 preview ready',7000);
     const modal=document.querySelector('.mwb-mobile-a4');
-    modal.querySelector('input[type="checkbox"]').checked=true;
+    modal.querySelector('input[aria-label="同时归档媒体与原文"]').checked=true;
     button(modal,'保存独立 HTML').click();
     await until(()=>[...h.nodes.keys()].some(path=>path.startsWith('Mathsemble/材料归档/')&&path.endsWith('/manifest.json')),
       'A4 archive written',7000);

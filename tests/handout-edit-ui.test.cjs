@@ -194,3 +194,11 @@ test('移动引用中的教学题时，题组包含完整 callout、内嵌锚点
   const {text}=await h.run();
   assert.ok(text.startsWith(q.join('\n')+'\n'));assert.equal(text.endsWith('原处提示'),true);
 });
+
+test('后续手写题有独立边界，插入整卡不能拆散标记和题干', async () => {
+  const manual='<!-- 题目 -->\n计算。\n\n> [!answer]-\n> 结果。';
+  const h=handout('![[甲]]\n\n'+manual,0,['在光标处加题','乙','放到这道题之后']);
+  const result=await h.run();
+  assert.match(result.text,/!\[\[甲\]\]\s+!\[\[题库\/乙\]\]\s+<!-- 题目 -->/);
+  assert.ok(result.text.endsWith(manual));
+});

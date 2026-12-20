@@ -17,6 +17,16 @@ test('explicit subject roots isolate browsing and draws from same-subject legacy
   assert.deepEqual(core.filterItems(index,{}).map(item=>item.id),['A','B','K','J']);
 });
 
+test('workbook conversions follow current chapters without guessing the chapter of an unidentified course card',()=>{
+  const root='数学教学/高中题库',folder=root+'/条件转化/';
+  for (const [directory,chapter] of [['03 函数的概念与性质','03'],['17 随机变量及其分布','17']]) {
+    const card=(id,source)=>question(folder+directory+'/'+id+'.md',id,{question_type:'condition_conversion',source});
+    const index=core.buildIndex([card('new','《条件转化练习册》'),card('old','旧题')],{questionRoots:[root]});
+    assert.deepEqual(core.filterItems(index,{kind:'question',chapter,questionType:'condition_conversion'}).map(q=>q.id),['new']);
+    assert.match(core.itemChapterKey(index.items.find(q=>q.id==='old')),/^旧讲义章次待核/);
+  }
+});
+
 test('current teaching chapters retain legacy probability filters and multi-chapter exam assignments',()=>{
   const bank='数学教学/高中题库';
   const oldSection=bank+'/第15章概率/15.04 条件概率、全概率与贝叶斯公式';
