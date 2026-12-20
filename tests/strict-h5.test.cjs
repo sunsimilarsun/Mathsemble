@@ -172,12 +172,12 @@ async function browserCases(fixtures,math,setextSources){
  const question=(id,parts)=>`<section class="mwb-handout-question" data-mwb-question-id="${id}" data-mwb-question-label="${id}"><div class="mwb-exam-question-content">${parts.join('')}</div></section>`;
  const space=(heights)=>{const px=heights.map(h=>h*96/25.4);return `<div class="mwb-answer-space" data-mwb-space-px="${px.reduce((a,b)=>a+b,0)}">`+px.map((v,i)=>`<div class="mwb-answer-space-chunk" data-key="b${i}" style="height:${v}px"></div>`).join('')+'</div>';};
  let host;
- const layout=(html,preview=false)=>{
+ const layout=(html,preview=false,placeStudentFirst=false)=>{
   host?.remove();host=document.createElement('div');host.className=preview?'mwb-modal':'';document.body.appendChild(host);
   const root=document.createElement('main');root.className='mwb-typography mwb-print-document mwb-export-doc'+(preview?' mwb-preview-pages':'');root.setAttribute('data-mwb-question-policy','strict-h5');root.innerHTML=html;host.appendChild(root);
   const origNodes=[...root.querySelectorAll('[data-key]')];
   const orig=origNodes.map(n=>n.dataset.key);
-  const report=a.paginate(root,false,preview),pages=[...root.querySelectorAll('.mwb-paper-body')];
+  const report=a.paginate(root,false,preview,false,placeStudentFirst),pages=[...root.querySelectorAll('.mwb-paper-body')];
   ok(JSON.stringify(pages.flatMap(p=>[...p.querySelectorAll('[data-key]')].map(e=>e.dataset.key)))===JSON.stringify(orig),'original contents lost/reordered');
   ok(origNodes.every(n=>root.contains(n)),'rendered nodes recreated or lost');
   return {root,report,pages,pageOf:k=>pages.findIndex(p=>[...p.querySelectorAll('[data-key]')].some(n=>n.dataset.key===k))};
@@ -270,6 +270,68 @@ async function browserCases(fixtures,math,setextSources){
   const html=p('f',20)+question('Q1',[p('s',25),ans(Array.from({length:8},(_,i)=>p('a'+i,35)))]);
   const first=layout(html).report.strictQuestionPages,second=layout(html,true).report.strictQuestionPages;
   ok(JSON.stringify(first)===JSON.stringify(second),'preview/print difference');
+ });
+ // Compare the complete audit and actual page contents. Count temporary sheets
+ // separately so accidentally ignoring argument five cannot pass by parity.
+ const pairedStudentPreview=html=>{
+  const run=enabled=>{
+   const observer=new MutationObserver(()=>{});
+   observer.observe(document.body,{childList:true,subtree:true});
+   try{
+    const r=layout(html,true,enabled);
+    const added=observer.takeRecords().flatMap(x=>[...x.addedNodes]).filter(n=>n.matches?.('.mwb-paper')).length;
+    const contents=r.pages.map(page=>[...page.querySelectorAll('[data-key]')].map(n=>n.dataset.key));
+    ok(r.pages.length===r.report.pages&&contents.every(keys=>keys.length),'empty or unreported sheet');
+    return {...r,added,contents};
+   }finally{observer.disconnect();}
+  };
+  const b=run(false),c=run(true);
+  ok(JSON.stringify(b.report)===JSON.stringify(c.report),'B/C pagination audits differ: '+JSON.stringify([b.report,c.report]));
+  ok(JSON.stringify(b.contents)===JSON.stringify(c.contents),'B/C per-page content differs');
+  return {b,c};
+ };
+ await check('student B/C: current sheet fits numbered question and writing space without a fresh probe',()=>{
+  const stem=p('s',30).replace('>s<','><span class="mwb-question-index">1.</span>s<');
+  const q=question('Q1',[stem,space([15,20])]).replace('<section ','<section data-mwb-counted="true" ');
+  const {b,c}=pairedStudentPreview(p('prev',90)+q);
+  const r=c.report;
+  ok(c.added<b.added&&c.added===1,'fresh probe still performed');
+  ok(r.pages===1&&r.blocks===2&&r.handoutGroups===1&&r.intactHandoutGroups===1&&r.splitQuestions===0,'whole unit miscounted');
+  ok(r.strictQuestionPages[0].short&&r.answerSpaceChunks===2&&r.answerSpaceDeltaPx===0,'writing-space audit changed');
+  ok(c.root.querySelectorAll('[data-mwb-question-id="Q1"] .mwb-question-index').length===1,'number lost or duplicated');
+ });
+ await check('student B/C: heading and brief instruction move with the first question',()=>{
+  const {b,c}=pairedStudentPreview(p('prev',195)+title+intro+question('Q1',[p('s',40),space([32])]));
+  ok(c.added<b.added&&['title','intro','s','b0'].every(k=>c.pageOf(k)===1),'leaders separated or probed twice');
+  ok(c.report.pages===2&&c.report.blocks===3&&c.report.intactHandoutGroups===1,'leader unit counted incorrectly');
+ });
+ await check('student B/C: rollback before splitting a long question keeps all writing chunks',()=>{
+  const {c}=pairedStudentPreview(p('prev',15)+question('Q1',[p('s',20),space(Array(18).fill(20))]));
+  const r=c.report,q=r.strictQuestionPages[0];
+  ok(r.pages===3&&!q.short&&q.startPage===2&&q.endPage===3&&c.pageOf('b17')===2,'long question page drift');
+  ok(r.splitQuestions===1&&r.intactHandoutGroups===0&&r.answerSpaceChunks===18&&r.answerSpaceDeltaPx===0,'failed probe counted');
+ });
+ await check('student B/C: rollback restores the previous page for a tall heading alone',()=>{
+  const tall='<h2 data-key="tall" style="height:205mm!important;margin:0">检测</h2>';
+  const {c}=pairedStudentPreview(p('prev',15)+tall+question('Q1',[p('s',45),space([35])]));
+  ok(c.pageOf('tall')===0&&c.pageOf('s')===1&&c.pageOf('b0')===1,'heading or question misplaced');
+  ok(c.report.pages===2&&c.report.blocks===3&&c.report.strictQuestionPages[0].short&&c.report.splitQuestions===0,'short question misclassified');
+ });
+ await check('student B/C: pending and in-question explicit breaks each advance once',()=>{
+  const br='<div class="mwb-page-break" data-mwb-page-break="true"></div>';
+  const {c}=pairedStudentPreview(p('prev',15)+br+question('Q1',[p('s',20)])+question('Q2',[p('a',20),br,p('b',20)]));
+  const [one,two]=c.report.strictQuestionPages;
+  ok(c.pageOf('s')===1&&c.pageOf('a')===1&&c.pageOf('b')===2&&c.report.forcedPageBreaks===2,'manual break lost or repeated');
+  ok(one.short&&!one.forced&&two.forced&&!two.short&&c.report.splitQuestions===1,'forced audit incorrect');
+ });
+ await check('student B/C: wide atomic block rejected on both paths with its diagnostic target',()=>{
+  const wide='<div data-key="wide" data-mwb-diagnostic-id="wide-1" style="min-width:300mm!important;height:10mm">wide</div>';
+  for(const enabled of [false,true]){
+   let error;
+   try{layout(p('prev',15)+question('Q1',[wide]),true,enabled);}catch(e){error=e;}
+   ok(error?.message.startsWith('存在超过 A4 可打印区域的不可拆分内容')&&error.mwbDiagnosticTarget==='wide-1',
+    'expected overflow refusal, placeStudentFirst='+enabled+' got '+error?.message);
+  }
  });
  // Controlled heading renderer checks mapping logic; full CommonMark fixtures below
  // additionally exercise code/list/root boundaries and reference scope.

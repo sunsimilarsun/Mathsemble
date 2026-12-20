@@ -79,13 +79,52 @@ function mwbMeasuredAnswerWidth(raw, isMath, batch) {
       '[data-mjx-error], [data-mml-node="merror"], mjx-merror, .mjx-merror, .MathJax_Error, .katex-error')) return NaN;
     const fontSize = parseFloat(batch.doc.defaultView.getComputedStyle(probe).fontSize);
     const box = content.getBoundingClientRect();
+    // A new CHTML glyph can have no metrics yet even when FontFaceSet is
+    // loaded and the *whole* formula already has a positive width. In that
+    // case discard the batch and let the existing bounded MathJax retry run.
+    if (isMath && batch.checkGlyphs && batch.doc.fonts && content.querySelectorAll) {
+      for (const glyph of content.querySelectorAll('mjx-c')) {
+        const rect = glyph.getBoundingClientRect();
+        if (!rect.width && !rect.height && !/^\p{Cf}+$/u.test(glyph.textContent || '')) {
+          batch.fontsPending = true;
+          return NaN;
+        }
+      }
+    }
     return Number.isFinite(fontSize) && fontSize > 0 && Number.isFinite(box.width) &&
       box.width > 0 && Number.isFinite(box.height) && box.height > 0
       ? box.width / fontSize : NaN;
   } catch (_) {
     // Invalid TeX remains subject to the ordinary rendering diagnostics.
     return NaN;
-  } finally { content?.remove(); }
+  } finally {
+    // Reading the rectangle itself can start a font load. In that case the
+    // entire synchronous projection (including any earlier widths) is provisional.
+    content?.remove();
+    if (batch?.doc?.fonts?.status === 'loading') batch.fontsPending = true;
+  }
+}
+async function mwbStableHandoutProjection(target, project, signal) {
+  const deadline = performance.now() + 15000;
+  for (let attempt = 0; ; attempt++) {
+    mwbThrowIfRenderAborted(signal);
+    let pending;
+    const result = mwbWithAnswerMeasurement(target, () => {
+      mwbAnswerMeasurement.checkGlyphs = true;
+      const value = project();
+      if (mwbAnswerMeasurement.fontsPending) pending = mwbAnswerMeasurement.doc.fonts;
+      return value;
+    });
+    if (!pending) return result;
+    // Release probes and answer caches before waiting. Never publish a fallback
+    // width just because the print document was still fetching its fonts.
+    if (attempt >= 2) throw new Error('填空测量时字体尚未稳定，请重新排版');
+    // MathJax installs glyph CSS at finishRenderMath. Font readiness by
+    // itself can still leave newly encountered symbols with zero advance.
+    if (typeof finishRenderMath === 'function')
+      await mwbBeforeDeadline(() => finishRenderMath(), deadline, '填空公式样式', signal);
+    await mwbBeforeDeadline(() => pending.ready, deadline, '填空测量字体加载', signal);
+  }
 }
 function mwbCacheAnswerMeasurement(cache, key, value) {
   if (cache.size >= MWB_ANSWER_MEASUREMENT_LIMIT) cache.delete(cache.keys().next().value);
@@ -1720,7 +1759,7 @@ const { paginatePrintDocument, printPaginationScript, printPaginationPartialScri
 // Every printed page is an explicit A4 sheet. Reject unbreakable over-height
 // blocks instead of clipping. An additional final blank PDF page is permitted;
 // do not shorten/remove legitimate student writing space to eliminate it.
-function paginatePrintDocument(root, allowPartialMath = false, preview = false, allowOverflowOmission = false) {
+function paginatePrintDocument(root, allowPartialMath = false, preview = false, allowOverflowOmission = false, placeStudentFirst = false) {
   if (!root || !root.ownerDocument) throw new Error('找不到 PDF 正文容器');
   const doc = root.ownerDocument;
   const layout = ['two-column', 'trial'].includes(root.getAttribute('data-mwb-layout'))
@@ -2166,10 +2205,42 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
     return true;
   };
 
+  const recordWhole = question => {
+    spaceChunks += question.querySelectorAll('.mwb-answer-space-chunk').length;
+    if (question.classList?.contains('mwb-handout-question')) intactHandoutGroups++;
+    else intactQuestions++;
+    questionPart = null;
+    return true;
+  };
+
+  // Only a normal single-column student preview may commit the measured unit
+  // directly. commitUnit checks the heading and question together. On failure
+  // neither counters nor content are committed. Undo a speculative empty page
+  // before letting the existing long-question and tall-heading rules decide.
+  const placeStudentUnit = (question, heading) => {
+    const prior = active(), part = questionPart;
+    const attempt = () => {
+      if (!commitUnit([question], null, heading)) return false;
+      if (heading) atomicCount++;
+      return recordWhole(question);
+    };
+    if (attempt()) return true;
+    if (prior.meaningful && sheets.length < 200) {
+      makePage();
+      if (attempt()) return true;
+      pages.pop();
+      sheets.pop().paper.remove();
+      page = prior.paper;
+      body = prior.body;
+    }
+    questionPart = part;
+    return false;
+  };
+
   // Short questions are tested as a complete printed unit. Only move to a
   // new page when the full question fits there; oversized questions fall back
   // to the semantic split rules and do not waste an entire current sheet.
-  const tryWholeQuestion = (question, heading) => {
+  const tryWholeQuestion = (question, heading, freshFit = false) => {
     ensureForcedPage();
     const attempt = () => {
       if (heading) body.appendChild(heading);
@@ -2178,14 +2249,10 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
         return false;
       }
       if (heading) { active().meaningful++; atomicCount++; }
-      spaceChunks += question.querySelectorAll('.mwb-answer-space-chunk').length;
-      if(question.classList?.contains('mwb-handout-question'))intactHandoutGroups++;
-      else intactQuestions++;
-      questionPart = null;
-      return true;
+      return recordWhole(question);
     };
     if (attempt()) return true;
-    if (active().meaningful && fitsOnFreshPage([question], null, heading)) {
+    if (active().meaningful && (freshFit || fitsOnFreshPage([question], null, heading))) {
       nextPage();
       if (attempt()) return true;
     }
@@ -2767,7 +2834,14 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
     if(!content?.children.length)throw new Error('内容块范围为空，不能执行严格分页');
     const blocks=Array.from(content.children);
     const forced=blocks.some(isPageBreak);
-    const short=!forced && fitsOnFreshPage([question]);
+    // Local experiment. In a one-column preview, try the actual unit with
+    // its heading first. A positive fresh-page result belongs only to this
+    // synchronous placement. The live commit and final ink audit still run.
+    const reuse = preview && layout === 'default' && !forced;
+    const placed = placeStudentFirst && reuse && !allowOverflowOmission && !forcedPagePending &&
+      question.classList.contains('mwb-handout-question') && placeStudentUnit(question, heading);
+    const together = !placed && reuse && !!heading && fitsOnFreshPage([question],null,heading);
+    const short = placed || (!forced && (together || fitsOnFreshPage([question])));
     if(question.classList.contains('mwb-handout-question'))handoutGroups++;
     if(forced){
       splitQuestions++;
@@ -2777,8 +2851,10 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
     }else if(short){
       // A very tall section heading is not part of the question's height.
       // It may occupy its own sheet, but must never force a short question to split.
-      if(heading && !fitsOnFreshPage([question],null,heading)){appendItem(heading);heading=null;}
-      if(!tryWholeQuestion(question,heading))throw new Error('短块整组试排不一致，已阻止拆分输出');
+      if (!placed) {
+        if(heading && !(reuse ? together : fitsOnFreshPage([question],null,heading))){appendItem(heading);heading=null;}
+        if(!tryWholeQuestion(question,heading,reuse))throw new Error('短块整组试排不一致，已阻止拆分输出');
+      }
     }else{
       // A first-page title/edition banner is a page header, not a prior question.
       // Avoid a title-only sheet, but never start after previous body content.
@@ -6353,7 +6429,7 @@ function divideRenderIssues(root, issues) {
   return { warnings, blockers };
 }
 
-async function waitForStableRender(root, source, stableMs = DEFAULTS.stableMs, timeoutMs = DEFAULTS.timeoutMs, signal) {
+async function waitForStableRender(root, source, stableMs = DEFAULTS.stableMs, timeoutMs = DEFAULTS.timeoutMs, signal, alignQuietEnd = false) {
   // MarkdownRenderer retains the is-collapsed state of [!answer]- and
   // [!student-note]-; expand BEFORE MathJax/geometry checks, including the
   // hidden-opacity teacher measurement layer.
@@ -6380,8 +6456,14 @@ async function waitForStableRender(root, source, stableMs = DEFAULTS.stableMs, t
   observer.observe(root, { subtree: true, attributes: true, childList: true, characterData: true });
   try {
     while (performance.now() < deadline) {
-      await wait(Math.min(100, Math.max(1, deadline - performance.now())), signal);
+      // The last 100 ms poll can overshoot a quiet window. Only shorten
+      // that timer, never the window itself or the retry cadence for blockers.
+      const now = performance.now();
+      const remaining = stableMs - (now - lastMutation);
+      const interval = alignQuietEnd && remaining > 0 ? Math.min(100, Math.ceil(remaining)) : 100;
+      await wait(Math.min(interval, Math.max(1, deadline - now)), signal);
       mwbThrowIfRenderAborted(signal);
+      if (alignQuietEnd && performance.now() >= deadline) break;
       // DOM mutations already make this iteration ineligible for success.
       // Avoid walking every formula/ancestor until the quiet window is reached.
       const stable = performance.now() - lastMutation >= stableMs;
@@ -6389,6 +6471,13 @@ async function waitForStableRender(root, source, stableMs = DEFAULTS.stableMs, t
         // An async embed may acquire its first formula after the initial render.
         if (!mathSettled && hasMathNodes()) {
           await settleResources(true);
+          lastMutation = performance.now();
+          continue;
+        }
+        // A late font can start without a DOM mutation. An earlier wake
+        // must not measure through that load. Reuse the same absolute deadline.
+        if (alignQuietEnd && fonts?.status === 'loading') {
+          await settleResources(false);
           lastMutation = performance.now();
           continue;
         }
@@ -17632,11 +17721,13 @@ class PreviewModal extends Modal {
     try {
       const session = this.ensureMediaSession();
       const first = await mwbExportHost.freezeMediaDom(session,root,{signal,nodes:this.mediaNodes});
-      warnings = await waitForStableRender(root, source, undefined, undefined, signal);
+      const alignQuietEnd = this.preparingEdition && this.documentMode && this.mode === 'student' &&
+        (stage === '教师专用块高度测量' || stage === '讲义预览');
+      warnings = await waitForStableRender(root, source, undefined, undefined, signal, alignQuietEnd);
       // Async renderers can attach images during settling. Freeze those before
       // measuring teacher heights, then wait for the frozen image to settle.
       const later = await mwbExportHost.freezeMediaDom(session,root,{signal,nodes:this.mediaNodes});
-      if (later.changed) warnings = await waitForStableRender(root, source, undefined, undefined, signal);
+      if (later.changed) warnings = await waitForStableRender(root, source, undefined, undefined, signal, alignQuietEnd);
       warnings = [...warnings,...first.warnings,...later.warnings];
       // Broken wiki-image embeds can leave a placeholder without any <img>.
       // Inspect the projected edition only, not the raw teacher Markdown.
@@ -18019,7 +18110,11 @@ class PreviewModal extends Modal {
           // (which may contain typed answers) enters the edition projection below.
           this.questionPlan=mwbHandoutQuestionPlan(this.markdown);
           if(this.questionPlan.errors.length)throw new Error(this.questionPlan.errors.map(e=>'第 '+e.line+' 行：'+e.message).join('；'));
-          const plan = mwbWithAnswerMeasurement(this.rendered, () => handoutPlan(withTitles(this.questionPlan.markdown), mode, this.solutionOptions));
+          const project = () => handoutPlan(withTitles(this.questionPlan.markdown), mode, this.solutionOptions);
+          const plan = mode === 'student'
+            ? await mwbStableHandoutProjection(this.rendered, project, signal)
+            : mwbWithAnswerMeasurement(this.rendered, project);
+          if (generation !== this.generation) return;
           let heights = [];
           if (mode === 'student' && plan.solutionCount) {
             this.status.setText(`正在测量长讲义的 ${plan.solutionCount} 个教师专用块…`);
@@ -18224,7 +18319,20 @@ class PreviewModal extends Modal {
     expandPrintCallouts(view);
     this.page.after(view);
     try {
-      const report = paginatePreviewDocument(view, false, true, !!this.overflowOmissionEnabled);
+      // Each placement reads layout synchronously. Keep the inactive duplicate
+      // out of those style recalculations only inside the inert student worker.
+      // Restore it even on failure, before any further geometry or print checks.
+      const source = this.preparingEdition && this.documentMode && this.mode === 'student' &&
+        this.layout === 'default' && !this.overflowOmissionEnabled && this.modalEl?.inert &&
+        !this.page.hidden ? this.page : null;
+      let report;
+      try {
+        if (source) source.hidden = true;
+        report = paginatePreviewDocument(view, false, true, !!this.overflowOmissionEnabled,
+          this.documentMode && this.mode === 'student');
+      } finally {
+        if (source) source.hidden = false;
+      }
       this.previewPages = view;
       this.previewPaginationReport = report;
       this.updateQuestionBounds();

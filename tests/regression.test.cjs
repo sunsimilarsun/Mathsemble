@@ -463,10 +463,12 @@ test('opening a saved PDF checks vault file identity and uses system default vie
 });
 test('A4 preview maintains source geometry and PDF export path independently',()=>{
   assert.match(js,/const \{ pdfBufferFromHtml, paginatePreviewDocument \} =/);
-  assert.match(js,/function paginatePrintDocument\(root, allowPartialMath = false, preview = false, allowOverflowOmission = false\)/);
+  assert.match(js,/function paginatePrintDocument\(root, allowPartialMath = false, preview = false, allowOverflowOmission = false, placeStudentFirst = false\)/);
   assert.match(js,/if \(!preview\) doc\.head\.appendChild\(paper\);/);
   assert.match(js,/const view = this\.rendered\.cloneNode\(true\);/);
-  assert.match(js,/paginatePreviewDocument\(view, false, true, !!this\.overflowOmissionEnabled\)/);
+  assert.match(js,/paginatePreviewDocument\(view, false, true, !!this\.overflowOmissionEnabled,\s*this\.documentMode && this\.mode === 'student'\)/);
+  assert.match(js,/const placed = placeStudentFirst && reuse && !allowOverflowOmission && !forcedPagePending/);
+  assert.match(js,/const reuse = preview && layout === 'default' && !forced/);
   assert.match(js,/this\.page\.classList\.add\('mwb-preview-source'\)/);
   assert.match(js,/this\.page\.classList\.remove\('mwb-preview-source'\)/);
   assert.match(js,/return await exportHtml\(this\.rendered, title, typographyCss, this\.rendered\.ownerDocument \|\| document/);
