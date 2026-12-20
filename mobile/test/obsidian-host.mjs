@@ -308,7 +308,7 @@ export async function runCases(extraCases,manifest) {
   });
   await run('Android numbers reading and live preview occurrences without editing source',{reading:true},async h=>{
     const {reader,instance}=h;
-    const source='##### 【例3】\n![[题库/A]]\n\n<!-- 题目 -->\n\n手写题干';
+    const source='##### 【例3】\n!![[题库/A]]\n\n!![]\n\n手写题干';
     const card=h.addCard('A');
     reader.file=h.file('讲义/课堂.md',source);
     h.app.metadataCache.getFileCache=file=>({frontmatter:file===card?{type:'题卡'}:{type:'讲义'}});
@@ -523,7 +523,7 @@ export async function runCases(extraCases,manifest) {
     const {markdown}=await service.compile(view.plan,view.index);
     ok(markdown.includes('共同条件')&&markdown.includes('ONE')&&!markdown.includes('TWO'),'selected source content');
     const saved=h.nodes.get(await service.exportMarkdown(view.plan,view.index)).content;
-    ok(saved.includes('<!-- 题目 -->')&&!saved.includes('mwb-auto-question-number'),'selected fragment should renumber on reopen');
+    ok(saved.includes('!![]')&&!saved.includes('mwb-auto-question-number'),'selected fragment should renumber on reopen');
     equal(item.content,original,'source bytes preserved');
   });
   await run('Android installed blueprints allow more than 10,000 source records with a matching Web Crypto digest',{},async h=>{
