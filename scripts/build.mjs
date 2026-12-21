@@ -2,8 +2,8 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { synchronizePrintCss } from './print-css.mjs';
 
-// Runtime code stays in tracked src/plugin.js. Only its embedded printing CSS
-// literal is generated from styles.css. Never recover code from prebuilt main.js.
+// Assemble tracked runtime modules and printing CSS into src/plugin.js.
+// Never recover code from prebuilt main.js.
 const root = resolve(import.meta.dirname, '..');
 const input = resolve(root, 'src/plugin.js');
 const output = resolve(root, 'main.js');
@@ -13,6 +13,10 @@ if (!existsSync(input)) {
 if (!existsSync(resolve(root, 'styles.css'))) throw new Error('Missing styles.css; cannot generate printing stylesheet');
 const original = readFileSync(input, 'utf8');
 let source = original.replace(/\r\n?/g, '\n');
+if (source.includes('/* MWB_READING_START */') || source.includes('/* MWB_READING_END */')) {
+  const {synchronizeReading} = await import('./reading-modules.mjs');
+  source = synchronizeReading(source,root);
+}
 if (source.includes('/* MWB_HANDOUT_EMBEDS_START */')) {
   const embeds = readFileSync(resolve(root,'src/handout-embeds.cjs'),'utf8').replace(/\r\n?/g,'\n');
   source = source.replace(/\/\* MWB_HANDOUT_EMBEDS_START \*\/[\s\S]*?\/\* MWB_HANDOUT_EMBEDS_END \*\//,

@@ -1,5 +1,5 @@
 /** Runs in Chromium. The Obsidian adapter is simulated; all DOM, timers and IndexedDB are real. */
-export async function runCases(extraCases,manifest) {
+export async function runCases(extraCases,manifest,{onlyExtra=false}={}) {
   const code = await (await fetch('/main.js')).text();
   const results = [];
   HTMLElement.prototype.createEl = function(tag,{text,cls,attr,type}={}) {
@@ -167,6 +167,8 @@ export async function runCases(extraCases,manifest) {
     finally { if(host) await host.close(); }
   }
   const button=(row,label)=>[...row.querySelectorAll('button')].find(x=>x.textContent===label);
+  const suite={run,ok,equal,rejects,until,button};
+  if (onlyExtra) { await extraCases(suite); return results; }
   const ids=(view)=>[...view.results.querySelectorAll('[data-source-path]')].map(x=>x.dataset.sourcePath);
   const juniorQuestions='数学教学/初中题库', seniorQuestions='数学教学/高中题库';
   const juniorKnowledge='数学教学/初中知识', seniorKnowledge='数学教学/高中知识';
@@ -650,6 +652,6 @@ export async function runCases(extraCases,manifest) {
       await reopen.instance.assemblyService.browseIndex();ok(reopen.reads.includes('题库/A.md'),'rebuild after clear');
     } finally {await reopen.close();await other.close();}
   });
-  await extraCases?.({run,ok,equal,rejects,until,button});
+  await extraCases?.(suite);
   return results;
 }

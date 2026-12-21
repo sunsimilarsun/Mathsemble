@@ -34,7 +34,7 @@ function registerReading(plugin) {
       if (!views.has(view)) { controller.dispose(); controllers.delete(view); }
     }
     for (const view of views) {
-      if (!controllers.has(view)) controllers.set(view, new MwbReadingAnswerController(view));
+      if (!controllers.has(view)) controllers.set(view, new MwbReadingAnswerController(view,plugin));
       else controllers.get(view).sync();
     }
   };
@@ -87,7 +87,9 @@ function registerNumberSettings(plugin, service, refresh) {
 export default class MathsembleMobile extends Plugin {
   async onload() {
     if (!Platform.isAndroidApp) return;
-    const {showQuestionNumbers, embeddedCardDisplay} = (await this.loadData()) || {};
+    const {showQuestionNumbers, embeddedCardDisplay, numberedQuestionDisplay} = (await this.loadData()) || {};
+    this.embeddedCardDisplay=embeddedCardDisplay;
+    this.numberedQuestionDisplay=numberedQuestionDisplay;
     this.showQuestionNumbers = showQuestionNumbers !== false;
     document.body.classList.add('mathsemble-mobile-active');
     this.register(() => document.body.classList.remove('mathsemble-mobile-active'));

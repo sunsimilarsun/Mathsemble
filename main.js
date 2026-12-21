@@ -277,7 +277,8 @@ function mwbNormalizePrintBlanks(source) {
 
 // Shared source context for edition projection, measuring and answer tokens.
 // Quote depth is structural; fenced/indented code is never teaching syntax.
-function mwbMarkdownLines(markdown, {renderMathGuard = false} = {}) {
+function mwbMarkdownLines(markdown, {renderMathGuard = false,
+  calloutHeader = /^ {0,3}\[!([\w-]+)\]([+-])?(?:[ \t]+(.*))?\s*$/} = {}) {
   const lines = String(markdown).replace(/\r\n?/g, '\n').split('\n');
   let yaml = lines[0]?.replace(/^\uFEFF/, '').trim() === '---', fence = null, displayMath = false, offset = 0;
   const inlineContext = {renderMathGuard};
@@ -369,7 +370,7 @@ function mwbMarkdownLines(markdown, {renderMathGuard = false} = {}) {
       paragraph = false;
       return record;
     }
-    const header = !startsLiteral && depth && /^ {0,3}\[!([\w-]+)\]([+-])?(?:[ \t]+(.*))?\s*$/.exec(record.body);
+    const header = !startsLiteral && depth && calloutHeader.exec(record.body);
     if (header) record.callout = {type:header[1].toLowerCase(), title:(header[3] || '').trim(), teacherOnly:header[2] === '-'};
     record.scan = mwbScanTypedLine(line, false, inlineContext);
     displayMath = record.scan.displayMath;
@@ -384,8 +385,8 @@ function mwbMarkdownLines(markdown, {renderMathGuard = false} = {}) {
     return record;
   });
 }
-function mwbCalloutDocument(markdown) {
-  const lines = mwbMarkdownLines(markdown), blocks = [], stack = [];
+function mwbCalloutDocument(markdown,calloutHeader) {
+  const lines = mwbMarkdownLines(markdown,{calloutHeader}), blocks = [], stack = [];
   for (const row of lines) {
     if (row.yaml) continue;
     while (stack.length && (row.depth < stack.at(-1).depth ||
@@ -941,6 +942,9 @@ function mwbVerifyAnswerIcons(root,batch) {
 }
 
 const mwbJointRunStats=new WeakMap();
+function mwbNativeMarkdown(app,source,target,sourcePath,owner) {
+  return MarkdownRenderer.render(app,mwbTikzPreamble(source),target,sourcePath,owner);
+}
 async function mwbRenderMarkdown(app, source, target, sourcePath, component, timeoutMs = mwbRenderBudget(source), signal, offscreenTikz = false, batchAnswerIcons = false) {
   mwbThrowIfRenderAborted(signal);
   const deadline = performance.now() + timeoutMs;
@@ -964,8 +968,7 @@ async function mwbRenderMarkdown(app, source, target, sourcePath, component, tim
       const joint=mwbJointRunStats.get(target);
       if(joint && ++joint.renders!==1)
         throw new Error('同版渲染期间图标状态已变，请重新导出。');
-      const run = () => MarkdownRenderer.render(app, mwbTikzPreamble(mwbProjectPageBreaks(source)),
-        staging, sourcePath, owner);
+      const run = () => mwbNativeMarkdown(app,mwbProjectPageBreaks(source),staging,sourcePath,owner);
       if (!icons) return run();
       mwbAnswerIconBatches.set(staging,icons);
       try { return run(); }
@@ -1006,8 +1009,8 @@ function mwbSpaceTargets(blocks, options = {}) {
     return true;
   });
 }
-function mwbProjectCallouts(markdown, mode, options = {}, spaces = false, measurement = false) {
-  const parsed = mwbCalloutDocument(markdown), targets = mwbSpaceTargets(parsed.blocks, options);
+function mwbProjectCallouts(markdown, mode, options = {}, spaces = false, measurement = false, parse = mwbCalloutDocument) {
+  const parsed = parse(markdown), targets = mwbSpaceTargets(parsed.blocks, options);
   const headers = new Map(parsed.blocks.map(block => [block.start, block]));
   const targetIndex = new Map(targets.map((block,index) => [block.id,index]));
   const output = [], visible = [];
@@ -1040,7 +1043,9 @@ function mwbProjectCallouts(markdown, mode, options = {}, spaces = false, measur
     const previousPrefix = /^(?: {0,3}>[ \t]?)+/.exec(output.at(-1) || '')?.[0] || '';
     const previousDepth = (previousPrefix.match(/>/g) || []).length;
     if (previousDepth >= block.depth) output.push('> '.repeat(block.depth - 1).trimEnd());
-    output.push(row.line.replace(/(\[![\w-]+\])[+-]?/i, '$1+'));
+    // The parser has already verified this header. Only change its fold mark.
+    const marker = row.line.indexOf(']') + 1;
+    output.push(row.line.slice(0,marker) + '+' + row.line.slice(marker).replace(/^[+-]/,''));
   }
   return {markdown:output.join('\n'), targets, blocks:visible};
 }
@@ -1706,8 +1711,671 @@ function mwbDecorateReadingTypedSlots(element,source){
   return count;
 }
 
+/* MWB_READING_START */
+const mwbReadingSource = (() => { const module = {exports:{}};
+'use strict';
+
+// The existing Markdown engine owns all marker parsing. In continuous reading
+// an answer- is the only visible minus block, and a hidden ancestor owns its
+// entire subtree. Keep ordinary Callouts native, including their +/- spelling.
+module.exports = function createReadingSource({
+  parseCallouts, projectCallouts, describe, stripFrontmatter, rewriteAnswers, normalizeBlanks,
+  withMeasurement, withCardTitles, cardDisplay, expandEmbeds, isQuestionNote, scopeFor, watch,
+  beforeDeadline, metadata, inlineNumber, scanLines, mediaIn
+}) {
+  function visibleSource(source) {
+    const projected=projectCallouts(source,'teacher',{teacherVisibleCallouts:[]});
+    const original=source.split('\n');
+    const lines=projected.markdown.split('\n');
+    const headers=parseCallouts(projected.markdown).blocks;
+    if (headers.length!==projected.blocks.length) throw new Error('全文渲染的引用框数量与原文不一致');
+    for (let i=0;i<headers.length;i++) {
+      const block=projected.blocks[i], header=headers[i];
+      if (header.type!==block.type || header.depth!==block.depth)
+        throw new Error('全文渲染的引用框层级与原文不一致');
+      if (!block.teacherOnly) lines[header.start]=original[block.start];
+    }
+    return {markdown:lines.join('\n'),blocks:projected.blocks.map(describe),
+      answers:projected.blocks.filter(b=>b.teacherOnly).map(describe)};
+  }
+
+  // A hidden reference must not fetch an unrelated file or make a broken
+  // hidden link block reading. Retain quote depth and offsets for the host's
+  // cached heading/block positions. No original text is written back.
+  function forExpansion(text) {
+    if (!text.includes('![')) return text;
+    const {lines,blocks}=parseCallouts(text);
+    let end=0;
+    for (const block of blocks) {
+      if (block.start<end || !block.teacherOnly || block.type==='answer') continue;
+      end=block.end;
+      for (let i=block.start;i<end;i++) {
+        const row=lines[i];
+        const keep=i===block.start ? row.prefix+'[!'+block.type+']-' : row.prefix;
+        row.line=keep.padEnd(row.line.length,' ');
+      }
+    }
+    return end ? lines.map(r=>r.line).join('\n') : text;
+  }
+
+  // Only the active note and the Markdown files actually reached by its
+  // references are read. Watch from before the first read until the view
+  // closes. A reference used many times still has one immutable input.
+  async function read({app,file,path,signal,check,pause,observe,onChange,dependencies}) {
+    const vault=app.vault, scope=scopeFor(app,file);
+    const files=new Map(), deadline=performance.now()+60000;
+    observe(watch(vault,scope,onChange,()=>Array.from(dependencies)));
+    const load=async note=>{
+      check();
+      if (files.has(note.path)) return files.get(note.path).prepared;
+      const key=note.path;
+      dependencies.add(key);
+      const text=await beforeDeadline(()=>vault.read(note),Math.min(deadline,performance.now()+15000),'读取正文和嵌入',signal);
+      check();
+      if (typeof text!=='string' || note.path!==key || vault.getAbstractFileByPath(key)!==note)
+        throw new Error('正文或嵌入已变化，请重新渲染。');
+      const prepared=forExpansion(text);
+      files.set(key,{note,text,prepared});
+      if (files.size%12===0) await pause();
+      return prepared;
+    };
+    const input=await load(file);
+    await pause();
+    let resolved=0;
+    const resolveLink=async(link,from)=>{
+      check();
+      // Repeated references do not hit the file reader, but expansion must
+      // still give a cancel or file-open event a chance to run.
+      if (++resolved%32===0) await pause();
+      const dest=scope.resolveLink(link,from);
+      if (dest?.path) dependencies.add(dest.path);
+      return dest;
+    };
+    const expanded=await beforeDeadline(()=>expandEmbeds(input,path,{
+      resolveLink,readFile:load,selectSubpath:scope.selectSubpath,isQuestionNote:text=>isQuestionNote(metadata(text))
+    }),deadline,'展开嵌入',signal);
+    check();
+    let checked=0;
+    for (const [key,{note,text}] of files) {
+      check();
+      const again=await beforeDeadline(()=>vault.read(note),Math.min(deadline,performance.now()+15000),'核对正文和嵌入',signal);
+      check();
+      if (again!==text || note.path!==key || vault.getAbstractFileByPath(key)!==note)
+        throw new Error('读取期间正文或嵌入已变化，请重新渲染。');
+      if (++checked%12===0) await pause();
+    }
+    return {expandedMarkdown:expanded.markdown,embeddedCards:expanded.embeddedCards || []};
+  }
+
+  function project(snapshot,target,preferences={}) {
+    const embedded=cardDisplay(preferences.embeddedCardDisplay);
+    const numbered=cardDisplay(preferences.numberedQuestionDisplay ?? preferences.embeddedCardDisplay);
+    const cards=(snapshot.embeddedCards||[]).filter(c=>c.quoted?embedded.showTitle:numbered.showTitle);
+    const input=withCardTitles(snapshot.expandedMarkdown,cards);
+    const visible=visibleSource(stripFrontmatter(input));
+    const markdown=withMeasurement(target,()=>normalizeBlanks(rewriteAnswers(visible.markdown,'teacher')));
+    return {markdown,blocks:visible.blocks,answers:visible.answers,showNumbers:preferences.showQuestionNumbers!==false};
+  }
+
+  function finishEmbeds(root,showNumbers) {
+    for (const end of root.querySelectorAll('span[data-mwb-embed-end]')) {
+      const holder=end.parentElement;
+      end.remove();
+      if (holder!==root && holder.matches('p,div.el-p') && !holder.children.length && !holder.textContent.trim()) holder.remove();
+    }
+    for(const number of root.querySelectorAll('span.mwb-auto-question-number,span.mwb-question-set-number')) {
+      const heading=number.closest('h5,h6');
+      if(!heading || heading.closest('code,pre') || !/^[1-9]\d*\.$/.test(number.textContent.trim())) continue;
+      const standalone=heading.textContent.trim()===number.textContent.trim() &&
+        !heading.querySelector('img,mjx-container,.math,.katex,svg');
+      if (!standalone) {if(!showNumbers) number.remove();continue;}
+      const parent=heading.parentElement;
+      const wrapper=parent!==root && parent.matches('div') && parent.children.length===1 &&
+        parent.textContent.trim()===heading.textContent.trim() ? parent : heading;
+      if(number.matches('.mwb-auto-question-number')) inlineNumber(wrapper,showNumbers?number.textContent.trim():null);
+      else if(!showNumbers) wrapper.remove();
+    }
+  }
+
+  function requirements(markdown) {
+    const lines=scanLines(markdown,{renderMathGuard:true});
+    let math=0, diagrams=0, fence=null;
+    for (const row of lines) {
+      if (row.yaml) continue;
+      if (!row.code) { fence=null; math+=row.scan?.mathCount || 0; continue; }
+      const mark=/^ {0,3}(`{3,}|~{3,})(.*)$/.exec(row.body);
+      if (!mark) continue;
+      if (fence && row.depth===fence.depth && mark[1][0]===fence.mark[0] &&
+          mark[1].length>=fence.mark.length && !mark[2].trim()) { fence=null; continue; }
+      if (fence && row.depth>=fence.depth) continue;
+      fence={mark:mark[1],depth:row.depth};
+      if (/^tikz(?:jax)?$/i.test(mark[2].trim())) diagrams++;
+    }
+    // Count declared, visible bitmap occurrences with the existing Markdown
+    // resource scanner. A late host processor may not have inserted its img yet.
+    const images=mediaIn(markdown).dependencies.filter(item=>item.status==='declared' &&
+      (/\.(?:png|jpe?g|webp|bmp|avif|gif|ico)(?:$|[?#])/i.test(item.target) ||
+        /^data:image\//i.test(item.target))).length;
+    return {math,diagrams,images};
+  }
+  return {read,project,finishEmbeds,requirements};
+};
+
+return module.exports; })();
+const mwbReadingRender = (() => { const module = {exports:{}};
+'use strict';
+
+function inspect(root, expected) {
+  const formulas=Array.from(root.querySelectorAll('mjx-container,.MathJax,.katex,math')).filter(
+    n=>!n.parentElement?.closest('mjx-container,.MathJax,.katex,math,svg'));
+  const diagrams=Array.from(root.querySelectorAll('.block-language-tikz,.block-language-tikzjax'));
+  const images=Array.from(root.querySelectorAll('img'));
+  const unloaded=images.filter(img=>!img.complete || !img.naturalWidth);
+  if (unloaded.some(img=>img.complete && (img.currentSrc || img.getAttribute('src'))))
+    throw new Error('图片加载失败，请检查原文中的图片链接。');
+  const waitingEmbed=Array.from(root.querySelectorAll('.internal-embed,.markdown-embed')).some(el=>
+    !el.matches('.is-loaded,img,svg') && !el.querySelector('img,svg,.markdown-embed-content:not(:empty)'));
+  const raw=Array.from(root.querySelectorAll('.math-inline,.math-block')).some(node=>
+    !node.matches('mjx-container,.MathJax,.katex,math') && !node.querySelector('mjx-container,.MathJax,.katex,math'));
+  if (root.querySelector('.mjx-merror,mjx-merror,[data-mjx-error],[data-mml-node="merror"],.MathJax_Error,.katex-error'))
+    throw new Error('公式渲染出错，请检查原文中的数学公式。');
+  if (root.querySelector('.tikzjax-error,.tikzjax-warning-chip[title^="TeX reported: "]'))
+    throw new Error('TikZ 编译出错，请检查原图。');
+  if (root.querySelector('.is-error.internal-embed,.internal-embed .embed-error,.markdown-embed-error'))
+    throw new Error('嵌入内容加载失败，请检查原文链接。');
+  let pending='';
+  if (root.ownerDocument.fonts?.status==='loading') pending='字体';
+  else if (unloaded.length || images.length<expected.images)
+    pending='图片（'+(unloaded.length+Math.max(0,expected.images-images.length))+' 张）';
+  else if (raw || expected.math>formulas.length) pending='数学公式';
+  else if (diagrams.length<expected.diagrams || diagrams.some(el=>!el.querySelector('svg')) ||
+    root.querySelector('.tikzjax-placeholder,pre code.language-tikz,pre code.language-tikzjax')) pending='TikZ 图形';
+  else if (waitingEmbed || root.querySelector('[aria-busy="true"],.markdown-embed .markdown-embed-content:empty'))
+    pending='嵌入内容';
+  return {pending,images,formulas,diagrams};
+}
+
+// One host render keeps link definitions, footnotes, TeX and plugin extensions
+// in the same Markdown context. The connected node belongs to this job alone.
+module.exports = function createReadingRenderer({
+  native, beforeDeadline, signals, deadlines, bindCallouts, finishMath, budgetFor,
+  source, layoutOptions
+}) {
+  async function populate(job,plan) {
+    const {app,path,owner,signal,check,root,pause}=job;
+    const budget=budgetFor(plan.markdown);
+    job.expected=source.requirements(plan.markdown);
+    job.budget=budget;
+    const deadline=performance.now()+budget;
+    if (job.expected.diagrams) root.classList.add('tikzjax-offscreen');
+    signals.set(root,signal);
+    deadlines.set(root,deadline);
+    try {
+      await beforeDeadline(()=>native(app,plan.markdown,root,path,owner),deadline,'全文 Markdown 渲染',signal);
+      check();
+      source.finishEmbeds(root,plan.showNumbers);
+      // The '-' in source, not a recycled host fold state, selects answers.
+      // Only these verified blocks are opened. Leave ordinary notes alone.
+      let answers;
+      try { answers=bindCallouts(root,{blocks:plan.blocks,targets:plan.answers}); }
+      catch { throw new Error('引用框的类型、数量或嵌套层级与原文不符，请检查引用边界。'); }
+      for (const answer of answers) {
+        answer.classList.remove('is-collapsed');
+        if (answer.getAttribute('aria-expanded')==='false') answer.setAttribute('aria-expanded','true');
+        const content=answer.querySelector(':scope > .callout-content');
+        if (!content) throw new Error('答案框没有正文容器，请检查原文。');
+        if (content.style.display==='none') content.style.removeProperty('display');
+        if (content.getAttribute('aria-hidden')==='true') content.removeAttribute('aria-hidden');
+      }
+      await pause();
+      for (const el of root.querySelectorAll('img')) if(el.loading==='lazy') el.loading='eager';
+    } finally {
+      signals.delete(root);
+      deadlines.delete(root);
+    }
+  }
+
+  async function prepare(job,deadline) {
+    const {root,expected,signal,check}=job;
+    if ((expected.math || root.querySelector('.math,mjx-container')) && typeof finishMath==='function') {
+      await beforeDeadline(()=>finishMath(),deadline,'公式排版',signal);
+      check();
+    }
+  }
+  async function resources(job,deadline) {
+    const {root,expected,signal,check,pause,decoded}=job;
+    const fonts=root.ownerDocument.fonts;
+    // Discover font requests before awaiting FontFaceSet.ready. Read no
+    // block heights until the load, decode and quiet-state checks complete.
+    void root.offsetWidth;
+    if (fonts?.ready) await beforeDeadline(()=>fonts.ready,deadline,'字体加载',signal);
+    check();
+    const current=inspect(root,expected);
+    for (const img of current.images) if (img.loading==='lazy') img.loading='eager';
+    if (current.pending) return current;
+    // Release the transient off-screen hint before checking final geometry.
+    if (root.classList.contains('tikzjax-offscreen')) root.classList.remove('tikzjax-offscreen');
+    for (let i=0;i<current.images.length;i+=16) {
+      const slice=current.images.slice(i,i+16);
+      await beforeDeadline(()=>Promise.all(slice.map(async img=>{
+        const key=img.currentSrc||img.src;
+        if (typeof img.decode!=='function' || decoded.get(img)===key) return;
+        try {await img.decode();decoded.set(img,key);}
+        catch {if(key===(img.currentSrc||img.src)) throw new Error('图片无法解码，请检查原图。');}
+      })),deadline,'图片解码',signal);
+      check();
+      if (i+16<current.images.length) await pause();
+    }
+    if (!job.optionsReady) {
+      job.optionsReady=true;
+      layoutOptions(root);
+    }
+    return current;
+  }
+  return {populate,prepare,resources};
+};
+
+return module.exports; })();
+const mwbReadingGeometry = (() => { const module = {exports:{}};
+'use strict';
+
+// One read pass only touches layout, never writes a per-block style. Coordinates
+// are expressed in unscaled CSS pixels, relative to the same paper column on
+// both platforms. Keep nested rectangles separate from top-level flow metrics.
+async function measure(root, sheet, resources, check, pause) {
+  const page=sheet.getBoundingClientRect(), frame=root.getBoundingClientRect();
+  const css=sheet.ownerDocument.defaultView.getComputedStyle(sheet);
+  const left=parseFloat(css.paddingLeft)+parseFloat(css.borderLeftWidth);
+  const right=parseFloat(css.paddingRight)+parseFloat(css.borderRightWidth);
+  const expected=page.width-left-right;
+  if (!(expected>0) || Math.abs(page.width-210*96/25.4)>0.5 || Math.abs(frame.width-expected)>0.5 ||
+      Math.abs(frame.left-page.left-left)>0.5 || Math.abs(page.right-frame.right-right)>0.5)
+    throw new Error('当前视图没有得到固定的 A4 版心宽度，已停止测高。');
+  const figures=resources.diagrams.map(d=>d.querySelector('svg'));
+  const media=[...resources.images,...resources.formulas,...figures];
+  const children=root.querySelectorAll(':scope > *,h1,h2,h3,h4,h5,h6,p,li,ol,ul,blockquote,pre,table,tr,hr,figure,'+
+    '.callout,.callout-title,.callout-content,.mwb-handout-question,.mwb-exam-question-content,.math-block,'+
+    '.internal-embed,.block-language-tikz,.block-language-tikzjax,img');
+  const records=[], indexes=new WeakMap();
+  const blocks=[];
+  let previous=0;
+  for (let i=0;i<media.length+children.length;i++) {
+    if (i && i%96===0) { await pause(); check(); }
+    if (i<media.length) {
+      // A user can collapse an ordinary '+' note after reading it. The
+      // native fold is a genuine layout change, not a failed asset.
+      if (media[i]?.closest('.callout.is-collapsed > .callout-content')) continue;
+      const box=media[i]?.getBoundingClientRect();
+      if (!(box?.width>0 && box.height>0)) return null;
+      continue;
+    }
+    const el=children[i-media.length];
+    if (el.matches('script,style,template,link,meta,.mwb-page-break,[data-mwb-embed-end]') ||
+        el.closest('svg,mjx-container,.katex,math')) continue;
+    const r=el.getBoundingClientRect();
+    if (!r.height && !el.matches('hr')) continue;
+    const top=r.top-frame.top, bottom=r.bottom-frame.top;
+    if (![top,bottom,r.width,r.height].every(Number.isFinite) || r.height<0)
+      throw new Error('正文中出现无法测量的布局块。');
+    let parent=el.parentElement;
+    while (parent && parent!==root && !indexes.has(parent)) parent=parent.parentElement;
+    const parentIndex=indexes.get(parent) ?? null;
+    const item={index:records.length,parent:parentIndex,kind:el.matches('.callout')?'callout':el.localName,
+      top,bottom,height:r.height,width:r.width,left:r.left-frame.left};
+    if (parentIndex===null) {
+      item.gapBefore=top-previous;
+      previous=bottom;
+      blocks.push(item.index);
+    }
+    indexes.set(el,item.index);
+    records.push(Object.freeze(item));
+  }
+  check();
+  // Some host extensions emit a single text node instead of a paragraph.
+  // Keep this as one real layout block without wrapping or editing the text.
+  if (!records.length && frame.height>0 && root.textContent.trim()) {
+    records.push(Object.freeze({index:0,parent:null,kind:'text',top:0,bottom:frame.height,
+      height:frame.height,width:frame.width,left:0,gapBefore:0}));
+    blocks.push(0);
+  }
+  if (frame.height===0 && root.textContent.trim() && !root.querySelector('style,script'))
+    throw new Error('正文尚无可测高度。');
+  const extra=Math.max(0,root.scrollWidth-frame.width-0.5);
+  return Object.freeze({paperWidth:page.width,paperHeight:page.height,width:frame.width,height:frame.height,
+    marginLeft:left,marginRight:right,
+    scrollWidth:Math.max(page.width,frame.left-page.left+frame.width+extra),
+    contentWidth:root.scrollWidth,records:Object.freeze(records),blocks:Object.freeze(blocks),
+    images:resources.images.length,formulas:resources.formulas.length,diagrams:figures.length});
+}
+
+function same(a,b) {
+  if (!a || a.records.length!==b.records.length ||
+      ['paperWidth','paperHeight','marginLeft','marginRight','width','height','contentWidth','images','formulas','diagrams'].some(key=>a[key]!==b[key])) return false;
+  return a.records.every((before,i)=>{
+    const after=b.records[i];
+    return before.kind===after.kind && before.parent===after.parent &&
+      ['left','top','height','width'].every(key=>Math.abs(before[key]-after[key])<0.1);
+  });
+}
+
+module.exports = {measure,same};
+
+return module.exports; })();
+const mwbReadingSession = (() => { const module = {exports:{}};
+'use strict';
+
+// A session owns exactly one source, render tree and cancellation signal.
+// It exposes no committed geometry until two complete samples agree.
+module.exports = function createReadingSession({
+  source, renderer, geometry, createOwner, releaseOwner, aborted, abortError, wait
+}) {
+  return class ReadingSession {
+    constructor({plugin,view,root,sheet,live,progress,ready,failed,onChange}) {
+      this.plugin=plugin;
+      this.app=plugin.app;
+      this.file=view.file;
+      this.path=this.file.path;
+      this.root=root;
+      this.sheet=sheet;
+      this.live=live;
+      this.progress=progress;
+      this.ready=ready;
+      this.failed=failed;
+      this.onChange=onChange;
+      this.abort=new AbortController();
+      this.signal=this.abort.signal;
+      this.owner=createOwner(plugin);
+      this.version=0;
+      this.updating=true;
+      this.measurement=null;
+      this.decoded=new WeakMap();
+      this.dependencies=new Set();
+      this.observe=unwatch=>{this.unwatch=unwatch;};
+      this.check=()=>{
+        aborted(this.signal);
+        if (!this.live()) throw abortError();
+      };
+      this.pause=async()=>{await wait(0,this.signal);this.check();};
+      this.invalidate=()=>{
+        if (!this.live() || this.signal.aborted) return;
+        this.version++;
+        if (this.updating) return;
+        this.updating=true;
+        this.measurement=null;
+        this.progress('正文布局已变化，正在重新测高…');
+        this.settle().catch(this.failed);
+      };
+    }
+    async start() {
+      await this.pause();
+      const snapshot=await source.read(this);
+      this.check();
+      this.progress('正在整理正文和答案…');
+      await this.pause();
+      const plan=source.project(snapshot,this.root,this.plugin);
+      this.progress('正在渲染全文…');
+      await this.pause();
+      await renderer.populate(this,plan);
+      this.check();
+      this.progress('等待字体、公式和图形…');
+      const {root,invalidate}=this, doc=root.ownerDocument;
+      this.mutations=new doc.defaultView.MutationObserver(invalidate);
+      this.mutations.observe(root,{childList:true,subtree:true,attributes:true,characterData:true,
+        attributeFilter:['class','style','src','srcset','width','height','aria-busy','hidden','open','viewBox']});
+      if (doc.defaultView.ResizeObserver) {
+        this.resize=new doc.defaultView.ResizeObserver(invalidate);
+        this.resize.observe(root);
+        this.resize.observe(this.sheet);
+      }
+      for (const name of ['load','error']) root.addEventListener(name,invalidate,true);
+      for (const name of ['loading','loadingdone','loadingerror']) doc.fonts?.addEventListener?.(name,invalidate);
+      await this.settle();
+    }
+    async settle() {
+      const {root,sheet,signal,check,pause}=this;
+      const deadline=performance.now()+this.budget;
+      let reason='布局尚未稳定', previous=null, previousVersion=-1;
+      await renderer.prepare(this,deadline);
+      check();
+      sheet.style.transform='none';
+      while (performance.now()<deadline) {
+        check();
+        const revision=this.version;
+        await wait(80,signal);
+        check();
+        if (revision!==this.version) continue;
+        const resources=await renderer.resources(this,deadline);
+        check();
+        if (resources.pending) {
+          reason=resources.pending+'尚未就绪';
+          this.progress('正在等待'+resources.pending+'…');
+          previous=null;
+          continue;
+        }
+        if (this.mutations.takeRecords().length) this.version++;
+        if (revision!==this.version || root.ownerDocument.fonts?.status==='loading') continue;
+        this.progress('正在核对正文块高度…');
+        const current=await geometry.measure(root,sheet,resources,check,pause);
+        check();
+        if (this.mutations.takeRecords().length) this.version++;
+        if (revision!==this.version || root.ownerDocument.fonts?.status==='loading') continue;
+        if (performance.now()>=deadline) break;
+        if (!current) {
+          previous=null;
+          reason='图片、公式或 TikZ 尚无有效尺寸';
+          this.progress(reason+'…');
+          continue;
+        }
+        if (previousVersion===revision && geometry.same(previous,current)) {
+          this.measurement=current;
+          this.updating=false;
+          this.ready(current);
+          return;
+        }
+        previous=current;previousVersion=revision;reason='布局尚未稳定';
+      }
+      throw new Error('全文渲染超时，'+reason+'。');
+    }
+    stop() {
+      if (this.signal.aborted) return;
+      this.abort.abort(abortError());
+      this.unwatch?.();
+      this.mutations?.disconnect();
+      this.resize?.disconnect();
+      for (const name of ['load','error']) this.root.removeEventListener(name,this.invalidate,true);
+      for (const name of ['loading','loadingdone','loadingerror'])
+        this.root.ownerDocument.fonts?.removeEventListener?.(name,this.invalidate);
+      this.measurement=null;
+      this.dependencies.clear();
+      releaseOwner(this.plugin,this.owner);
+    }
+  };
+};
+
+return module.exports; })();
+const mwbReadingView = (() => { const module = {exports:{}};
+'use strict';
+
+// This adapter owns the small in-pane UI only. A viewport resize applies one
+// transform outside the fixed-width flow, without touching the committed sizes.
+module.exports = function createReadingView({Session,notice}) {
+  return class FullReadingView {
+    constructor(view,plugin,changed) {
+      this.view=view;
+      this.plugin=plugin;
+      this.changed=changed;
+      this.current=null;
+      this.button=view.addAction('book-open-text','全文渲染',()=>this.toggle());
+      this.button.classList.add('mwb-reading-full-toggle');
+      this.label('全文渲染');
+    }
+    label(text) {
+      this.button.textContent=text;
+      this.button.setAttribute('title',text);
+      this.button.setAttribute('aria-label',text);
+      this.button.setAttribute('aria-pressed',String(!!this.current));
+    }
+    sync(reading,hidden) {
+      if (this.current && (hidden || reading!==this.current.reading || !this.valid(this.current))) this.close(false);
+      this.button.hidden=hidden || !reading;
+    }
+    valid(ui) {
+      return this.current===ui && this.view.getMode?.()==='preview' &&
+        this.view.file===ui.file && this.view.file?.path===ui.path && ui.reading.isConnected &&
+        ui.shell.isConnected && this.view.containerEl.contains(ui.reading);
+    }
+    toggle() {
+      if (this.current) { this.close(); return; }
+      const {file,containerEl}=this.view;
+      const reading=containerEl.querySelector('.markdown-preview-view');
+      if (!reading?.isConnected || !file || this.view.getMode?.()!=='preview') return;
+      const doc=reading.ownerDocument, host=reading.parentElement;
+      const make=(parent,tag,cls,text='')=>{
+        const el=doc.createElement(tag);
+        el.className=cls;
+        if(text) el.textContent=text;
+        parent.appendChild(el);
+        return el;
+      };
+      const shell=make(host,'section','mwb-reading-full');
+      shell.setAttribute('aria-label','A4 连续全文');
+      const bar=make(shell,'div','mwb-reading-full-bar');
+      const status=make(bar,'span','mwb-reading-full-status','正在读取全文…');
+      status.setAttribute('role','status');
+      const back=make(bar,'button','mwb-reading-full-back','取消');
+      back.type='button';
+      back.onclick=()=>this.close();
+      const viewport=make(shell,'div','mwb-reading-full-scroll');
+      viewport.tabIndex=0;
+      viewport.setAttribute('aria-label','连续正文');
+      const frame=make(viewport,'div','mwb-reading-full-frame');
+      const sheet=make(frame,'div','mwb-reading-full-paper');
+      const root=make(sheet,'article','mwb-reading-full-flow mwb-typography markdown-rendered');
+      const ui=this.current={file,path:file.path,reading,doc,host,shell,back,status,viewport,frame,sheet,root,
+        nativeInert:reading.inert,relative:doc.defaultView.getComputedStyle(host).position==='static',
+        get measurement(){return this.session?.measurement;}};
+      if(ui.relative) host.classList.add('mwb-reading-full-host');
+      reading.classList.add('mwb-reading-full-native');
+      reading.inert=true;
+      shell.setAttribute('aria-busy','true');
+      sheet.inert=true;
+      this.label('取消渲染');
+      shell.onkeydown=e=>{
+        if(e.key==='Escape' && this.current===ui){e.stopPropagation();e.preventDefault();this.close();}
+      };
+      ui.resize=()=>this.fit(ui);
+      if (doc.defaultView.ResizeObserver) {
+        ui.windowSize=new doc.defaultView.ResizeObserver(ui.resize);
+        ui.windowSize.observe(viewport);
+      } else doc.defaultView.addEventListener('resize',ui.resize);
+      this.changed();
+      const failed=error=>{
+        if(this.current!==ui) return;
+        if(!this.valid(ui) || error?.name==='AbortError') {this.close();return;}
+        ui.session?.stop();
+        status.textContent='全文渲染未完成。'+(error?.message || '请检查正文和资源后重试。');
+        shell.setAttribute('aria-busy','false');
+        frame.remove();
+        back.textContent='返回阅读';
+        this.label('返回阅读');
+      };
+      try {
+        ui.session=new Session({plugin:this.plugin,view:this.view,root,sheet,live:()=>this.valid(ui),failed,
+          onChange:()=>{
+            if(this.current!==ui) return;
+            this.close();
+            notice('正文或嵌入文件已变化，请重新点击「全文渲染」。');
+          },
+          progress:text=>{
+            if(!this.valid(ui)) return;
+            sheet.inert=true;
+            shell.setAttribute('aria-busy','true');
+            if(status.textContent!==text) status.textContent=text;
+          },
+          ready:value=>{
+            if (!this.valid(ui)) return;
+            this.fit(ui);
+            status.textContent='全文已就绪 · '+value.blocks.length+' 块 · A4 连续阅读';
+            back.textContent='返回阅读';
+            this.label('返回阅读');
+            shell.setAttribute('aria-busy','false');
+            sheet.inert=false;
+          }});
+        ui.session.start().catch(failed);
+        // Escape and scrolling work immediately, without another pointer click.
+        if (this.valid(ui)) viewport.focus({preventScroll:true});
+      } catch (error) {failed(error);}
+    }
+    fit(ui) {
+      if(!this.valid(ui) || !ui.measurement) return;
+      const {paperWidth,paperHeight,scrollWidth}=ui.measurement;
+      const width=ui.viewport.clientWidth;
+      if (!(width>0 && paperWidth>0)) return;
+      const scale=Math.min(1,width/paperWidth);
+      const top=ui.viewport.scrollTop/(ui.scale||1);
+      ui.sheet.style.transform='scale('+scale+')';
+      ui.frame.style.width=(scrollWidth*scale)+'px';
+      ui.frame.style.height=Math.ceil(paperHeight*scale)+'px';
+      ui.viewport.scrollTop=top*scale;
+      ui.scale=scale;
+    }
+    close(refresh=true) {
+      const ui=this.current;
+      if(!ui) return;
+      const restoreFocus=refresh && this.valid(ui) && ui.shell.contains(ui.doc.activeElement);
+      this.current=null;
+      ui.windowSize?.disconnect();
+      ui.doc.defaultView.removeEventListener('resize',ui.resize);
+      ui.shell.remove();
+      ui.reading.classList.remove('mwb-reading-full-native');
+      ui.reading.inert=ui.nativeInert;
+      if (ui.relative) ui.host.classList.remove('mwb-reading-full-host');
+      this.label('全文渲染');
+      ui.session?.stop();
+      if (refresh) this.changed();
+      if (restoreFocus && !this.button.hidden) this.button.focus({preventScroll:true});
+    }
+    dispose() {this.close(false);this.button.remove();}
+  };
+};
+
+return module.exports; })();
+/* MWB_READING_END */
+
+// Bind only the Markdown, resource and DOM facilities used by the reader.
+// Nothing below requires a print window, a saved plan or a second projection.
+function mwbReadingRuntime() {
+  // Keep the original default header grammar for all other callers. Native
+  // reading also accepts localized type names, metadata and compact titles.
+  // Use the same quote/fence/math scanner for fragments and whole documents.
+  const header=/^ {0,3}\[!([\p{L}\p{M}\p{N}_-]+)(?:\|[^\]\r\n]*)?\]([+-])?[ \t]*(.*)$/u;
+  const parseCallouts=markdown=>mwbCalloutDocument(markdown,header);
+  const source=mwbReadingSource({
+    parseCallouts,describe:mwbCalloutDescriptor,
+    projectCallouts:(text,mode,options)=>mwbProjectCallouts(text,mode,options,false,false,parseCallouts),
+    stripFrontmatter,rewriteAnswers:mwbRewriteTypedAnswers,normalizeBlanks:mwbNormalizePrintBlanks,
+    withMeasurement:mwbWithAnswerMeasurement,withCardTitles:mwbAssemblyMarkdown.withEmbeddedCardTitles,
+    cardDisplay:mwbEmbeddedCardPrintDisplay,expandEmbeds:MWB_HANDOUT_EMBEDS.expandHandoutEmbeds,
+    isQuestionNote:meta=>isQuestion(meta) || meta.type==='题卡',
+    scopeFor:(app,file)=>mwbHandoutScope(app,file,parseCallouts),watch:mwbWatchSource,
+    beforeDeadline:mwbBeforeDeadline,metadata:mwbSourceMetadata,
+    inlineNumber:mwbInlineQuestionNumber,scanLines:mwbMarkdownLines,mediaIn:mwbAssemblyMarkdown.collectMediaDependencies
+  });
+  const renderer=mwbReadingRender({
+    native:mwbNativeMarkdown,beforeDeadline:mwbBeforeDeadline,signals:mwbRenderSignals,deadlines:mwbRenderDeadlines,
+    bindCallouts:mwbResolveMeasuredCallouts,finishMath:finishRenderMath,budgetFor:mwbRenderBudget,
+    source,layoutOptions:layoutOptionGrids
+  });
+  const Session=mwbReadingSession({source,renderer,geometry:mwbReadingGeometry,
+    createOwner:mwbCreateRenderOwner,releaseOwner:mwbReleaseRenderOwner,
+    aborted:mwbThrowIfRenderAborted,abortError:mwbRenderAbortError,wait});
+  const FullReadingView=mwbReadingView({Session,notice:message=>new Notice(message)});
+  return {source,FullReadingView};
+}
+
+
 class MwbReadingAnswerController {
-  constructor(view) {
+  constructor(view,plugin=null) {
     this.view = view;
     this.path = view.file?.path;
     this.shown = false;
@@ -1729,10 +2397,22 @@ class MwbReadingAnswerController {
     };
     this.button = view.addAction('eye', '显示答案', () => this.toggle());
     this.button.classList.add('mwb-reading-answer-toggle');
+    if (plugin) {
+      const {FullReadingView}=mwbReadingRuntime();
+      this.full=new FullReadingView(view,plugin,()=>this.sync());
+    }
     const Observer = view.containerEl.ownerDocument.defaultView?.MutationObserver;
     if (Observer) {
       this.modeObserver = new Observer(() => this.sync());
       this.modeObserver.observe(view.containerEl, {attributes:true, attributeFilter:['data-mode']});
+      if (plugin) {
+        // The toolbar may mount before the native preview, or the host may
+        // replace that preview without changing the current mode.
+        this.readingObserver = new Observer(() => {
+          if (!this.reading || !view.containerEl.contains(this.reading)) this.sync();
+        });
+        this.readingObserver.observe(view.containerEl,{childList:true,subtree:true});
+      }
     }
     this.sync();
   }
@@ -1754,7 +2434,9 @@ class MwbReadingAnswerController {
     }
     this.reading?.classList.toggle('mwb-reading-show-answers', this.shown);
     if (readingChanged && this.shown) this.remeasure(anchor);
-    const hidden = !path || this.view.getMode?.() !== 'preview';
+    const inactive = !path || this.view.getMode?.() !== 'preview';
+    this.full?.sync(reading,inactive);
+    const hidden = inactive || !!this.full?.current;
     if (this.button.hidden !== hidden) this.button.hidden = hidden;
     const label = this.shown ? '隐藏答案' : '显示答案';
     if (this.button.textContent !== label) {
@@ -1780,6 +2462,7 @@ class MwbReadingAnswerController {
 
   toggle() {
     this.sync();
+    if (this.full?.current) this.full.close();
     if (!this.reading || this.view.getMode?.() !== 'preview') return;
     const anchor = this.view.previewMode?.getScroll?.();
     this.shown = !this.shown;
@@ -1788,6 +2471,8 @@ class MwbReadingAnswerController {
   }
 
   dispose() {
+    this.readingObserver?.disconnect();
+    this.full?.dispose();
     this.modeObserver?.disconnect();
     const anchor = this.view.previewMode?.getScroll?.();
     this.reading?.classList.remove('mwb-reading-show-answers');
@@ -8059,7 +8744,7 @@ function mwbSourceScope(file, folder = false) {
   return {kind:'folder', ref:parent || null, path};
 }
 function mwbSourceScopePath(scope) { return scope.ref?.path || scope.path; }
-function mwbHandoutScope(app, file) {
+function mwbHandoutScope(app, file, parse = mwbCalloutDocument) {
   return {...mwbSourceScope(file),
     resolveLink:(target, fromPath) => app.metadataCache.getFirstLinkpathDest(target, fromPath),
     selectSubpath:(note, markdown, subpath) => {
@@ -8072,7 +8757,7 @@ function mwbHandoutScope(app, file) {
       if (end) selected[selected.length-1] = selected.at(-1).slice(0,end.col);
       // A block ID may select a paragraph inside a hidden answer. Keep the
       // enclosing Callout headers so both editions retain its visibility.
-      const containing = mwbCalloutDocument(markdown).blocks.filter(block =>
+      const containing = parse(markdown).blocks.filter(block =>
         block.start <= start.line && start.line < block.end);
       if (!containing.length) selected[0] = selected[0].slice(start.col);
       const headers = containing.filter(block => block.start < start.line).map(block => lines[block.start]);
@@ -22306,7 +22991,7 @@ module.exports = class MathsemblePlugin extends Plugin {
       }
       for (const view of views) {
         if (!view?.containerEl || typeof view.addAction !== 'function') continue;
-        if (!readingAnswerViews.has(view)) readingAnswerViews.set(view, new MwbReadingAnswerController(view));
+        if (!readingAnswerViews.has(view)) readingAnswerViews.set(view, new MwbReadingAnswerController(view,this));
         else readingAnswerViews.get(view).sync();
       }
     };
