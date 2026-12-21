@@ -26,6 +26,13 @@ function questionOutputSource(markdown) {
 
 const handoutFragments = typeof MWB_ASSEMBLY_FRAGMENTS !== 'undefined'
   ? MWB_ASSEMBLY_FRAGMENTS : require('./assembly-fragments.cjs');
+// Names can warn of a misplaced key even when its body is just a value
+// or a picture. This is a refusal signal only, never a grant of visibility.
+function maybeAnswerFile(path) {
+  const normalized = path.normalize('NFKC').replace(/[\u200b-\u200f\ufeff]/gu,'');
+  return /(?:^|[/ ._【（(-])(?:参考答案|答案|解答|解析|教师(?:版|专用)?|answers?|solutions?|teacher)(?:[. _】）)/-]|$)/i.test(normalized) ||
+    /(?:参考答案|答案|解答|解析|教师(?:版|专用)|解题步骤|解题过程|(?:^|[^a-z])(?:answer(?:key)?s?|solutions?|teacher))(?:详?图|示意图|专用图|版)?[ _-]*\d*(?:\.[a-z]+)?(?:\/|$)/i.test(normalized.replace(/\s/gu,''));
+}
 const ONLY_COMMENTS = /^[ \t]*(?:<!--[^\n]*?-->[ \t]*)*$/;
 const MANUAL_QUESTION = /^ {0,3}!!\[\](?:[ \t]+(.*?))?[ \t]*$/;
 const LEGACY_MANUAL_QUESTION = /^ {0,3}<!-- 题目 -->[ \t]*$/;
@@ -74,7 +81,7 @@ function* lineEmbeds(line, protect) {
 
 // Use the same protected tokens and physical source lines for the editor and
 // for the immutable render snapshot. Only the host's card lookup differs.
-function scanSource(raw, excerpt = false) {
+function scanSource(raw, excerpt = false, joint = false) {
   const normalized = raw.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
   const body = excerpt ? normalized : stripFrontmatter(normalized);
   const frontmatter = normalized.slice(0, normalized.length - body.length);
@@ -101,9 +108,11 @@ function scanSource(raw, excerpt = false) {
     if (line.trim()) {
       callouts.length = Math.min(depth,callouts.length);
       const start = quote && /^\[!([^\]]+)\]/.exec(raw.slice(quote[1].length));
-      if (start && line.startsWith(quote[1])) callouts[depth-1] = {kind:start[1],raw};
+      if (start && line.startsWith(quote[1])) callouts[depth-1] = {kind:start[1],raw,negative:raw[quote[1].length+start[0].length]==='-'};
     }
-    const privateQuote = depth > 0 && callouts.some(parent => PRIVATE_CALLOUT.test(parent?.kind || ''));
+    const privateQuote = depth > 0 && callouts.some(parent => joint
+      ? parent?.negative && parent.kind !== 'note'
+      : PRIVATE_CALLOUT.test(parent?.kind || ''));
     const inContainer = !!container;
     if (container?.test(raw)) container = null;
     const heading = root && /^ {0,3}#{1,5}(?:[ \t]|$)/.test(line);
@@ -172,16 +181,35 @@ function planQuestionNumbers(markdown,sourcePath,{resolveLink,isQuestionFile}) {
   return finishPlan(source);
 }
 
-async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile, selectSubpath, isQuestionNote}) {
+// Collect a second projection from the original source lines, *before* link
+// rewriting, numbering or title insertion. It contains one copy per occurrence,
+// including repeated descendants. The joint command compares this ordered
+// witness with the expanded Markdown and with the host's rendered tree.
+async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile, selectSubpath, isQuestionNote, joint = false, markedDisplay}) {
+  const witness = {}, ancestry = new Set([sourcePath]);
+  let deepest = 0, repeats = 0, work = 0, retained = markdown.length, repeatedLinks = 0;
+  const seen = new Set();
+  const limit = (n,kind = '展开后正文') => {
+    if (n > 1000000) throw new Error('同版讲义' + kind + '超过 100 万字符，请分册导出');
+  };
   const snapshots = new Map(), embeddedLinks = [], embeddedCards = [], quotedCardTitles = [];
   const cardAtLine = new Map(), questionSets = [];
   let occurrence = 0, rootLines, warnings = [];
 
-  async function visit(raw, path, file, chain, isRoot, excerpt = false, group = null) {
-    if (isRoot && !raw.includes('![') && !raw.includes('<!-- 题目 -->') && !raw.includes('mwb-auto-question-number')) return raw;
-    const source = scanSource(raw,excerpt);
+  async function visit(raw, path, file, isRoot, excerpt = false, group = null, proof = null, inPrivate = false) {
+    if (!joint && isRoot && !raw.includes('![') && !raw.includes('<!-- 题目 -->') && !raw.includes('mwb-auto-question-number')) return raw;
+    if (joint) {
+      // Bound amplification as it happens, including many references to the
+      // same stored file. Depth and the number of distinct notes are not caps.
+      work += raw.length;
+      limit(work,'按引用次数累计的源文');
+      deepest = Math.max(deepest, ancestry.size - 1);
+    }
+    const source = scanSource(raw,excerpt,joint);
     const {protect,body,rows,lines} = source;
     const frontmatter = isRoot ? source.frontmatter : '';
+    const plain = joint ? lines.map(line => protect.restore(line)) : null;
+    let hasNestedSet = false;
     let marker = 'MWBHANDOUTEMBED';
     while (body.includes(marker)) marker += 'X';
     const children = [];
@@ -195,6 +223,7 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
       for (const match of lineEmbeds(line, protect)) {
         const explicitQuestion = match.bangs === 2;
         const row = rows[index];
+        const privateContext = joint && (inPrivate || row.privateQuote);
         if (!explicitQuestion && QUOTE_PREFIX.test(line.slice(0,match.index))) row.prompt = false;
         const rawTarget = match.target;
         const hash = rawTarget.indexOf('#');
@@ -203,9 +232,12 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
         const link = wiki ? rawLink : decoded(rawLink);
         const rawSubpath = hash < 0 ? '' : rawTarget.slice(hash);
         const subpath = wiki ? rawSubpath : decoded(rawSubpath);
-        const where = protect.restore(line.slice(match.index,match.end)) + '（来源：' +
-          chain.slice(0,-1).concat(chain.at(-1) + ':' + (row.start+1)).join(' → ') + '）';
-        const invalid = message => { throw new Error(message + '：' + where); };
+        const invalid = message => {
+          const chain = [...ancestry];
+          const where = protect.restore(line.slice(match.index,match.end)) + '（来源：' +
+            chain.slice(0,-1).concat(chain.at(-1) + ':' + (row.start+1)).join(' → ') + '）';
+          throw new Error(message + '：' + where);
+        };
         if (match.bangs > 2) invalid('嵌入只能使用一个 ! 或两个 !!');
         if (/^(?:[a-z][\w+.-]*:|\/\/)/i.test(rawLink)) {
           if (explicitQuestion) invalid('题目嵌入须是库内 Markdown 笔记');
@@ -215,6 +247,10 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
         const extension = (target?.extension || (target?.path || link).match(/\.([^.\/]+)$/)?.[1] || '').toLowerCase();
         if (extension && extension !== 'md' && extension !== 'markdown') {
           if (explicitQuestion) invalid('题目嵌入须是库内 Markdown 笔记');
+          if (joint && !privateContext && maybeAnswerFile(target?.path || link))
+            invalid('疑似答案图，请在教师专用框内引用');
+          if (joint && row.root && !privateContext && /^(?:png|jpe?g|webp)$/.test(extension) &&
+              !line.slice(0,match.index).trim() && !line.slice(match.end).trim()) row.prompt = true;
           continue;
         }
         if (!target?.path) invalid('找不到嵌入的 Markdown 笔记');
@@ -224,23 +260,30 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
         if (explicitQuestion && (row.list || row.container)) invalid('题目嵌入不能放在列表或 HTML 容器内');
 
         const key = target.path + subpath;
-        if (chain.includes(key)) invalid('Markdown 笔记循环嵌入 ' + [...chain,key].join(' → '));
+        if (joint) {
+          if (seen.has(key)) repeatedLinks++;
+          seen.add(key);
+        }
+        if (ancestry.has(key)) invalid('Markdown 笔记循环嵌入 ' + [...ancestry,key].join(' → '));
 
         let contents = markdown;
         if (target.path !== sourcePath) {
           if (!snapshots.has(target.path)) {
             const stored = await readFile(target);
             if (typeof stored !== 'string') invalid('无法读取嵌入的 Markdown 笔记');
+            if (joint) limit(retained += stored.length,'不同文件的源文合计');
             snapshots.set(target.path, {path:target.path, file:target, markdown:stored});
           }
           contents = snapshots.get(target.path).markdown;
         }
         const questionNote = !!isQuestionNote?.(contents);
         const examNote = !explicitQuestion && !questionNote && isQuestionSetNote(contents);
-        if (examNote && group) invalid('题组嵌入超出两层，不允许再嵌题组');
-        // A single-bang reference cannot promote descendants to questions,
-        // except for an explicitly typed exam reached directly from root.
-        const questionSet = examNote && isRoot && !row.list && !row.container;
+        if (!joint && examNote && group) invalid('题组嵌入超出两层，不允许再嵌题组');
+        // Standalone export retains its original two-level contract. In the
+        // shared plan an explicitly typed nested set owns a new local sequence.
+        // Ordinary references and private quotes never promote descendants.
+        const questionSet = examNote && (isRoot || (joint && !!group?.visible && row.root)) && !row.list && !row.container;
+        if (joint && questionSet && group) hasNestedSet = true;
         const standalone = (isRoot || !!group?.visible) && row.root && !prefix.trim();
         const view = COURSE_VIEW.exec(subpath);
         const requestedView = view && (explicitQuestion ||
@@ -252,6 +295,18 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
           /^#\s*【?(?:answer|solution|teacher|答案|解答|解析|教师)/i.test(subpath)))
           invalid('题组仅接受独立的练习章节，不接受答案或教师小节');
         const activeQuestion = explicitQuestion && standalone;
+        if (joint) {
+          if (protect.restore(after).trim() || row.container || row.list)
+            invalid('同版嵌入须单独成行，不能与标记、列表或 HTML 混排');
+          if (subpath && !(questionSet || (activeQuestion && (stablePart || requestedView))))
+            invalid('同版只能嵌入已验证的题组章节、课程视图或小问，不能直接引用答案片段');
+          if (privateContext && (examNote || explicitQuestion || subpath))
+            invalid('教师专用框内请使用完整参考笔记，不在框内编号');
+          if (!privateContext && maybeAnswerFile(target.path))
+            invalid('疑似答案笔记，请在教师专用框内引用');
+          if (!privateContext && /^(?:type|note_type|object_type):\s*['"]?(?:答案|解答|解析|教师专用|教师版|answers?|solutions?|teacher)['"]?\s*$/im.test(scanSource(contents).frontmatter))
+            invalid('答案类笔记须在教师专用框内引用');
+        }
         let useView = false;
         if (stablePart) {
           try {
@@ -284,6 +339,12 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
           !scanSource(parts.body,true).rows.some(row=>row.prompt && !row.privateQuote))
           invalid('题卡片段没有可作答的公开题干');
         const visibleSource = parts ? parts.body : contents;
+        // A display-only card has no heading token of its own. Require a
+        // local answer declaration, never borrow its surrounding question's.
+        if (joint && displayCard && !privateContext && !markedDisplay?.(visibleSource))
+          invalid('作为参考的题卡没有专用框或答案槽，无法核实作答范围');
+        if (joint && parts?.heading && /(?:参考答案|【?答案|解答|解析|教师专用|教师版|[?!]\{)/.test(parts.heading) && !privateContext)
+          invalid('题名含专用标记或答案槽，不能安全省略');
         const linkCount = embeddedLinks.length;
         const childNamespace = 'mwb-embed-' + (occurrence + 1);
         let childGroup = null;
@@ -292,8 +353,12 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
             path:target.path,fragment:subpath,visible:!row.privateQuote,questions:[]};
           questionSets.push(childGroup);
         }
-        let expanded = await visit(visibleSource,target.path,target,[...chain,key],false,
-          !!subpath || !!wholeQuestion,childGroup);
+        const childProof = joint ? {} : null;
+        ancestry.add(key);
+        let expanded;
+        try {
+          expanded = await visit(visibleSource,target.path,target,false,!!subpath || !!wholeQuestion,childGroup,childProof,privateContext);
+        } finally { ancestry.delete(key); }
         if (parts && linkCount !== embeddedLinks.length) expanded=questionOutputSource(expanded);
         // Fold state in the saved Markdown is a reading affordance, not
         // assessment visibility. A public explicitly declared group must
@@ -302,9 +367,29 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
         // from that Callout and never an explicitly private group. Its own
         // answer/teacher Callouts retain their original quote depths.
         const lift = childGroup?.visible && !!prefix.trim();
+        if (joint && lift) {
+          // Lift only a public declared test in an otherwise empty note shell.
+          // Other siblings could change ownership under Markdown lazy quoting.
+          if (row.quoteDepth !== 1 || !/^> \[!note\][-+]?([ \t]+[^<>\[\]$`]*)?$/i.test(plain[index-1] || '') ||
+              /^ *>/.test(plain[index+1] || '') || /^ *>/.test(plain[index-2] || ''))
+            invalid('折叠题组外层有其他内容，无法核实可见范围');
+          plain[index-1] = lines[index-1] = '';
+        }
         const renderPrefix = lift ? '' : prefix;
         const quote = renderPrefix.trimEnd();
-        const quoted = expanded.trimEnd().split('\n').map(row => row ? renderPrefix + row : quote);
+        if (joint) {
+          if (renderPrefix.trim() && (!row.privateQuote || row.quoteDepth !== 1 || renderPrefix !== '> '))
+            invalid('只支持单层教师专用框内的整篇参考');
+          // Each original row has its actual quote prefix. Establish role
+          // boundaries here, independently of automatic heading replacement.
+          const body = childProof.plain.trimEnd();
+          plain[index] = !renderPrefix ? '\n' + body + '\n' : quote + '\n' +
+            body.split('\n').map(text=>text ? renderPrefix + text : quote).join('\n') + '\n' + quote;
+        }
+        // Deep unquoted chains need only a delimiter. Splitting every
+        // descendant back into lines at each ancestor made those quadratic.
+        const quoted = joint && !renderPrefix ? [expanded.trimEnd()] :
+          expanded.trimEnd().split('\n').map(row => row ? renderPrefix + row : quote);
         // Delimit a transclusion on both sides. Adjacent standalone embeds,
         // including ones inside a quote, stay independent Markdown blocks.
         const block = [quote];
@@ -317,14 +402,15 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
           if (isRoot) block.push('', '');
           else block.push('');
         } else if ((quotedCard || (isRoot && displayCard)) && parts.heading) block.push(quote,quote);
-        else if (displayCard && sourceTitle.title) block.push(prefix + '###### ' + sourceTitle.title,quote);
+        else if (!joint && displayCard && sourceTitle.title) block.push(prefix + '###### ' + sourceTitle.title,quote);
         if (questionSet) row.passive = true;
-        if (isRoot && (activeQuestion || ((quotedCard || displayCard) && parts.heading))) {
+        if (isRoot && !(joint && row.privateQuote) && (activeQuestion || ((quotedCard || displayCard) && parts.heading))) {
           const placement = activeQuestion ? {} :
             {quoted:true,...(!explicitQuestion ? {reference:true} : {}),...(displayCard ? {standaloneReference:true} : {})};
           cardAtLine.set(index,{offset:1,card:{path:target.path,...sourceTitle,...placement}});
         }
-        block.push(...quoted, quote);
+        for (const text of quoted) block.push(text);
+        block.push(quote);
         if (lift && row.calloutHeaders.length) {
           // If remaining quoted content still belongs to the source
           // Callout, reopen its exact headers in the generated copy so
@@ -341,6 +427,10 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
         children.push(block);
         break;
       }
+    }
+    if (joint) {
+      proof.plain = plain.join('\n');
+      limit(proof.plain.length,'核对稿');
     }
     if (isRoot || group?.visible) {
       const plan = finishPlan(source);
@@ -366,11 +456,12 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
           if (!q.path) continue;
           const earlier = previous.get(q.path) || [];
           const repeat = earlier.find(other=>!other.fragment || !details.fragment || other.fragment===details.fragment);
-          if (repeat) warnings.push('题组存在同题重复：' + q.path + '（' + path + ':' +
+          if (repeat && joint) repeats++;
+          if (repeat && !joint) warnings.push('题组存在同题重复：' + q.path + '（' + path + ':' +
             repeat.sourceLine + '、' + details.sourceLine + '）；保留原安排。');
           earlier.push(details); previous.set(q.path,earlier);
         }
-        if (!plan.questions.length) warnings.push('题组中没有可编号的独立题目：' + path + group.fragment);
+        if (!plan.questions.length && !hasNestedSet) warnings.push('题组中没有可编号的独立题目：' + path + group.fragment);
         warnings.push(...plan.warnings.map(value=>path + '：' + value));
         for (const row of rows) {
           const n = ordinals.get(row.start);
@@ -427,8 +518,9 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
     return frontmatter + text.replace(new RegExp(marker + '(\\d+)END','g'), (_, i) => children[Number(i)].join('\n'));
   }
 
-  const expanded = await visit(markdown, sourcePath, null, [sourcePath], true);
-  return {markdown:expanded, dependencies:[...snapshots.values()], warnings, embeddedLinks, embeddedCards, quotedCardTitles, questionSets, ...(rootLines ? {rootLines} : {})};
+  const expanded = await visit(markdown, sourcePath, null, true, false, null, joint ? witness : null);
+  if (joint) limit(expanded.length);
+  return {markdown:expanded, ...(joint ? {jointOrigin:{plain:witness.plain,depth:deepest,occurrences:occurrence-1,repeats,repeatedLinks,work,retained}} : {}), dependencies:[...snapshots.values()], warnings, embeddedLinks, embeddedCards, quotedCardTitles, questionSets, ...(rootLines ? {rootLines} : {})};
 }
 
 module.exports = {planQuestionNumbers,expandHandoutEmbeds,questionOutputSource,isManualQuestionMarker};

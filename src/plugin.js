@@ -1093,7 +1093,16 @@ function mwbQuestionTitle(text) {
   const pattern = new RegExp('^(?:【|\\[)?(?:(?:例题|例|变式|练习题?|检测题?|问题|题)\\s*' + number + '|第\\s*' + number + '\\s*题)(?:】|\\])?(?=$|[\\s:：、.．—-])');
   return pattern.test(title);
 }
-function mwbHandoutQuestionPlan(markdown) {
+function mwbJointMarkedRange(lines,from=0,to=lines.length) {
+  for(let i=from;i<to;i++) {
+    const row=lines[i];
+    if(row.code || row.yaml) continue;
+    if((row.depth<=2 && row.callout?.teacherOnly && mwbJointPrivate(row.callout.type)) ||
+        (row.depth<=1 && row.scan?.slots?.some(slot=>!slot.invalid))) return true;
+  }
+  return false;
+}
+function mwbHandoutQuestionPlan(markdown, {joint = false} = {}) {
   const text = String(markdown).replace(/\r\n?/g, '\n');
   const lines = text.split('\n'), headings = [], groups = [], warnings = [], errors = [], candidates = [];
   const pageBreakLines = new Set(mwbPageBreakLines(text));
@@ -1213,6 +1222,15 @@ function mwbHandoutQuestionPlan(markdown) {
     else if(block.type==='answer' && !block.parentId)warnings.push({line:block.start+1,code:'orphan-answer',message:'answer 位于五级块之外，不能保证整个内容块的分页保护'});
   }
   for(const group of groups) {
+    if (joint) {
+      // A different question's answer never establishes this one's bounds.
+      const numbered=group.ordinal || group.localOrdinal;
+      const named=!numbered && (mwbQuestionTitle(group.title) ||
+        /^(?:第\s*[0-9０-９一二三四五六七八九十百零〇两]+\s*道(?:独立)?题|例题|变式题|问题)(?:$|[\s:：、.．—-])/.test(group.title));
+      if((numbered || named) && !mwbJointMarkedRange(parsed.lines,group.start+1,group.end))
+        errors.push({line:group.start+1,code:'unmarked-joint-question',
+          message:'第 '+(group.start+1)+' 行的'+(numbered?'编号题':'独立题目')+'未找到专用框或答案槽，无法核实作答范围'});
+    }
     group.endToken=headings.find(h=>h.index===group.end)?.token || embedEnds.find(e=>e.index===group.end)?.token || null;
   }
   const projected=[...lines];
@@ -1237,11 +1255,16 @@ function mwbApplyHandoutQuestions(root,plan,sourcePath='',validateOnly=false,emb
   const nodes=new Map(),seen=new Set();
   const visibleHeaders=Array.from(root.querySelectorAll('h1,h2,h3,h4,h5,h6:has(> span.mwb-question-set-number)')).filter(h=>!h.closest('.callout,li,blockquote,pre,code'));
   if(visibleHeaders.length!==plan.headings.length)throw new Error('存在无法映射的顶层标题（如缩进、原生 HTML 或特殊扩展），已停止严格分页');
-  const order=Array.from(root.children);let lastIndex=-1;
+  const order=new Map(Array.from(root.children,(node,i)=>[node,i]));let lastIndex=-1;
+  const tokenNodes=new Map();
+  for(const span of spans){
+    const key=span.getAttribute('data-mwb-heading-token');
+    tokenNodes.set(key,tokenNodes.has(key) ? null : span);
+  }
   for(const header of boundaries){
-    const matches=spans.filter(s=>s.getAttribute('data-mwb-heading-token')===header.token);
-    if(matches.length!==1)throw new Error('块边界标记重复或缺失：第 '+(header.index+1)+' 行');
-    const mark=matches[0],heading=header.level ? mark.closest(header.local ? 'h6' : 'h1,h2,h3,h4,h5') : mark;
+    const mark=tokenNodes.get(header.token);
+    if(!mark)throw new Error('块边界标记重复或缺失：第 '+(header.index+1)+' 行');
+    const heading=header.level ? mark.closest(header.local ? 'h6' : 'h1,h2,h3,h4,h5') : mark;
     if(!heading || (header.level && heading.tagName!=='H'+header.level) || heading.closest('.callout,li,blockquote,pre,code'))
       throw new Error('第 '+(header.index+1)+' 行不是顶层标题，不能安全分组');
     let outer=heading;
@@ -1252,7 +1275,7 @@ function mwbApplyHandoutQuestions(root,plan,sourcePath='',validateOnly=false,emb
       outer=parent;
     }
     if(outer.parentElement!==root||seen.has(outer))throw new Error('标题位于不支持的嵌套容器，已停止严格分页');
-    const index=order.indexOf(outer);
+    const index=order.get(outer) ?? -1;
     if(index<=lastIndex)throw new Error('块标题渲染顺序与源码不一致，已停止严格分页');
     lastIndex=index;seen.add(outer);nodes.set(header.token,outer);
   }
@@ -2273,6 +2296,15 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
     return false;
   };
   const overflowError = (node) => {
+    // Measurement-only numeric tags survive the splitter's clones. Never
+    // expose surrounding text, an image URL or a filename in a diagnostic.
+    if (!preview && teacherCurrent) {
+      const marker='[data-mwb-joint-asset]';
+      const inside=node?.querySelectorAll?.(marker);
+      const target=node?.closest?.(marker) || (inside?.length===1 && inside[0]);
+      const match=target && /^(TikZ|位图)-([1-9]\d{0,6})-(题干|答案|解析|教师专用)$/.exec(target.getAttribute('data-mwb-joint-asset'));
+      if(match) throw new Error('第 '+match[2]+' 个 '+match[1]+' 图（'+match[3]+'）超过 A4 可打印区域，请调整尺寸');
+    }
     const kind = String(node?.localName || node?.tagName || '元素').slice(0,32);
     const error = new Error(`存在超过 A4 可打印区域的不可拆分内容（${kind}）；请拆成多个独立步骤${lastSpillDetail ? '；' + lastSpillDetail : ''}`);
     error.mwbDiagnosticTarget = lastSpillTarget || node?.closest?.('[data-mwb-diagnostic-id]')?.getAttribute('data-mwb-diagnostic-id') || null;
@@ -2582,7 +2614,7 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
     if (!content || !content.children.length) return overflowError(callout);
     const steps = calloutSteps(content);
     const titleText = (title?.textContent?.trim() || '解答').replace(/（续）$/, '');
-    let continued = continuation;
+    let continued = !!initial;
     const buildFragment = () => {
       const fragment = callout.cloneNode(false); fragment.removeAttribute?.('id');
       const head = title ? title.cloneNode(true) : doc.createElement('div');
@@ -2637,7 +2669,7 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
           // Copy only structural inline wrappers. MathJax, answer widgets and
           // other renderer-owned elements must not be flattened/re-typeset.
           const structural = node.nodeType === 1 && node.matches?.('p, span, strong, em, b, i, u, s, a, small, sub, sup, mark') &&
-            !node.matches?.('.math, .MathJax, .katex, .mwb-answer-slot, .mwb-choice-answer, .mwb-cloze');
+            !node.matches?.('.math, .MathJax, .katex, .mwb-answer-slot, .mwb-choice-answer, .mwb-cloze, .mwb-joint-slot, .mwb-joint-inner-answer');
           if (structural && node.childNodes.length) collect(node, [...ancestors, node]);
           else units.push({node, ancestors});
         }
@@ -2686,7 +2718,8 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
           }
           if (retriedFresh || active().meaningful === 0) return overflowError(offending);
         }
-        nextPage(); continued = true;
+        continued = continued || !!current.inner.children.length;
+        nextPage();
         current = buildFragment(); fragmentCount++;
         appendItem(current.fragment, q);
         if (!emitted) for (const lead of step.leading) current.inner.appendChild(lead);
@@ -2763,7 +2796,7 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
           removeEmptyPart();
         }
         if (active().meaningful > 0) nextPage();
-        continued=true;
+        continued = continued || !!current.inner.children.length;
         current=buildFragment(); fragmentCount++;
         appendItem(current.fragment,q);
         appendStep(step);
@@ -3062,6 +3095,10 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
         if (rule.styleSheet || rule.constructor?.name === 'CSSScopeRule' ||
             (rule.cssRules && !safeRules(rule.cssRules))) return false;
         if (!rule.selectorText) continue;
+        // Only our own injected sibling page rule sets print breaks. It
+        // cannot affect a question's size or the position of its contents.
+        if (rule.parentStyleSheet===paper.sheet && ['.mwb-paper + .mwb-paper',
+            '.mwb-paper .mwb-exam-question-content > p:first-child'].includes(rule.selectorText)) continue;
         const s = rule.selectorText.replaceAll(desktopScope, '').replace(/^body\.mathsemble-mobile-active /, '');
         if (!/:(?:first-|last-|only-|nth-|has\()|[+~]/i.test(s) || internal.has(s)) continue;
         return false;
@@ -3079,7 +3116,11 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
   // teacher document. The original order and original rendered nodes survive
   // the temporary measurement sheets. A negative probe is never cached as a
   // long-question decision: the normal splitter must classify it itself.
-  const batchMeasure = preview && !placeStudentFirst && typeof teacherCurrent === 'function' &&
+  // The only non-preview caller that supplies a readiness capability is the
+  // isolated joint measurement window. Its content and print stylesheet have
+  // already settled at the final A4 width. No handout setting enables this.
+  const jointBatch = !preview && typeof teacherCurrent === 'function';
+  const batchMeasure = (preview || jointBatch) && !placeStudentFirst && typeof teacherCurrent === 'function' &&
     strictPolicy && layout === 'default' && !allowOverflowOmission && !allowPartialMath
     ? {blocks:0, measured:0, hits:0, premeasureMs:0, bodyReads:0, questionReads:0, liveChecks:0,
       runs:0, plannedPages:0, repairedPages:0, reusedPages:0, preciseBlocks:0, anchorReads:0, reasons:{},
@@ -3146,7 +3187,15 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
       if (node !== question && (node.matches('[data-mwb-question-id],.mwb-page-break') ||
           node.querySelector('[data-mwb-question-id],.mwb-page-break,.mwb-answer-space,.mwb-answer-space-chunk')))
         return 'headingOrPrefix';
-      if (node.matches(dynamicSelector) || node.querySelector(dynamicSelector)) return 'dynamicResource';
+      if (node.matches(dynamicSelector) || node.querySelector(dynamicSelector)) {
+        // Preview resources may still update. Joint images and drawings are
+        // immutable and decoded; allow only local, static assets at this point.
+        if (!jointBatch || node.querySelector('picture,canvas,video,audio,iframe,object,embed,details,input,textarea,select,' +
+            'svg image,svg foreignObject,svg animate,svg animateTransform,svg animateMotion,svg set,' +
+            '.tikzjax-placeholder,.tikzjax-error,[aria-busy="true"],mjx-merror,[data-mjx-error],.math-error') ||
+            Array.from(node.querySelectorAll('img')).some(img=>!img.complete || !img.naturalWidth ||
+              !/^data:image\/(?:png|jpeg|webp);base64,/i.test(img.getAttribute('src') || ''))) return 'dynamicResource';
+      }
       for (const math of node.querySelectorAll('.math')) {
         if (!math.querySelector('mjx-container')) return 'unfinishedMath';
       }
@@ -3186,6 +3235,10 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
           'duplicateId' : ineligibleQuestion(question, inputNodes[i - 1], leaders));
         if (reason) { batchResults.set(question, {reason}); continue; }
         const sheet = makeSheet(null, fragment), region = sheet.bodies[0];
+        // Stacking 934+ A4 probes pushes Chromium past 2^20 CSS pixels and
+        // quantizes their rectangles. Independent probes share the same
+        // origin, never the final sheet. Keep the strict geometry tolerance.
+        if (jointBatch) Object.assign(sheet.paper.style,{position:'absolute',left:'0',top:'0'});
         const heading = wrapLeaders(leaders);
         if (heading) region.appendChild(heading);
         region.appendChild(question);
@@ -3425,7 +3478,7 @@ function paginatePrintDocument(root, allowPartialMath = false, preview = false, 
     // Local experiment. In a one-column preview, try the actual unit with
     // its heading first. A positive fresh-page result belongs only to this
     // synchronous placement. The live commit and final ink audit still run.
-    const reuse = preview && layout === 'default' && !forced;
+    const reuse = (preview || jointBatch) && layout === 'default' && !forced;
     const placed = placeStudentFirst && reuse && !allowOverflowOmission && !forcedPagePending &&
       question.classList.contains('mwb-handout-question') && placeStudentUnit(question, heading);
     const together = !placed && reuse && !!heading && fitsOnFreshPage([question],null,heading);
@@ -4004,6 +4057,7 @@ function mwbPrintScriptDiagnostic(error) {
   let message = fixed.includes(raw) ? raw : '';
   const numeric = [
     /^第 \d+ 页仍然溢出，已阻止生成 PDF/,
+    /^第 [1-9]\d{0,6} 个 (?:TikZ|位图) 图（(?:题干|答案|解析|教师专用)）超过 A4 可打印区域，请调整尺寸$/,
     /^第 \d+ 页为空白页$/,
     /^第 \d+ 页公式在打印分页后几何尺寸异常$/,
     /^分页后答题空间丢失或高度异常：目标 [\d.]+px，实得 [\d.]+px，段数 \d+\/\d+$/,
@@ -4034,7 +4088,7 @@ function mwbPrintScriptDiagnostic(error) {
   const name = ['Error','TypeError','RangeError','ReferenceError','SyntaxError'].includes(error?.name) ? error.name : 'Error';
   if (!message) message = '打印脚本运行异常（' + name + '）';
   const code = raw === '打印字体与图片加载超时' ? 'MWB_PRINT_READY_TIMEOUT'
-    : /不可拆分内容|仍然溢出/.test(message) ? 'MWB_PRINT_OVERFLOW'
+    : /不可拆分内容|仍然溢出|超过 A4 可打印区域/.test(message) ? 'MWB_PRINT_OVERFLOW'
     : /公式.*几何尺寸异常/.test(message) ? 'MWB_PRINT_MATH_GEOMETRY' : 'MWB_PRINT_SCRIPT_FAILED';
   // Preserve useful renderer line/column locations, never its paths or first line.
   const frames = String(error?.stack || '').split('\n').slice(1).map(line => {
@@ -4065,7 +4119,7 @@ function mwbJointLedger(root, count) {
       visit(inner,n);
       return;
     }
-    if (el.matches('mjx-container,img,svg')) {
+    if (el.matches('mjx-container,img,svg,.mwb-joint-slot,.mwb-joint-inner-answer')) {
       bin.push([el.localName,el.outerHTML],'');
       return;
     }
@@ -4085,7 +4139,7 @@ function mwbJointPlan(root, expected) {
   const requirePlan = ok => { if (!ok) throw new Error('联合导出无法确认内容边界或版面，请改用单版导出。'); };
   requirePlan(root?.matches('main.mwb-export-doc') && !root.hasAttribute('data-mwb-layout') &&
     root.getAttribute('data-mwb-include-toc') !== 'true' && root.children.length &&
-    Array.isArray(expected?.types) && expected.types.every(t => /^(answer|solution|teacher)$/.test(t)));
+    Array.isArray(expected?.types) && expected.types.every(t => /^(answer|solution|teacher|scaffold|thinking|method|conclusion|attention|definition|theorem|success)$/.test(t)));
   const doc = root.ownerDocument;
   const types = expected.types;
   const box = node => {
@@ -4100,7 +4154,7 @@ function mwbJointPlan(root, expected) {
   };
   const selector = '.mwb-question-index,.mwb-question-set-number';
   const figures = 'img,mjx-container,.katex,svg';
-  const unsafe = '.mwb-answer-revealed,.mwb-teacher-fill-slot,.mwb-choice-slot,.mwb-answer-slot,' +
+  const unsafe = '.mwb-joint-inner-answer,[data-mwb-inner-slot],.mwb-answer-revealed,.mwb-teacher-fill-slot,.mwb-choice-slot,.mwb-answer-slot,' +
     '.mwb-answer-space,.mwb-joint-gap,.mwb-choice-answer,.mwb-cloze,.mwb-missing-image,' +
     '.mwb-exam-edition,.markdown-embed,.file-embed,.callout-title,.callout-content,' +
     '[data-callout],[data-mwb-joint-id],.callout,.mwb-handout-question,.mwb-exam-question,' +
@@ -4109,6 +4163,7 @@ function mwbJointPlan(root, expected) {
     'video,audio,foreignObject,animate,set,animateTransform,animateMotion,script,.tikzjax-error,' +
     '.tikzjax-placeholder,mjx-merror,.MathJax_Error,.katex-error'));
   const html = 'http://www.w3.org/1999/xhtml', svg = 'http://www.w3.org/2000/svg';
+  let slotCount=0;
   const publicLeaf = node => {
     requirePlan(!node.matches(unsafe) && !node.querySelector(unsafe));
     // Make an allowlisted description of a public subtree. In particular a
@@ -4119,6 +4174,17 @@ function mwbJointPlan(root, expected) {
       if (el.nodeType === 8) return null;
       requirePlan(el.nodeType === 1);
       const tag = el.localName, ns = el.namespaceURI;
+      if(el.matches('.mwb-joint-slot,[data-mwb-slot]')) {
+        const kind=el.getAttribute('data-mwb-kind'), css=doc.defaultView.getComputedStyle(el);
+        const [, ,width,height]=box(el);
+        requirePlan(el.matches('span.mwb-joint-slot') && el.getAttribute('data-mwb-slot')===String(++slotCount) &&
+          /^(choice|fill)$/.test(kind) && width>0 && height>0 && css.display==='inline-block' &&
+          css.verticalAlign==='middle' && css.whiteSpace==='nowrap' && css.position==='static' &&
+          css.visibility==='visible' && el.childNodes.length && !el.querySelector('.mwb-joint-slot,[data-mwb-slot]'));
+        // Numeric geometry plus the author-selected underline. Never encode
+        // the teacher's text, math glyphs, attributes or source references.
+        return {blank:{width,height,underline:kind==='fill'}};
+      }
       if (ns === svg && /^(title|desc|metadata)$/.test(tag)) return null;
       if (tag === 'mjx-assistive-mml') return null;
       const math = /^mjx-[a-z0-9-]+$/.test(tag);
@@ -4131,7 +4197,7 @@ function mwbJointPlan(root, expected) {
         if (/^(on|aria-|data-|title$|alt$|role$|name$|tabindex$|srcset$|loading$|decoding$|referrerpolicy$)/.test(key)) continue;
         if (key === 'class') {
           const classes = value.split(/\s+/).filter(s =>
-            /^(?:MathJax(?:_[\w-]+)?|mjx[-\w]*|MJX[-\w]*|TEX[-\w]*|CtxtMenu_Attached_0|math(?:-inline|-block)?|block-language-tikz(?:jax)?|tikz(?:jax)?(?:-[\w-]+)?|tz-paper-(?:fill|stroke)|mwb-(?:question-index|question-set-number|embedded-card-title|number-only|options(?:-[124])?|fixed-blank|section-leaders|tikz|question-meta)|image-embed|media-embed|internal-embed|is-loaded)$/.test(s));
+            /^(?:MathJax(?:_[\w-]+)?|mjx[-\w]*|MJX[-\w]*|TEX[-\w]*|CtxtMenu_Attached_0|math(?:-inline|-block)?|block-language-tikz(?:jax)?|tikz(?:jax)?(?:-[\w-]+)?|tz-paper-(?:fill|stroke)|mwb-(?:joint-public(?:-title)?|question-index|question-set-number|embedded-card-title|number-only|options(?:-[124])?|fixed-blank|section-leaders|tikz|question-meta)|image-embed|media-embed|internal-embed|is-loaded)$/.test(s));
           if (classes.length) attrs.push([null, 'class', classes.join(' ')]);
           continue;
         }
@@ -4201,6 +4267,8 @@ function mwbJointPlan(root, expected) {
           css.display === 'block' && css.visibility === 'visible' && css.transform === 'none' &&
           css.position === 'static' && css.float === 'none' && css.opacity === '1');
         item.kind = 3; item.part = id;
+        item.contentBox=box(el.querySelector(':scope > .callout-content'));
+        item.titleBox=box(el.querySelector(':scope > .callout-title'));
         // The student's instruction is numeric only. The teacher subtree is
         // held on a separate property, unreachable from student construction.
         return {teacher:el, gap:{width:item.box[2],height:item.box[3],margin}};
@@ -4217,22 +4285,28 @@ function mwbJointPlan(root, expected) {
           requirePlan(n && Number.isSafeInteger(Number(n[1])));
           return [Number(n[1]), ...box(mark)];
         });
-        item.media = matching(figures).map(box);
-        return {teacher:el, shared:publicLeaf(el)};
+        item.media = matching(figures).filter(x=>!x.closest('.mwb-joint-slot')).map(box);
+        item.slots = matching('.mwb-joint-slot').map(box);
+        return {teacher:el, shared:publicLeaf(el),slots:item.slots};
       }
       return {tag:el.localName, cls, parts:structural(el).map((child,i) => visit(child, [...path,i], group))};
     };
     instructions.push(structural(body).map((child,i) => visit(child,[i])));
     geometry.push(record);
   }
-  requirePlan(lastId === types.length && root.querySelectorAll('.callout').length === fragments &&
+  const innerAnswers=Array.from(root.querySelectorAll('.mwb-joint-inner-answer,[data-mwb-inner-slot]'));
+  requirePlan(innerAnswers.length===(expected.innerSlots||0) && innerAnswers.every((el,i)=>
+    el.matches('span.mwb-joint-inner-answer') && el.parentElement.closest('.callout > .callout-content') &&
+    el.getAttribute('data-mwb-inner-slot')===String(i+1) && el.childNodes.length));
+  requirePlan(slotCount===expected.slots && root.querySelectorAll('.mwb-joint-slot,[data-mwb-slot]').length===slotCount &&
+    lastId === types.length && root.querySelectorAll('.callout').length === fragments &&
     root.querySelectorAll('[data-mwb-joint-id]').length === fragments);
 
   // Complete the split into disjoint construction instructions before creating
   // either output tree. No student operation receives a private DOM reference.
   const branch = (entry, student) => {
     if (entry.parts) return {tag:entry.tag,cls:entry.cls,parts:entry.parts.map(x => branch(x,student))};
-    if (!student) return {original:entry.teacher};
+    if (!student) return {original:entry.teacher,slots:entry.slots,gap:entry.gap};
     return entry.gap ? {gap:entry.gap} : {shared:entry.shared};
   };
   const studentPlan = instructions.map(entries => entries.map(x => branch(x,true)));
@@ -4244,6 +4318,15 @@ function mwbJointPlan(root, expected) {
   };
   const recreate = part => {
     if (typeof part === 'string') return doc.createTextNode(part);
+    if(part.blank) {
+      const {width,height,underline}=part.blank;
+      const el=make('span','mwb-inline-gap');
+      // CSSOM serialization rounds lengths to six significant digits.
+      // Preserve exact layout units at the HTML boundary, also for block gaps.
+      el.setAttribute('style','display:inline-block;vertical-align:middle;box-sizing:border-box;width:'+width+
+        'px;height:'+height+'px;'+(underline?'border-bottom:1px solid #141414;':''));
+      return el;
+    }
     const el = doc.createElementNS(part.ns, part.tag);
     for (const [ns,name,value] of part.attrs) el.setAttributeNS(ns,name,value);
     for (const child of part.children) el.appendChild(recreate(child));
@@ -4266,14 +4349,31 @@ function mwbJointPlan(root, expected) {
     }
     return main.outerHTML;
   };
+  // Use the exact same numeric outer box in both print windows. Chromium
+  // re-resolves em margins when printing, which can move the next question by
+  // a full device pixel even though screen geometry passed a subpixel check.
+  const outer = gap => 'display:block;box-sizing:border-box;width:'+gap.width+
+    'px;height:'+gap.height+'px;margin:'+gap.margin.map(n=>n+'px').join(' ');
   const student = build(studentPlan, ({gap,shared}) => {
     if (!gap) return recreate(shared);
     const blank = make('div','mwb-joint-gap');
-    blank.style.cssText = 'display:block;box-sizing:border-box;border:0;padding:0;width:' +
-      gap.width + 'px;height:' + gap.height + 'px;margin:' + gap.margin.map(n => n + 'px').join(' ');
+    blank.setAttribute('style','border:0;padding:0;'+outer(gap));
     return blank;
   });
-  const teacher = build(teacherPlan, ({original}) => original.cloneNode(true));
+  const teacher = build(teacherPlan, ({original,slots,gap}) => {
+    const copy=original.cloneNode(true);
+    if(gap) copy.setAttribute('style',(copy.getAttribute('style')||'')+';'+outer(gap));
+    if(slots?.length) {
+      const spans=Array.from(copy.querySelectorAll('.mwb-joint-slot'));
+      if(copy.matches('.mwb-joint-slot')) spans.unshift(copy);
+      requirePlan(slots.length===spans.length);
+      spans.forEach((span,i)=>{
+        const [, ,width,height]=slots[i];
+        span.setAttribute('style',span.getAttribute('style')+';min-width:0;width:'+width+'px;height:'+height+'px');
+      });
+    }
+    return copy;
+  });
   return {student,teacher,geometry};
 }
 
@@ -4481,14 +4581,18 @@ function mwbJointVerify(root, geometry, student) {
     const r = el.getBoundingClientRect();
     return [r.left,r.top,r.width,r.height];
   };
+  let maxDelta=0;
   const match = (el, target) => check(el && target?.length === 4 &&
-    rect(el).every((v,i) => Number.isFinite(target[i]) && Math.abs(v-target[i]) <= 0.25));
+    rect(el).every((v,i) => {
+      maxDelta=Math.max(maxDelta,Math.abs(v-target[i]));
+      return Number.isFinite(target[i]) && maxDelta <= 0.25;
+    }));
   const selector = '.mwb-question-index,.mwb-question-set-number';
-  let fragments = 0, marks = 0, media = 0;
+  let fragments = 0, marks = 0, media = 0, slots = 0;
   if (student) check(!root.querySelector('.callout,.callout-content,.callout-title,[data-callout],' +
     '[data-mwb-joint-id],[data-mwb-question-id],[data-mwb-source-path],[data-mwb-source-start],' +
     '[data-mwb-source-end],[data-mwb-heading-token],.mwb-teacher-fill-slot,.mwb-answer-revealed,' +
-    '.mwb-answer-slot,.mwb-choice-slot,.mwb-teacher,.markdown-embed,.file-embed,a[href],[alt],[title],[aria-label]'));
+    '.mwb-answer-slot,.mwb-choice-slot,.mwb-teacher,.mwb-joint-inner-answer,[data-mwb-inner-slot],.mwb-joint-slot,[data-mwb-slot],[data-mwb-kind],.markdown-embed,.file-embed,a[href],[alt],[title],[aria-label]'));
   for (const [i, sheet] of Array.from(root.children).entries()) {
     const record = geometry[i];
     const [body, footer] = sheet.children;
@@ -4510,11 +4614,22 @@ function mwbJointVerify(root, geometry, student) {
           const content = el.querySelector(':scope > .callout-content');
           check(el.matches('div.callout') && el.getAttribute('data-mwb-joint-id') === String(item.part) &&
             content && content.getBoundingClientRect().height > 0 &&
-            doc.defaultView.getComputedStyle(content).visibility === 'visible');
+            doc.defaultView.getComputedStyle(content).visibility === 'visible' &&
+            el.scrollHeight <= el.clientHeight+1);
+          match(content,item.contentBox);
+          match(el.querySelector(':scope > .callout-title'),item.titleBox);
         }
       } else if (item.kind === 0) {
         const matching = sel => [...(el.matches(sel) ? [el] : []), ...el.querySelectorAll(sel)];
-        const list = matching(selector), pictures = matching('img,mjx-container,.katex,svg');
+        const list = matching(selector), pictures = matching('img,mjx-container,.katex,svg').filter(x=>!x.closest('.mwb-joint-slot'));
+        const inline=matching(student?'.mwb-inline-gap':'.mwb-joint-slot');
+        check(inline.length===item.slots.length);
+        for(const [j,gap] of inline.entries()) {
+          match(gap,item.slots[j]);slots++;
+          if(student) check(gap.matches('span.mwb-inline-gap') && !gap.childNodes.length && gap.attributes.length===2 &&
+            gap.hasAttribute('style') && !/url\(|content\s*:/i.test(gap.getAttribute('style')));
+          else check(gap.getAttribute('data-mwb-slot')===String(slots) && gap.childNodes.length);
+        }
         check(list.length === item.marks.length && pictures.length === item.media.length);
         for (const [j,mark] of list.entries()) {
           check(mark.textContent.trim() === item.marks[j][0]+'.');
@@ -4543,15 +4658,16 @@ function mwbJointVerify(root, geometry, student) {
     check(!contentSpills(body,body,true));
   }
   check(root.querySelectorAll(student ? '.mwb-joint-gap' : '.callout').length === fragments &&
-    root.querySelectorAll(selector).length === marks);
-  return {pages:geometry.length,fragments,marks,media};
+    root.querySelectorAll(selector).length === marks &&
+    root.querySelectorAll(student?'.mwb-inline-gap':'.mwb-joint-slot').length===slots);
+  return {pages:geometry.length,fragments,marks,media,slots,maxDelta};
 }
 
 // Internal capabilities cannot be supplied via settings or print HTML.
 const mwbJointStage = Symbol('matched-handout-measure');
 const mwbJointOutput = Symbol('matched-handout-sheet');
 async function mwbJointPdfPair(html, BrowserWindow, types, signal, stats, check, progress) {
-  if (!types.length || types.some(type=>!['answer','solution','teacher'].includes(type)))
+  if ((!types.length && !stats.inlineSlots) || types.some(type=>!mwbJointTeacherTypes.includes(type)))
     throw new Error('同版导出需有可识别的答案或解析框');
   const plan = await pdfBufferFromHtml(html,BrowserWindow,{signal,[mwbJointStage]:{types,stats}});
   if (!plan || !Array.isArray(plan.geometry) || !plan.geometry.length ||
@@ -4564,6 +4680,9 @@ async function mwbJointPdfPair(html, BrowserWindow, types, signal, stats, check,
     throw new Error('同版打印模板无效');
   const result = {};
   stats.pages = plan.pages;
+  stats.bodyPx=plan.body;
+  if (!plan.body || Math.abs(plan.body[0]-178*96/25.4)>.25 || Math.abs(plan.body[1]-265*96/25.4)>.25)
+    throw new Error('同版 A4 版心尺寸不符，已阻止保存');
   stats.fragments = plan.fragments;
   stats.splitAnswers = plan.splitAnswers;
   for (const role of ['student','teacher']) {
@@ -4582,6 +4701,7 @@ async function mwbJointPdfPair(html, BrowserWindow, types, signal, stats, check,
     if (!report || report.pages !== plan.pages || report.pdfPageCount !== plan.pages)
       throw new Error('同版 PDF 页数与计划不符或无法确认，已阻止保存');
     result[role]=pdf;
+    stats[role+'Audit']=report.audit;
     stats.verified++;
   }
   return result;
@@ -4677,6 +4797,12 @@ async function pdfBufferFromHtml(html, BrowserWindow, options = {}) {
           let timer;
           const bounded = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('打印字体与图片加载超时')), 10000); });
           const ready = (async () => {
+            if (${!!options[mwbJointStage]}) {
+              const root=document.querySelector('main.mwb-export-doc');
+              if (!root) throw new Error('找不到 PDF 正文容器');
+              root.style.width='178mm';
+              root.getBoundingClientRect();
+            }
             if (document.fonts) await document.fonts.ready;
             await Promise.all(Array.from(document.images).map(async (im) => {
               if (im.decode) { try { await im.decode(); } catch (_) { /* inspect below */ } }
@@ -4718,6 +4844,13 @@ async function pdfBufferFromHtml(html, BrowserWindow, options = {}) {
                 b.parentElement.closest('.callout') || !b.querySelector(':scope > .callout-content')))
             throw new Error('同版答案范围无法核实');
           boxes.forEach((b,i)=>b.setAttribute('data-mwb-joint-id',String(i+1)));
+          const mark=(selector,kind)=>root.querySelectorAll(selector).forEach((asset,i)=>{
+            const role=asset.closest('.callout')?.getAttribute('data-callout');
+            const label=({answer:'答案',solution:'解析',teacher:'教师专用'})[role]||(role?'教师专用':'题干');
+            asset.setAttribute('data-mwb-joint-asset',kind+'-'+(i+1)+'-'+label);
+          });
+          mark('.block-language-tikz,.block-language-tikzjax','TikZ');
+          mark('img','位图');
           return true;
         })()`,'核实同版答案范围');
         const start=performance.now();
@@ -4726,11 +4859,21 @@ async function pdfBufferFromHtml(html, BrowserWindow, options = {}) {
           const root=document.querySelector('main.mwb-export-doc');
           const capture=${mwbJointLedger.toString()};
           const before=capture(root,${types.length});
-          const report=${printPaginationScript};
+          const settled=()=>document.fonts?.status==='loaded' && root.parentNode===document.body;
+          if (!settled()) throw new Error('打印字体与图片加载超时');
+          root.style.removeProperty('width');
+          const report=(${paginatePrintDocument.toString()})(root,false,false,false,false,settled);
+          if (!settled() || !report.batchMeasure) throw new Error('同版答案范围无法核实');
           if (capture(root,${types.length})!==before) throw new Error('同版答案范围无法核实');
+          root.querySelectorAll('[data-mwb-joint-asset]').forEach(n=>n.removeAttribute('data-mwb-joint-asset'));
           return report;
         })()`,'A4 同版分页');
         joint.stats.payloadChecked=true;
+        joint.stats.measure=report?.batchMeasure;
+        joint.stats.questions=report?.strictQuestionPages?.length;
+        joint.stats.forcedPageBreaks=report?.forcedPageBreaks;
+        joint.stats.splitQuestions=report?.splitQuestions;
+        joint.stats.relaxed=report?.relaxedGroupBindings?.length;
         joint.stats.timing.paginationMs=Math.round(performance.now()-start);
         if (!report || report.omittedBlocks?.length || !Number.isInteger(report.pages) || !report.pages)
           throw new Error('同版分页未通过完整性核验');
@@ -4742,9 +4885,12 @@ async function pdfBufferFromHtml(html, BrowserWindow, options = {}) {
           if (style?.tagName!=='STYLE') throw new Error('同版印刷样式缺失');
           const types=${JSON.stringify(types)};
           const fragments=Array.from(root.querySelectorAll('[data-mwb-joint-id]'),e=>Number(e.getAttribute('data-mwb-joint-id')));
-          const splitAnswers=types.filter((_,i)=>fragments.filter(n=>n===i+1).length>1).length;
-          const plan=await (${mwbJointPlan.toString()})(root,{types});
+          const counts=new Map();
+          for(const n of fragments)counts.set(n,(counts.get(n)||0)+1);
+          const splitAnswers=Array.from(counts.values()).filter(n=>n>1).length;
+          const plan=await (${mwbJointPlan.toString()})(root,{types,slots:${joint.stats.inlineSlots},innerSlots:${joint.stats.innerSlots}});
           return {student:plan.student,teacher:plan.teacher,geometry:plan.geometry,
+            body:plan.geometry[0].body.slice(2),
             styles:style.textContent,fragments:fragments.length,splitAnswers};
         })()`,'核实同版分片和安全留白');
         joint.stats.timing.planMs=Math.round(performance.now()-planStart);
@@ -4757,10 +4903,10 @@ async function pdfBufferFromHtml(html, BrowserWindow, options = {}) {
           if (!root || root.parentElement!==document.body || document.body.children.length!==1)
             throw new Error('同版输出树无效');
           const result=await (${mwbJointVerify.toString()})(root,${JSON.stringify(geometry)},${sheet.student});
-          return {valid:!!result, pages:root.querySelectorAll('.mwb-paper').length};
+          return {valid:!!result, audit:result, pages:root.querySelectorAll('.mwb-paper').length};
         })()`,sheet.student?'学生版逐页终检':'教师版逐页终检');
         if (!checked?.valid || checked.pages!==geometry.length) throw new Error('同版终检未通过');
-        paginationReport = {pages:checked.pages};
+        paginationReport = {pages:checked.pages,audit:checked.audit};
       } else paginationReport = await runPrintScript(
         options.allowOverflowOmission
           ? `(${paginatePrintDocument.toString()})(document.querySelector('.mwb-export-doc'), ${!!options.allowPartialMath}, false, true)`
@@ -8000,6 +8146,7 @@ async function mwbReadSourceSnapshot(vault, scope, {signal, timeoutMs = 60000, r
   const deadline = performance.now() + timeoutMs;
   let revision = 0;
   const dependencies = new Map();
+  const jointStart = scope.joint ? performance.now() : 0;
   const stop = mwbWatchSource(vault, scope, () => revision++, () => [...dependencies.keys()]);
   try {
     const path = mwbSourceScopePath(scope);
@@ -8032,6 +8179,8 @@ async function mwbReadSourceSnapshot(vault, scope, {signal, timeoutMs = 60000, r
     let expansion;
     if (scope.resolveLink) {
       expansion = await MWB_HANDOUT_EMBEDS.expandHandoutEmbeds(entries[0].record.markdown, path, {
+        joint:scope.joint === true,
+        markedDisplay:source=>mwbJointMarkedRange(mwbMarkdownLines(source)),
         resolveLink:(target, fromPath) => {
           mwbThrowIfExportAborted(signal);
           if (performance.now() >= deadline) throw new Error('读取讲义嵌入超时，请重试');
@@ -8051,6 +8200,7 @@ async function mwbReadSourceSnapshot(vault, scope, {signal, timeoutMs = 60000, r
         entries.push(Object.freeze({live:dependency.file,record:mwbSourceRecord(dependency.file,dependency.markdown)}));
       }
     }
+    const readback = scope.joint ? performance.now() : 0;
     // A second content pass catches same-size / unchanged-timestamp edits as
     // well. This is optimistic validation, NOT a filesystem transaction.
     for (const entry of entries) {
@@ -8058,14 +8208,22 @@ async function mwbReadSourceSnapshot(vault, scope, {signal, timeoutMs = 60000, r
       if (await read(entry.live) !== entry.record.markdown)
         throw mwbSourceError('读取期间源文件内容发生变化：' + entry.record.file.path + '；请重试');
     }
+    if(scope.joint && performance.now()>=deadline) throw new Error('读取讲义嵌入超时，请重试');
     check(true);
     for (const entry of entries.slice(files.length)) {
       if (vault.getAbstractFileByPath(entry.record.file.path) !== entry.live ||
           dependencies.get(entry.record.file.path) !== mwbSourceStamp(entry.live))
         throw mwbSourceError('读取期间嵌入文件发生变化：' + entry.record.file.path + '；请重试');
     }
+    if(scope.joint && /^(?:参考答案|答案|解答|解析|教师专用|教师版|answers?|solutions?|teacher)$/i.test(
+        ['type','note_type','object_type'].map(k=>entries[0].record.metadata?.[k]).find(x=>x) || ''))
+      throw new Error('答案或教师专用笔记不能作为同版讲义入口。');
     const sourceRecords = new Map(entries.map(({record})=>[record.file.path,record]));
     return Object.freeze({path, entries:Object.freeze(entries), ...(expansion && {
+      ...(scope.joint ? {
+        jointOrigin:Object.freeze(expansion.jointOrigin),
+        jointRead:Object.freeze({ms:performance.now()-jointStart,readbackMs:performance.now()-readback,files:entries.length}),
+      } : {}),
       expandedMarkdown:expansion.markdown, rootLines:expansion.rootLines && Object.freeze(expansion.rootLines),
       numberingWarnings:Object.freeze([...(expansion.warnings || [])]),
       quotedCardTitles:Object.freeze((expansion.quotedCardTitles || []).map(Object.freeze)),
@@ -8077,6 +8235,11 @@ async function mwbReadSourceSnapshot(vault, scope, {signal, timeoutMs = 60000, r
 }
 function mwbSameSourceSnapshot(a, b) {
   const cards = a.embeddedCards || [], otherCards = b.embeddedCards || [];
+  if ((a.jointOrigin || b.jointOrigin) &&
+      (a.jointOrigin?.plain!==b.jointOrigin?.plain ||
+       JSON.stringify(a.embeddedLinks)!==JSON.stringify(b.embeddedLinks) ||
+       JSON.stringify(a.numberingWarnings)!==JSON.stringify(b.numberingWarnings) ||
+       JSON.stringify(a.questionSets)!==JSON.stringify(b.questionSets))) return false;
   return a.path === b.path && a.expandedMarkdown === b.expandedMarkdown &&
     cards.length === otherCards.length && cards.every((card,i) =>
       ['path','line','title','stemLine','titleError'].every(key=>card[key]===otherCards[i][key])) &&
@@ -17382,6 +17545,13 @@ function questionOutputSource(markdown) {
 
 const handoutFragments = typeof MWB_ASSEMBLY_FRAGMENTS !== 'undefined'
   ? MWB_ASSEMBLY_FRAGMENTS : require('./assembly-fragments.cjs');
+// Names can warn of a misplaced key even when its body is just a value
+// or a picture. This is a refusal signal only, never a grant of visibility.
+function maybeAnswerFile(path) {
+  const normalized = path.normalize('NFKC').replace(/[\u200b-\u200f\ufeff]/gu,'');
+  return /(?:^|[/ ._【（(-])(?:参考答案|答案|解答|解析|教师(?:版|专用)?|answers?|solutions?|teacher)(?:[. _】）)/-]|$)/i.test(normalized) ||
+    /(?:参考答案|答案|解答|解析|教师(?:版|专用)|解题步骤|解题过程|(?:^|[^a-z])(?:answer(?:key)?s?|solutions?|teacher))(?:详?图|示意图|专用图|版)?[ _-]*\d*(?:\.[a-z]+)?(?:\/|$)/i.test(normalized.replace(/\s/gu,''));
+}
 const ONLY_COMMENTS = /^[ \t]*(?:<!--[^\n]*?-->[ \t]*)*$/;
 const MANUAL_QUESTION = /^ {0,3}!!\[\](?:[ \t]+(.*?))?[ \t]*$/;
 const LEGACY_MANUAL_QUESTION = /^ {0,3}<!-- 题目 -->[ \t]*$/;
@@ -17430,7 +17600,7 @@ function* lineEmbeds(line, protect) {
 
 // Use the same protected tokens and physical source lines for the editor and
 // for the immutable render snapshot. Only the host's card lookup differs.
-function scanSource(raw, excerpt = false) {
+function scanSource(raw, excerpt = false, joint = false) {
   const normalized = raw.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
   const body = excerpt ? normalized : stripFrontmatter(normalized);
   const frontmatter = normalized.slice(0, normalized.length - body.length);
@@ -17457,9 +17627,11 @@ function scanSource(raw, excerpt = false) {
     if (line.trim()) {
       callouts.length = Math.min(depth,callouts.length);
       const start = quote && /^\[!([^\]]+)\]/.exec(raw.slice(quote[1].length));
-      if (start && line.startsWith(quote[1])) callouts[depth-1] = {kind:start[1],raw};
+      if (start && line.startsWith(quote[1])) callouts[depth-1] = {kind:start[1],raw,negative:raw[quote[1].length+start[0].length]==='-'};
     }
-    const privateQuote = depth > 0 && callouts.some(parent => PRIVATE_CALLOUT.test(parent?.kind || ''));
+    const privateQuote = depth > 0 && callouts.some(parent => joint
+      ? parent?.negative && parent.kind !== 'note'
+      : PRIVATE_CALLOUT.test(parent?.kind || ''));
     const inContainer = !!container;
     if (container?.test(raw)) container = null;
     const heading = root && /^ {0,3}#{1,5}(?:[ \t]|$)/.test(line);
@@ -17528,16 +17700,35 @@ function planQuestionNumbers(markdown,sourcePath,{resolveLink,isQuestionFile}) {
   return finishPlan(source);
 }
 
-async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile, selectSubpath, isQuestionNote}) {
+// Collect a second projection from the original source lines, *before* link
+// rewriting, numbering or title insertion. It contains one copy per occurrence,
+// including repeated descendants. The joint command compares this ordered
+// witness with the expanded Markdown and with the host's rendered tree.
+async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile, selectSubpath, isQuestionNote, joint = false, markedDisplay}) {
+  const witness = {}, ancestry = new Set([sourcePath]);
+  let deepest = 0, repeats = 0, work = 0, retained = markdown.length, repeatedLinks = 0;
+  const seen = new Set();
+  const limit = (n,kind = '展开后正文') => {
+    if (n > 1000000) throw new Error('同版讲义' + kind + '超过 100 万字符，请分册导出');
+  };
   const snapshots = new Map(), embeddedLinks = [], embeddedCards = [], quotedCardTitles = [];
   const cardAtLine = new Map(), questionSets = [];
   let occurrence = 0, rootLines, warnings = [];
 
-  async function visit(raw, path, file, chain, isRoot, excerpt = false, group = null) {
-    if (isRoot && !raw.includes('![') && !raw.includes('<!-- 题目 -->') && !raw.includes('mwb-auto-question-number')) return raw;
-    const source = scanSource(raw,excerpt);
+  async function visit(raw, path, file, isRoot, excerpt = false, group = null, proof = null, inPrivate = false) {
+    if (!joint && isRoot && !raw.includes('![') && !raw.includes('<!-- 题目 -->') && !raw.includes('mwb-auto-question-number')) return raw;
+    if (joint) {
+      // Bound amplification as it happens, including many references to the
+      // same stored file. Depth and the number of distinct notes are not caps.
+      work += raw.length;
+      limit(work,'按引用次数累计的源文');
+      deepest = Math.max(deepest, ancestry.size - 1);
+    }
+    const source = scanSource(raw,excerpt,joint);
     const {protect,body,rows,lines} = source;
     const frontmatter = isRoot ? source.frontmatter : '';
+    const plain = joint ? lines.map(line => protect.restore(line)) : null;
+    let hasNestedSet = false;
     let marker = 'MWBHANDOUTEMBED';
     while (body.includes(marker)) marker += 'X';
     const children = [];
@@ -17551,6 +17742,7 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
       for (const match of lineEmbeds(line, protect)) {
         const explicitQuestion = match.bangs === 2;
         const row = rows[index];
+        const privateContext = joint && (inPrivate || row.privateQuote);
         if (!explicitQuestion && QUOTE_PREFIX.test(line.slice(0,match.index))) row.prompt = false;
         const rawTarget = match.target;
         const hash = rawTarget.indexOf('#');
@@ -17559,9 +17751,12 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
         const link = wiki ? rawLink : decoded(rawLink);
         const rawSubpath = hash < 0 ? '' : rawTarget.slice(hash);
         const subpath = wiki ? rawSubpath : decoded(rawSubpath);
-        const where = protect.restore(line.slice(match.index,match.end)) + '（来源：' +
-          chain.slice(0,-1).concat(chain.at(-1) + ':' + (row.start+1)).join(' → ') + '）';
-        const invalid = message => { throw new Error(message + '：' + where); };
+        const invalid = message => {
+          const chain = [...ancestry];
+          const where = protect.restore(line.slice(match.index,match.end)) + '（来源：' +
+            chain.slice(0,-1).concat(chain.at(-1) + ':' + (row.start+1)).join(' → ') + '）';
+          throw new Error(message + '：' + where);
+        };
         if (match.bangs > 2) invalid('嵌入只能使用一个 ! 或两个 !!');
         if (/^(?:[a-z][\w+.-]*:|\/\/)/i.test(rawLink)) {
           if (explicitQuestion) invalid('题目嵌入须是库内 Markdown 笔记');
@@ -17571,6 +17766,10 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
         const extension = (target?.extension || (target?.path || link).match(/\.([^.\/]+)$/)?.[1] || '').toLowerCase();
         if (extension && extension !== 'md' && extension !== 'markdown') {
           if (explicitQuestion) invalid('题目嵌入须是库内 Markdown 笔记');
+          if (joint && !privateContext && maybeAnswerFile(target?.path || link))
+            invalid('疑似答案图，请在教师专用框内引用');
+          if (joint && row.root && !privateContext && /^(?:png|jpe?g|webp)$/.test(extension) &&
+              !line.slice(0,match.index).trim() && !line.slice(match.end).trim()) row.prompt = true;
           continue;
         }
         if (!target?.path) invalid('找不到嵌入的 Markdown 笔记');
@@ -17580,23 +17779,30 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
         if (explicitQuestion && (row.list || row.container)) invalid('题目嵌入不能放在列表或 HTML 容器内');
 
         const key = target.path + subpath;
-        if (chain.includes(key)) invalid('Markdown 笔记循环嵌入 ' + [...chain,key].join(' → '));
+        if (joint) {
+          if (seen.has(key)) repeatedLinks++;
+          seen.add(key);
+        }
+        if (ancestry.has(key)) invalid('Markdown 笔记循环嵌入 ' + [...ancestry,key].join(' → '));
 
         let contents = markdown;
         if (target.path !== sourcePath) {
           if (!snapshots.has(target.path)) {
             const stored = await readFile(target);
             if (typeof stored !== 'string') invalid('无法读取嵌入的 Markdown 笔记');
+            if (joint) limit(retained += stored.length,'不同文件的源文合计');
             snapshots.set(target.path, {path:target.path, file:target, markdown:stored});
           }
           contents = snapshots.get(target.path).markdown;
         }
         const questionNote = !!isQuestionNote?.(contents);
         const examNote = !explicitQuestion && !questionNote && isQuestionSetNote(contents);
-        if (examNote && group) invalid('题组嵌入超出两层，不允许再嵌题组');
-        // A single-bang reference cannot promote descendants to questions,
-        // except for an explicitly typed exam reached directly from root.
-        const questionSet = examNote && isRoot && !row.list && !row.container;
+        if (!joint && examNote && group) invalid('题组嵌入超出两层，不允许再嵌题组');
+        // Standalone export retains its original two-level contract. In the
+        // shared plan an explicitly typed nested set owns a new local sequence.
+        // Ordinary references and private quotes never promote descendants.
+        const questionSet = examNote && (isRoot || (joint && !!group?.visible && row.root)) && !row.list && !row.container;
+        if (joint && questionSet && group) hasNestedSet = true;
         const standalone = (isRoot || !!group?.visible) && row.root && !prefix.trim();
         const view = COURSE_VIEW.exec(subpath);
         const requestedView = view && (explicitQuestion ||
@@ -17608,6 +17814,18 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
           /^#\s*【?(?:answer|solution|teacher|答案|解答|解析|教师)/i.test(subpath)))
           invalid('题组仅接受独立的练习章节，不接受答案或教师小节');
         const activeQuestion = explicitQuestion && standalone;
+        if (joint) {
+          if (protect.restore(after).trim() || row.container || row.list)
+            invalid('同版嵌入须单独成行，不能与标记、列表或 HTML 混排');
+          if (subpath && !(questionSet || (activeQuestion && (stablePart || requestedView))))
+            invalid('同版只能嵌入已验证的题组章节、课程视图或小问，不能直接引用答案片段');
+          if (privateContext && (examNote || explicitQuestion || subpath))
+            invalid('教师专用框内请使用完整参考笔记，不在框内编号');
+          if (!privateContext && maybeAnswerFile(target.path))
+            invalid('疑似答案笔记，请在教师专用框内引用');
+          if (!privateContext && /^(?:type|note_type|object_type):\s*['"]?(?:答案|解答|解析|教师专用|教师版|answers?|solutions?|teacher)['"]?\s*$/im.test(scanSource(contents).frontmatter))
+            invalid('答案类笔记须在教师专用框内引用');
+        }
         let useView = false;
         if (stablePart) {
           try {
@@ -17640,6 +17858,12 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
           !scanSource(parts.body,true).rows.some(row=>row.prompt && !row.privateQuote))
           invalid('题卡片段没有可作答的公开题干');
         const visibleSource = parts ? parts.body : contents;
+        // A display-only card has no heading token of its own. Require a
+        // local answer declaration, never borrow its surrounding question's.
+        if (joint && displayCard && !privateContext && !markedDisplay?.(visibleSource))
+          invalid('作为参考的题卡没有专用框或答案槽，无法核实作答范围');
+        if (joint && parts?.heading && /(?:参考答案|【?答案|解答|解析|教师专用|教师版|[?!]\{)/.test(parts.heading) && !privateContext)
+          invalid('题名含专用标记或答案槽，不能安全省略');
         const linkCount = embeddedLinks.length;
         const childNamespace = 'mwb-embed-' + (occurrence + 1);
         let childGroup = null;
@@ -17648,8 +17872,12 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
             path:target.path,fragment:subpath,visible:!row.privateQuote,questions:[]};
           questionSets.push(childGroup);
         }
-        let expanded = await visit(visibleSource,target.path,target,[...chain,key],false,
-          !!subpath || !!wholeQuestion,childGroup);
+        const childProof = joint ? {} : null;
+        ancestry.add(key);
+        let expanded;
+        try {
+          expanded = await visit(visibleSource,target.path,target,false,!!subpath || !!wholeQuestion,childGroup,childProof,privateContext);
+        } finally { ancestry.delete(key); }
         if (parts && linkCount !== embeddedLinks.length) expanded=questionOutputSource(expanded);
         // Fold state in the saved Markdown is a reading affordance, not
         // assessment visibility. A public explicitly declared group must
@@ -17658,9 +17886,29 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
         // from that Callout and never an explicitly private group. Its own
         // answer/teacher Callouts retain their original quote depths.
         const lift = childGroup?.visible && !!prefix.trim();
+        if (joint && lift) {
+          // Lift only a public declared test in an otherwise empty note shell.
+          // Other siblings could change ownership under Markdown lazy quoting.
+          if (row.quoteDepth !== 1 || !/^> \[!note\][-+]?([ \t]+[^<>\[\]$`]*)?$/i.test(plain[index-1] || '') ||
+              /^ *>/.test(plain[index+1] || '') || /^ *>/.test(plain[index-2] || ''))
+            invalid('折叠题组外层有其他内容，无法核实可见范围');
+          plain[index-1] = lines[index-1] = '';
+        }
         const renderPrefix = lift ? '' : prefix;
         const quote = renderPrefix.trimEnd();
-        const quoted = expanded.trimEnd().split('\n').map(row => row ? renderPrefix + row : quote);
+        if (joint) {
+          if (renderPrefix.trim() && (!row.privateQuote || row.quoteDepth !== 1 || renderPrefix !== '> '))
+            invalid('只支持单层教师专用框内的整篇参考');
+          // Each original row has its actual quote prefix. Establish role
+          // boundaries here, independently of automatic heading replacement.
+          const body = childProof.plain.trimEnd();
+          plain[index] = !renderPrefix ? '\n' + body + '\n' : quote + '\n' +
+            body.split('\n').map(text=>text ? renderPrefix + text : quote).join('\n') + '\n' + quote;
+        }
+        // Deep unquoted chains need only a delimiter. Splitting every
+        // descendant back into lines at each ancestor made those quadratic.
+        const quoted = joint && !renderPrefix ? [expanded.trimEnd()] :
+          expanded.trimEnd().split('\n').map(row => row ? renderPrefix + row : quote);
         // Delimit a transclusion on both sides. Adjacent standalone embeds,
         // including ones inside a quote, stay independent Markdown blocks.
         const block = [quote];
@@ -17673,14 +17921,15 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
           if (isRoot) block.push('', '');
           else block.push('');
         } else if ((quotedCard || (isRoot && displayCard)) && parts.heading) block.push(quote,quote);
-        else if (displayCard && sourceTitle.title) block.push(prefix + '###### ' + sourceTitle.title,quote);
+        else if (!joint && displayCard && sourceTitle.title) block.push(prefix + '###### ' + sourceTitle.title,quote);
         if (questionSet) row.passive = true;
-        if (isRoot && (activeQuestion || ((quotedCard || displayCard) && parts.heading))) {
+        if (isRoot && !(joint && row.privateQuote) && (activeQuestion || ((quotedCard || displayCard) && parts.heading))) {
           const placement = activeQuestion ? {} :
             {quoted:true,...(!explicitQuestion ? {reference:true} : {}),...(displayCard ? {standaloneReference:true} : {})};
           cardAtLine.set(index,{offset:1,card:{path:target.path,...sourceTitle,...placement}});
         }
-        block.push(...quoted, quote);
+        for (const text of quoted) block.push(text);
+        block.push(quote);
         if (lift && row.calloutHeaders.length) {
           // If remaining quoted content still belongs to the source
           // Callout, reopen its exact headers in the generated copy so
@@ -17697,6 +17946,10 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
         children.push(block);
         break;
       }
+    }
+    if (joint) {
+      proof.plain = plain.join('\n');
+      limit(proof.plain.length,'核对稿');
     }
     if (isRoot || group?.visible) {
       const plan = finishPlan(source);
@@ -17722,11 +17975,12 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
           if (!q.path) continue;
           const earlier = previous.get(q.path) || [];
           const repeat = earlier.find(other=>!other.fragment || !details.fragment || other.fragment===details.fragment);
-          if (repeat) warnings.push('题组存在同题重复：' + q.path + '（' + path + ':' +
+          if (repeat && joint) repeats++;
+          if (repeat && !joint) warnings.push('题组存在同题重复：' + q.path + '（' + path + ':' +
             repeat.sourceLine + '、' + details.sourceLine + '）；保留原安排。');
           earlier.push(details); previous.set(q.path,earlier);
         }
-        if (!plan.questions.length) warnings.push('题组中没有可编号的独立题目：' + path + group.fragment);
+        if (!plan.questions.length && !hasNestedSet) warnings.push('题组中没有可编号的独立题目：' + path + group.fragment);
         warnings.push(...plan.warnings.map(value=>path + '：' + value));
         for (const row of rows) {
           const n = ordinals.get(row.start);
@@ -17783,8 +18037,9 @@ async function expandHandoutEmbeds(markdown, sourcePath, {resolveLink, readFile,
     return frontmatter + text.replace(new RegExp(marker + '(\\d+)END','g'), (_, i) => children[Number(i)].join('\n'));
   }
 
-  const expanded = await visit(markdown, sourcePath, null, [sourcePath], true);
-  return {markdown:expanded, dependencies:[...snapshots.values()], warnings, embeddedLinks, embeddedCards, quotedCardTitles, questionSets, ...(rootLines ? {rootLines} : {})};
+  const expanded = await visit(markdown, sourcePath, null, true, false, null, joint ? witness : null);
+  if (joint) limit(expanded.length);
+  return {markdown:expanded, ...(joint ? {jointOrigin:{plain:witness.plain,depth:deepest,occurrences:occurrence-1,repeats,repeatedLinks,work,retained}} : {}), dependencies:[...snapshots.values()], warnings, embeddedLinks, embeddedCards, quotedCardTitles, questionSets, ...(rootLines ? {rootLines} : {})};
 }
 
 module.exports = {planQuestionNumbers,expandHandoutEmbeds,questionOutputSource,isManualQuestionMarker};
@@ -18110,6 +18365,7 @@ class PreviewModal extends Modal {
         return;
       }
       const current = await mwbReadSourceSnapshot(this.app.vault, this.sourceScope, {signal});
+      if (current.jointRead && this.sourceScope.jointReads) this.sourceScope.jointReads.push(current.jointRead);
       // A teacher-only image may finish freezing while a student save is
       // checking the same session. Retry additions, never changed bytes.
       for (let attempt=0;;attempt++) {
@@ -19435,9 +19691,11 @@ class PreviewModal extends Modal {
           const withTitles = source => mwbAssemblyMarkdown.withEmbeddedCardTitles(source,titled);
           // The diagnostics plan contains only structural markers; title text
           // (which may contain typed answers) enters the edition projection below.
-          this.questionPlan=mwbHandoutQuestionPlan(this.markdown);
+          this.questionPlan=this.jointExpected?.questionPlan || mwbHandoutQuestionPlan(this.markdown);
           if(this.questionPlan.errors.length)throw new Error(this.questionPlan.errors.map(e=>'第 '+e.line+' 行：'+e.message).join('；'));
-          const project = () => handoutPlan(withTitles(this.questionPlan.markdown), mode, this.solutionOptions);
+          const project = () => this.jointExpected
+            ? handoutPlan(mwbJointSlotSource(mwbJointNested(withTitles(this.questionPlan.markdown)),this.jointExpected), mode, this.solutionOptions)
+            : handoutPlan(withTitles(this.questionPlan.markdown), mode, this.solutionOptions);
           const plan = mode === 'student'
             ? await mwbStableHandoutProjection(this.rendered, project, signal)
             : mwbWithAnswerMeasurement(this.rendered, project);
@@ -19703,11 +19961,16 @@ class PreviewModal extends Modal {
       if (generation !== this.generation) return;
       mwbThrowIfRenderAborted(signal);
       if(this.jointMeasurement)mwbJointRunStats.set(target,this.jointMeasurement);
-      await mwbRenderMarkdown(this.app, chunk, target, this.file.path, owner, undefined, signal,
+      const printSource=this.jointExpected ? mwbJointDiagramSource(chunk,this.jointExpected) : chunk;
+      await mwbRenderMarkdown(this.app, printSource, target, this.file.path, owner, undefined, signal,
         !!(this.preparingEdition || this.autoPrepare) && /(?:`{3,}|~{3,})[ \t]*tikz(?:jax)?\b/i.test(chunk),
         this.preparingEdition && this.documentMode && this.layout === 'default' && this.modalEl?.inert &&
         ((this.mode === 'student' && target === this.measurePage) ||
           (this.mode === 'teacher' && target === this.rendered)));
+      if(this.jointExpected) {
+        mwbJointBindSlots(target,this.jointExpected);
+        await mwbJointDiagrams(this,target,owner,signal);
+      }
       mwbThrowIfRenderAborted(signal);
     }
   }
@@ -19936,7 +20199,7 @@ class PreviewModal extends Modal {
     }
     this.assertPartialExportApproved();
     if(this.jointMeasurement)
-      mwbJointRendered(this.rendered,options.jointExpected,this.jointImageSources,this.mediaNodes);
+      mwbJointRendered(this.rendered,options.jointExpected,this.jointImageSources,this.mediaNodes,this.jointFigures);
     return await exportHtml(this.rendered, title, typographyCss, this.rendered.ownerDocument || document, {
       layout:this.layout, trialDetails:{...this.trialDetails},
       signal:options.signal, onResourceReport:options.onResourceReport,
@@ -20526,26 +20789,381 @@ function mwbJointStop(reason) {
   throw new Error('已停止师生同版导出。' + reason + '。请检查讲义，或分别导出。');
 }
 function mwbJointCompact(text) { return text.replace(/\s+/gu,''); }
-function mwbJointPiece(type='',title='') { return {type,title,text:'',math:[],images:[],links:[]}; }
+function mwbJointPiece(type='',title='',teacherOnly=false) { return {type,title,teacherOnly,text:'',publicText:'',math:[],images:[],links:[]}; }
+// Only complete, unambiguous fences enter the diagram renderer. Keep the
+// exact unquoted source as a witness through expansion and teacher projection.
+function mwbJointFences(lines) {
+  const found=new Map();
+  for(let i=0;i<lines.length;i++) {
+    const row=lines[i];
+    if (!row.code) continue;
+    const open=/^ {0,3}(`{3,}|~{3,}) *(?:tikz|tikzjax) *$/.exec(row.body);
+    if (!open || row.depth>1) mwbJointStop('仅支持独立闭合的 TikZ 代码块');
+    const body=[row.body];
+    let closed=false;
+    for(i++;i<lines.length;i++) {
+      const next=lines[i];
+      if (!next.code || next.depth!==row.depth || (next.depth && !/^>(?: |$)/.test(next.line))) break;
+      body.push(next.body);
+      const close=/^ {0,3}(`{3,}|~{3,}) *$/.exec(next.body);
+      if (close && open[1][0]===close[1][0] && open[1].length<=close[1].length) {closed=true;break;}
+    }
+    const raw=body.join('\n');
+    if (!closed || (raw.match(/\\begin\s*{tikzpicture}/g)||[]).length!==1 ||
+        (raw.match(/\\end\s*{tikzpicture}/g)||[]).length!==1 ||
+        /\\(?:input|include(?:graphics)?|openin|openout|read|write|href|url|special|html\w*|catcode|csname|directlua|useexternalfile)\b|\^\^|<\s*\/?[a-z]+[\s>]/i.test(raw))
+      mwbJointStop('第 '+(found.size+1)+' 个 TikZ 块不完整或含不支持的外部依赖');
+    found.set(row.index,{end:i,depth:row.depth,raw});
+  }
+  return found;
+}
+function mwbJointDiagramSource(source, expected) {
+  if (!expected.diagrams.length) return source;
+  const lines=mwbMarkdownLines(source), fences=mwbJointFences(lines);
+  if(fences.size!==expected.diagrams.length) mwbJointStop('投影后 TikZ 数量变化');
+  const result=[];
+  let id=0;
+  for(let i=0;i<lines.length;i++) {
+    const item=fences.get(i);
+    if(!item) {result.push(lines[i].line);continue;}
+    const want=expected.diagrams[id++];
+    if(item.raw!==want.raw || !!item.depth!==!!want.type) mwbJointStop('投影后 TikZ 顺序或归属变化');
+    const prefix=item.depth?'> ':'';
+    result.push(prefix.trim(),prefix+'<div data-mwb-joint-figure="'+id+'"></div>',prefix.trim());
+    i=item.end;
+  }
+  return result.join('\n');
+}
+// Isolate SVG identifiers between occurrences. A public SVG must never take
+// a definition, font, mask, link or image from the private part of the page.
+function mwbJointFreezeSvg(original,id) {
+  const svg=original.cloneNode(true);
+  const fail=()=>{throw new Error('图形不是独立静态 SVG');};
+  if (!svg.hasAttribute('viewBox') || !svg.querySelector('path,polygon,polyline,rect,circle,ellipse,line,text,use') ||
+      svg.querySelector('svg,script,style,foreignObject,iframe,image,a,animate,animateTransform,animateMotion,set,filter')) fail();
+  for (const el of svg.querySelectorAll('metadata,title,desc')) el.remove();
+  const nodes=[svg,...svg.querySelectorAll('*')], ids=new Map(), definitions=new Map();
+  for(const node of nodes) {
+    if(node.namespaceURI!=='http://www.w3.org/2000/svg') fail();
+    if(node.id) {
+      if(ids.has(node.id) || !/^[\w.:-]+$/.test(node.id)) fail();
+      ids.set(node.id,'mwb-tz-'+id+'-'+ids.size);
+      definitions.set(node.id,node.localName);
+    }
+  }
+  const ref=name=>ids.get(name) || fail();
+  for (const node of nodes) {
+    // TikZJax emits clipped shadings as style="fill:url(#...);stroke:none".
+    // Only a local gradient in a plain paint declaration may become a
+    // presentation attribute. No CSS parser, fallback paint or network URL.
+    const style=node.getAttribute('style') || '';
+    if(/url\s*\(/i.test(style)) {
+      for(const part of style.split(';')) {
+        if(!part.trim()) continue;
+        const decl=/^\s*(fill|stroke)\s*:\s*(none|currentColor|#[\da-fA-F]{3,8}|url\(\s*['"]?#([\w.:-]+)['"]?\s*\))\s*$/.exec(part);
+        if(!decl || node.hasAttribute(decl[1]) || (decl[3] &&
+            !['linearGradient','radialGradient'].includes(definitions.get(decl[3])))) fail();
+        node.setAttribute(decl[1],decl[2]);
+      }
+      node.removeAttribute('style');
+    }
+    if(node.id) node.id=ref(node.id);
+    for(const attr of Array.from(node.attributes)) {
+      const key=attr.name.toLowerCase();
+      if(/^(data-|aria-|role$|title$|tabindex$)/.test(key)) {node.removeAttribute(attr.name);continue;}
+      if(/^(on|src|xml:base)/.test(key)) fail();
+      if(key==='href'||key==='xlink:href') {
+        if(!attr.value.startsWith('#')) fail();
+        attr.value='#'+ref(attr.value.slice(1));
+      } else if (/url\s*\(/i.test(attr.value)) {
+        if (key==='style') fail();
+        const match=/^url\(\s*['"]?#([\w.:-]+)['"]?\s*\)$/i.exec(attr.value);
+        if(!match) fail();
+        attr.value='url(#'+ref(match[1])+')';
+      } else if(key==='style' && /@|\\|\/\*|(?:^|;)\s*(?:content|background(?:-image)?|--[^:]+)\s*:/i.test(attr.value)) fail();
+    }
+  }
+  return svg;
+}
+async function mwbJointDiagrams(worker,root,owner,signal) {
+  const {diagrams}=worker.jointExpected;
+  const holders=Array.from(root.querySelectorAll('[data-mwb-joint-figure]'));
+  if(holders.length!==diagrams.length) mwbJointStop('渲染后 TikZ 位置缺失');
+  if(!holders.length) return;
+  const stats=worker.jointMeasurement, start=performance.now();
+  const deadline=start+mwbRenderBudget(worker.markdown);
+  const ready=worker.jointFigures=new WeakMap(), cache=new Map();
+  stats.diagramBlocks=holders.length;stats.diagramRenders=0;stats.diagramsReady=0;
+  expandPrintCallouts(root);
+  for (const [i,holder] of holders.entries()) {
+    const {type,raw,teacherOnly}=diagrams[i],id=i+1;
+    const label='第 '+id+' 个 TikZ 图（'+({answer:'答案',solution:'解析',teacher:'教师专用'}[type]||(teacherOnly?'教师专用':'题干'))+'）';
+    const fail=reason=>{worker.jointIssue=label+reason;mwbJointStop(worker.jointIssue);};
+    if(holder.getAttribute('data-mwb-joint-figure')!==String(id) || holder.childNodes.length ||
+        (holder.closest('.callout')?.getAttribute('data-callout')||'')!==type) fail('的归属无法核对');
+    mwbThrowIfRenderAborted(signal);
+    // Never share a compiler result between roles. Equal figures in the same
+    // role are compiled once, then copied with occurrence-specific local IDs.
+    const key=(teacherOnly?'-':'+')+type+'\n'+raw;
+    let item=cache.get(key);
+    if (!item) {
+      const remaining=deadline-performance.now();
+      if(remaining<=0) fail('超出本稿图形总预算');
+      stats.diagramRenders++;
+      try {
+        await mwbRenderMarkdown(worker.app,raw,holder,worker.file.path,owner,
+          Math.min(mwbRenderBudget(raw),remaining),signal,true);
+      } catch(error) {
+        mwbThrowIfRenderAborted(signal);
+        fail(/超时/.test(error.message)?'渲染超时':'编译未完成');
+      }
+      item={holder,fail,raw,targets:[],prior:null,since:performance.now()};
+      cache.set(key,item);
+      inspect(item);
+    }
+    item.targets.push({holder,id});
+  }
+  // Share one quiet window, not one timeout or delay per figure. Poll until
+  // every unique compiler output is stable simultaneously. No plan is built
+  // until the last SVG is validated, frozen and ready at the final width.
+  function inspect(item) {
+    const {holder,fail}=item;
+    if(holder.querySelector('pre,code')) fail('没有可用的 TikZ 渲染器');
+    if(holder.querySelector('.tikzjax-error,.tikzjax-warning-chip,[data-error]')) fail('编译报错或有警告');
+    const svgs=holder.querySelectorAll('.block-language-tikz svg,.block-language-tikzjax svg');
+    if(svgs.length>1) fail('返回了多个图形');
+    const svg=svgs[0], rect=svg?.getBoundingClientRect();
+    const live=rect?.width>0 && rect.height>0 && !holder.querySelector('.tikzjax-placeholder,[aria-busy="true"]')
+      ? svg.outerHTML : null;
+    if(live!==item.prior) {item.prior=live;item.since=performance.now();}
+    item.original=svg;
+    return !!live && performance.now()-item.since>=DEFAULTS.stableMs;
+  }
+  const limit=Math.min(deadline,performance.now()+DEFAULTS.timeoutMs);
+  while(true) {
+    mwbThrowIfRenderAborted(signal);
+    let pending;
+    for(const item of cache.values()) if(!inspect(item)) pending ||= item;
+    if(!pending) break;
+    if(performance.now()>=limit) pending.fail('未能在时限内生成稳定的 SVG');
+    await wait(60,signal);
+  }
+  for (const {original,targets,raw,fail} of cache.values()) for(const {id,holder} of targets) {
+    mwbThrowIfRenderAborted(signal);
+    let svg;
+    try {svg=mwbJointFreezeSvg(original,id);}
+    catch {fail('含非静态内容或跨图引用');}
+    const block=root.ownerDocument.createElement('div'),wrap=root.ownerDocument.createElement('div');
+    block.className='block-language-tikz tikzjax-figure';wrap.className='tikzjax-figure-wrapper';
+    wrap.appendChild(svg);block.appendChild(wrap);holder.replaceWith(block);
+    ready.set(block,{raw,html:block.outerHTML});stats.diagramsReady++;
+    stats.timing.tikzMs=Math.round(performance.now()-start);
+  }
+}
+function mwbJointTex(tex) {
+  const mathCommands = /^(?:checkmark|lt|gt|leqslant|geqslant|therefore|because|implies|Rightarrow|Leftrightarrow|iff|impliedby|cdotp|ldotp|leqq|geqq|sim|cong|simeq|triangleq|equiv|propto|perp|parallel|not|subset|supset|subseteq|supseteq|cup|cap|setminus|emptyset|varnothing|forall|exists|neg|vee|wedge|partial|nabla|prime|min|max|inf|sup|gcd|lcm|det|arg|log|sec|csc|arccot|sinh|cosh|tanh|limsup|liminf|cot|iint|iiint|oint|bigcup|bigcap|big|Big|bigg|Bigg|bigl|bigr|Bigl|Bigr|langle|rangle|lvert|rvert|vert|Vert|lbrace|rbrace|lceil|rceil|lfloor|rfloor|colon|cdot|degree|ldots|ddots|vdots|triangle|square|Box|overrightarrow|overleftarrow|widehat|widetilde|hat|tilde|dot|ddot|overbrace|underbrace|boxed|underline|overset|underset|boldsymbol|mathcal|mathit|textbf|textstyle|displaystyle|scriptstyle|operatorname|substack|limits|nolimits|dfrac|varepsilon|epsilon|phi|varphi|psi|eta|rho|tau|mu|xi|nu|kappa|sigma|zeta|chi|Gamma|Sigma|Phi|Theta|Omega|Lambda|Pi|Psi|Xi|epsilon|quad|qquad|enspace|longrightarrow|Longrightarrow|Longleftrightarrow|mapsto|ldots|frac|dfrac|tfrac|sqrt|sum|prod|int|lim|left|right|cdot|times|div|pm|mp|le|leq|ge|geq|neq|ne|in|notin|approx|equiv|sin|cos|tan|cot|log|ln|exp|arcsin|arccos|arctan|pi|alpha|beta|gamma|theta|omega|delta|Delta|lambda|infty|to|rightarrow|Rightarrow|quad|qquad|text|mathrm|mathbf|mathbb|overline|bar|vec|angle|triangle|circ|ldots|cdots|dots|binom|ast|[ ,;!:{}|\\])$/;
+  const value=tex.trim();
+  const clean=value.replace(/\\(?:begin|end)\{(?:aligned|gathered|cases|matrix|pmatrix|bmatrix|vmatrix|Vmatrix|smallmatrix|split)\}/g,'');
+  if (!value || /[%#\x60]|\^\^|\[!|[?!]\{|<\s*\/?\w+\b[^<>]*[=:'"]+[^<>]*>|<\//.test(value) ||
+      (/&/.test(value) && clean===value) ||
+      /\\/.test(clean.replace(/\\([A-Za-z]+|.)/g,(cmd,key)=>mathCommands.test(key)?'':cmd)))
+    mwbJointStop('公式含跨范围引用、扩展命令或未支持的语法');
+  return value;
+}
+// Keep answer material atomic. Formula-internal slots can only split at
+// independent inline operands, never in a TeX group, script or environment.
+function mwbJointSlotLine(line,emit) {
+  if(!/[?!]\{/.test(line)) return line;
+  const slots=mwbScanTypedLine(line).slots;
+  const fail=()=>mwbJointStop('行内答案槽未闭合、位置不明确或含不支持的公式结构');
+  if(!slots.length || slots.some(x=>x.invalid)) fail();
+  const math=text=>{
+    const tex=text.trim();
+    if(!tex) return '';
+    // A complete fraction, root, power or subscript may sit beside a
+    // slot. A slot may not supply the missing argument of such a command.
+    const simple=tex
+      .replace(/\\(?:[dt]?frac)\{[\p{L}\p{N}\s.,+\-*/=()<>]+\}\{[\p{L}\p{N}\s.,+\-*/=()<>]+\}/gu,'F')
+      .replace(/\\sqrt\{[\p{L}\p{N}\s.,+\-*/=()<>]+\}/gu,'R')
+      .replace(/\\(?:alpha|beta|gamma|theta|pi|times|div|cdot|pm|leq?|geq?|neq?)\b/g,'X')
+      .replace(/[\p{L}\p{N})][_^](?:\{[\p{L}\p{N}\s.+\-]+\}|[\p{L}\p{N}])/gu,'P');
+    if(!/^[\p{L}\p{N}\s.,+\-*/=()<>，]+$/u.test(simple)) fail();
+    return '$'+tex+'$';
+  };
+  const describe=slot=>{
+    const raw=slot.inMath?'$'+slot.raw+'$':slot.raw, formulas=[];
+    const visible=raw.replace(/\$([^$]+)\$/g,(_,tex)=>{formulas.push(mwbJointTex(tex));return '\x02';});
+    if(!visible.trim() || /[<>\[\]$\\&|{}*~#\x60]|__|==|%%|https?:/i.test(visible)) fail();
+    return emit({kind:slot.kind,raw,math:formulas,text:mwbJointCompact(visible)});
+  };
+  let out='', pos=0;
+  for (let j=0;j<slots.length;j++) {
+    const slot=slots[j];
+    if(!slot.inMath) {
+      out+=line.slice(pos,slot.from)+describe(slot);
+      pos=slot.to;continue;
+    }
+    if(line.includes('$$')) fail();
+    const left=line.lastIndexOf('$',slot.from),right=line.indexOf('$',slot.to);
+    if(left<pos || right<0) fail();
+    out+=line.slice(pos,left);
+    pos=left+1;
+    do {
+      const item=slots[j];
+      if(!item.inMath || item.to>right) fail();
+      out+=math(line.slice(pos,item.from))+describe(item);pos=item.to;
+      if(!slots[j+1] || slots[j+1].from>right) break;
+      j++;
+    } while(true);
+    out+=math(line.slice(pos,right));pos=right+1;
+  }
+  out+=line.slice(pos);
+  if(/[?!]\{/.test(out)) fail();
+  return out;
+}
+function mwbJointSlotSource(source,expected) {
+  if(!expected.slots.length) return source;
+  let index=0,owner=null;
+  const lines=mwbMarkdownLines(source).map(row=>{
+    if(row.yaml || row.code) return row.line;
+    if(!row.depth) owner=null;
+    if(row.callout) owner=row.callout;
+    return mwbJointSlotLine(row.line,slot=>{
+      const inside=!!owner?.teacherOnly;
+      if(row.depth>1 || (row.depth && (!owner || !(inside?mwbJointPrivate(owner.type):mwbJointShared(owner.type)))) ||
+          JSON.stringify({...slot,inside})!==JSON.stringify(expected.slots[index++]))
+        mwbJointStop('答案槽的范围或顺序变化');
+      // Keep the real payload inside the document limit. Only the repeated
+      // presentation attributes are attached later, before layout and freezing.
+      const token=mwbJointSlotToken(expected.slots[index-1],index-1);
+      return '<span data-mwb-s="'+token+'">'+mwbEscapeMixedAnswer(slot.raw)+'</span>';
+    });
+  });
+  if(index!==expected.slots.length) mwbJointStop('答案槽数量变化');
+  return lines.join('\n');
+}
+function mwbJointSlotToken(slot,i) {
+  return (slot.inside?'i':'s')+(slot.kind==='fill'?'f':'c')+i.toString(36);
+}
+function mwbJointBindSlots(root,expected) {
+  const nodes=root.querySelectorAll('[data-mwb-s]');
+  if(nodes.length!==expected.slots.length) mwbJointStop('行内答案槽数量变化');
+  // Validate the entire list before changing any of the rendered spans.
+  for(const [i,node] of nodes.entries()) {
+    if(!node.matches('span') || node.attributes.length!==1 ||
+        node.getAttribute('data-mwb-s')!==mwbJointSlotToken(expected.slots[i],i))
+      mwbJointStop('行内答案槽的标记或顺序发生变化');
+  }
+  let outer=0,inner=0;
+  for(const [i,node] of nodes.entries()) {
+    const {inside,kind}=expected.slots[i];
+    node.removeAttribute('data-mwb-s');
+    // A slot inside an answer belongs to the whole private region. It must
+    // never create a second gap or consume a public slot ordinal.
+    node.className=inside?'mwb-joint-inner-answer':'mwb-joint-slot';
+    node.setAttribute(inside?'data-mwb-inner-slot':'data-mwb-slot',String(inside?++inner:++outer));
+    node.setAttribute('data-mwb-kind',kind);
+    node.setAttribute('style','display:inline-block;vertical-align:middle;box-sizing:border-box;white-space:nowrap;'+
+      'text-align:center;color:#b32323;min-width:'+(kind==='fill'?'3em;border-bottom:1px solid #141414':'1.4em'));
+  }
+}
+
+// The host expands every callout for printing. Record the original sign
+// independently of its type before that conversion, even for two adjacent
+// method blocks of the same name on opposite sides of the visibility rule.
+const mwbJointTeacherTypes=Object.freeze(['answer','solution','teacher','scaffold','thinking','method',
+  'conclusion','attention','definition','theorem','success']);
+const mwbJointPrivate = type => mwbJointTeacherTypes.includes(type);
+const mwbJointShared = type => /^(note|tip|info|definition|theorem|example|method|property|warning|important|summary|knowledge|scaffold|thinking|conclusion|attention|success|student-note)$/.test(type);
+// Reject recognizable answer labels even after a list marker or in a
+// public figure, alternate text or formula. Do not infer roles from prose.
+// Explicit answer slots are removed only from this warning check; their
+// boundaries and payloads are independently validated by mwbJointSlotLine.
+function mwbJointCheckPublic(line) {
+  const text=line.normalize('NFKC').replace(/[\u200b-\u200f\ufeff]/gu,'')
+    .replace(/^(?:[-+*]|\d{1,9}[.)]) +(?=\S)/,'')
+    .replace(/(?:答案|结果)(?:为|是|:)\s*(?=\x06)/g,'空格');
+  const compact=text.replace(/\s+/gu,'');
+  if (/^(?:[【(「]?(?:参考答案|答案|解答|解析|教师专用|教师版|教师用|标准答案|参考解答|解题步骤|答案解析|解题过程|answers?|solutions?|teacher)(?:[】」) :、为是]|$)|(?:答|解|证|证明):|(?:故选|应选|故答案为)[: ]?[\p{L}\p{N}$])/iu.test(text) ||
+      /(?:答案|解析|参考解答|教师专用|标准解答|解题步骤|解题过程)(?:图|为|是|[:】}]|$)|(?:故选|应选)[A-H](?:\W|$)|【(?:解答|教师|解|证明)】|(?:^|[。，；;:」】])(?:答|解|证|证明):/u.test(compact) ||
+      /\b(?:answers?|solutions?|answer\s*key|teacher(?:'s)?\s+notes?)\s*[:】}]/i.test(text))
+    mwbJointStop('检测到未包入教师专用框的答案或解析标题');
+}
+// Only explicitly quoted ranges may be separated. A private ancestor
+// owns its entire subtree. In a public teaching note, a private child becomes
+// a separate measured block between the two verified public ranges.
+function mwbJointNested(source) {
+  if(!/^> *> */m.test(source)) return source;
+  const {lines,blocks}=mwbCalloutDocument(source);
+  const rows=lines.map(x=>x.line), shared=new Map();
+  for(const part of blocks) {
+    if(!part.parent) continue;
+    const parent=part.parent;
+    if(part.depth!==2 || parent.depth!==1 || !mwbJointPrivate(part.type) ||
+       !/^> > \[![a-z-]+\][-+]?(?: +[\p{L}\p{N} \p{P}]+)? *$/u.test(rows[part.start]))
+      mwbJointStop('嵌套答案须完整位于可识别的教学框内');
+    for(let i=part.start+1;i<part.end;i++)
+      if(lines[i].depth!==2 || !/^> >(?: |$)/.test(rows[i])) mwbJointStop('嵌套答案的范围不完整');
+    if(parent.teacherOnly && mwbJointPrivate(parent.type)) {
+      const title=part.title || ({answer:'答案',solution:'解析',teacher:'教师专用'})[part.type] || part.type;
+      rows[part.start]='> 【'+title+'】';
+      for(let i=part.start+1;i<part.end;i++) rows[i]=rows[i].slice(2);
+    } else {
+      if(parent.teacherOnly || !mwbJointShared(parent.type) || !part.teacherOnly)
+        mwbJointStop('公开教学框中的嵌套答案必须带减号');
+      if(!shared.has(parent)) shared.set(parent,[]);
+      shared.get(parent).push(part);
+    }
+  }
+  for(const [parent,children] of shared) {
+    const header=rows[parent.start], sections=[];
+    let cursor=parent.start+1;
+    function appendPublic(end) {
+      const range=rows.slice(cursor,end);
+      if(range.some(x=>!/^>(?: |$)/.test(x) || /^> *>/.test(x))) mwbJointStop('公开教学框的引用边界不完整');
+      if(range.some(x=>x.slice(1).trim())) {
+        const title=sections.length ? header.trimEnd()+' （续）' : header;
+        sections.push(title+'\n'+range.join('\n'));
+      } else if(!sections.length) mwbJointStop('公开教学框的首段不能为空');
+    }
+    for(const part of children) {
+      appendPublic(part.start);
+      sections.push(rows.slice(part.start,part.end).map(row=>row.slice(2)).join('\n'));
+      cursor=part.end;
+    }
+    appendPublic(parent.end);
+    rows[parent.start]=sections.join('\n\n');
+    rows.fill(null,parent.start+1,parent.end);
+  }
+  return rows.filter(x=>x!==null).join('\n');
+}
 function mwbJointRead(text, original, dependency) {
   // A dependency may declare its kind. No other YAML or derived title/fields
   // participate in this grammar. Never parse an arbitrary fragment as public.
   let source = text.replace(/^\uFEFF/,'').replace(/\r\n?/g,'\n');
   if (dependency) source = source.replace(/^---\ntype: *(?:题卡|过关练|练习|检测|question|question-set) *\n---(?:\n|$)/,'');
-  if (/^ *--- *$/m.test(source) || /[\x00-\x09\x0b-\x1f\u202a-\u202e\u2066-\u2069]|[?!]\{|==|%%|\x60|~~~|\[\^|\^\[|MWBHANDOUTEMBED|MWB_SOLUTION_SPACE_ANCHOR/i.test(source))
-    mwbJointStop('讲义含元数据、行内答案槽、脚注或未支持的语法');
+  if (/^ *--- *$/m.test(source) || /[\x00-\x09\x0b-\x1f\u202a-\u202e\u2066-\u2069]|==|%%|\[\^|\^\[|MWBHANDOUTEMBED|MWB_SOLUTION_SPACE_ANCHOR/i.test(source))
+    mwbJointStop('讲义含分隔线、原生高亮、脚注或未支持的语法');
+  source=mwbJointNested(source);
   const {lines,blocks} = mwbCalloutDocument(source);
-  const pieces = [mwbJointPiece()], notes = [], publicRows = [];
+  const pieces = [mwbJointPiece()], notes = [], publicRows = [], diagrams=[], slots=[], fences=mwbJointFences(lines);
   let part = pieces[0], block = 0;
-  const mathCommands = /^(?:frac|dfrac|tfrac|sqrt|sum|prod|int|lim|left|right|cdot|times|div|pm|mp|le|leq|ge|geq|neq|ne|in|notin|approx|equiv|sin|cos|tan|cot|log|ln|exp|arcsin|arccos|arctan|pi|alpha|beta|gamma|theta|omega|delta|Delta|lambda|infty|to|rightarrow|Rightarrow|quad|qquad|text|mathrm|mathbf|mathbb|overline|bar|vec|angle|triangle|circ|ldots|cdots|dots|binom|ast|[ ,;!{}|])$/;
-  for (const row of lines) {
-    if (row.yaml || row.code || row.depth > 1 || row.scan?.slots?.length)
-      mwbJointStop('存在代码、答案槽或多层引用');
+  for (let i=0;i<lines.length;i++) {
+    const row=lines[i], fence=fences.get(i);
+    if (row.yaml || (row.code && !fence) || row.depth > 1)
+      mwbJointStop('存在代码或多层引用');
     if (row.callout) {
-      const marker = /^> \[!(answer|solution|teacher)\]-(?: +([\p{L}\p{N} ：:，、。-]+))? *$/u.exec(row.line);
-      if (!marker || !row.callout.teacherOnly || blocks[block++]?.start !== row.index ||
-          (row.index && lines[row.index-1].line.trim())) mwbJointStop('仅支持前后独立的答案、解析或教师专用框，请检查减号与空行');
-      part = mwbJointPiece(marker[1],mwbJointCompact(marker[2] || ''));
+      const marker = /^> \[!([a-z-]+)\]([-+]?)(?: +([\p{L}\p{N} ：:，、。·（）()【】\-]+))? *$/u.exec(row.line);
+      if (!marker || blocks[block++]?.start !== row.index || (row.index && lines[row.index-1].line.trim()))
+        mwbJointStop('引用框须单独成段，标题仅接受纯文字');
+      const type=marker[1],title=marker[3] || '';
+      const teacherOnly=marker[2]==='-';
+      if(!teacherOnly && /^(?:answer|solution|teacher)$/.test(type))
+        mwbJointStop('答案、解析或教师专用框必须带减号，以免答案进入学生版');
+      if(row.callout.teacherOnly!==teacherOnly || !(teacherOnly?mwbJointPrivate(type):mwbJointShared(type)))
+        mwbJointStop('出现未声明的引用框或其他隐藏角色，不能推断应在哪一版显示');
+      if(!teacherOnly) mwbJointCheckPublic(title);
+      part = mwbJointPiece(type,mwbJointCompact(title),teacherOnly);
       pieces.push(part);
       continue;
     }
@@ -20555,103 +21173,146 @@ function mwbJointRead(text, original, dependency) {
     }
     if (!!row.depth !== !!part.type || (row.depth && !/^>(?: |$)/.test(row.line)))
       mwbJointStop('不能确定引用或嵌入的可见范围');
+    if (fence) {
+      if(!part.teacherOnly) mwbJointCheckPublic(fence.raw);
+      diagrams.push({type:part.type,teacherOnly:part.teacherOnly,raw:fence.raw});
+      part.text+='\x04';part.publicText+='\x04';
+      if(!part.type) publicRows.push(JSON.stringify(['tikz',fence.raw]));
+      i=fence.end;
+      continue;
+    }
     let line = row.body.trim();
     if (!line) continue;
     let ordinal=false;
     if (!part.type) {
-      if (original && line === '!![]') continue;
+      if (original && /^!!\[\](?:\s|$)/.test(line)) {
+        line = line.slice(4).trimStart();
+        if (!line) continue;
+      }
+      if (/^------ *$/.test(row.line)) {
+        publicRows.push('page-break');
+        part.text += '\x05';part.publicText += '\x05';
+        continue;
+      }
       if (!original && line === '<span data-mwb-embed-end=""></span>') continue;
       if (!original) line = line.replace(/^#{5,6} <span class="mwb-(?:auto-question|question-set)-number">([1-9]\d*\.)<\/span>$/,(_,n)=>{ordinal=true;return n;});
       if (/^# +.*[（(](?:完整)?(?:教师版|学生版|答案版)[）)]$/.test(line)) mwbJointStop('标题含单版标识');
       line = line.replace(/^#{1,6} +/,'');
-      if (/^(?:【?(?:参考答案|答案|解答|解析|教师专用|教师版|教师用)】?)(?:[ ：:、]|$)/.test(line))
-        mwbJointStop('检测到未包入教师专用框的答案或解析标题');
     }
     const image = /^!\[([^\[\]<>$\\]*)\]\(([^\s()<>]+)\)$/.exec(line);
-    const wiki = /^(!{1,2})\[\[([^\[\]|#<>$\\]+)\]\]$/.exec(line);
+    const wiki = /^(!{1,2})\[\[([^\[\]|#<>$\\]+)(?:\|([^\[\]#<>$\\]+))?\]\]$/.exec(line);
     if (image || wiki) {
       let path = (image || wiki)[2];
       if (image) { try { path=decodeURIComponent(path); } catch { mwbJointStop('图片路径编码无效'); } }
       if (!/^[\p{L}\p{N} ._/-]+$/u.test(path) || path.startsWith('/') || path.split('/').includes('..'))
         mwbJointStop('不支持此嵌入路径');
       if (/\.(?:png|jpg|jpeg|webp)$/i.test(path) && wiki?.[1] !== '!!') {
-        if (!part.type) publicRows.push(JSON.stringify(['image',path.split('/').at(-1),image?.[1] ?? null]));
-        part.text+='\x01'; part.images.push({name:path.split('/').at(-1),alt:image?.[1] ?? null}); continue;
+        const args=(image?.[1] ?? wiki?.[3] ?? '').split('|');
+        const size=(!image || args.length>1) && /^([1-9]\d*)(?:x([1-9]\d*))?$/.exec(args.at(-1));
+        if(size)args.pop();
+        if(args.length>1 || (size && size.slice(1).some(x=>x && !Number.isSafeInteger(Number(x)))))
+          mwbJointStop('图片尺寸或别名不明确');
+        const alt=args[0] || null, width=size?.[1] || null, height=size?.[2] || null;
+        if (!part.teacherOnly && alt) mwbJointCheckPublic(alt);
+        const name=path.split('/').at(-1);
+        if (!part.type) publicRows.push(JSON.stringify(['image',name,alt,width,height]));
+        part.text+='\x01'; part.publicText+='\x01'; part.images.push({name,alt,width,height}); continue;
       }
       if (original && wiki && !part.type && !/\.(?!md$|markdown$)[^/]+$/i.test(path)) { notes.push(path); continue; }
       mwbJointStop('仅支持独行本地位图或已完整展开的公开笔记');
     }
+    // Structural list markers are represented by <li> in the rendered
+    // tree. The label text, ordered content and formula ledger still match.
+    line=line.replace(/^(?:[-+*]|\d{1,9}[.)]) +(?=\S)/,'');
     const formulas=part.math.length, links=part.links.length;
-    // No TeX definitions, stateful numbering, references, extensions, HTML,
-    // embedded links, or unmatched delimiters, even inside a private callout.
+    if(line.startsWith('$$') && !line.slice(2).includes('$$')) {
+      while(++i<lines.length) {
+        const more=lines[i];
+        if(more.depth!==row.depth || more.callout || more.code || more.yaml || !more.body.trim() ||
+            more.scan?.slots?.length) mwbJointStop('独立公式跨越了答案边界或含行内槽');
+        line+='\n'+more.body;
+        if(more.body.includes('$$')) break;
+      }
+    }
+    line=mwbJointSlotLine(line,slot=>{
+      if (/^\s*#{1,6} /.test(row.body)) mwbJointStop('标题中不支持行内答案槽');
+      slots.push({...slot,inside:part.teacherOnly}); return '\x06';
+    });
+    if(!part.teacherOnly) mwbJointCheckPublic(line);
     line = line.replace(/(\$\$?)([^$]+?)\1/g, (_, delimiter, tex) => {
-      if (!tex.trim() || /[<>%#&\x60]|\^\^|\[!/.test(tex) ||
-          /\\/.test(tex.replace(/\\([A-Za-z]+|.)/g,(cmd,key)=>mathCommands.test(key)?'':cmd)))
-        mwbJointStop('公式含跨范围引用、扩展命令或未支持的语法');
-      part.math.push(tex.trim()); return '\x02';
+      if(!part.teacherOnly) mwbJointCheckPublic(tex);
+      part.math.push(mwbJointTex(tex)); return '\x02';
     });
     line = line.replace(/\[([\p{L}\p{N} ._-]+)\]\((https:\/\/[a-zA-Z0-9._~/-]+)\)/gu, (_,label,url) => {
       let target;
       try { target=new URL(url).href; } catch { mwbJointStop('链接无效'); }
       part.links.push(target); return '\x03'+label;
     });
-    if (/[<>\[\]$\\&|{}*~#]|__|(?:https?:|obsidian:|file:|data:|javascript:)/i.test(line))
+    if (/[<>\[\]$\\&|{}*~#\x60]|__|(?:https?:|obsidian:|file:|data:|javascript:)/i.test(line))
       mwbJointStop('存在原生嵌入、混排内容或未支持的链接与标记');
     if (!part.type && !ordinal)
       publicRows.push(JSON.stringify(['text',line,part.math.slice(formulas),part.links.slice(links)]));
+    if (!ordinal) part.publicText += mwbJointCompact(line);
     part.text += mwbJointCompact(line);
   }
   if (block !== blocks.length || pieces.some(p=>p.type && !p.text)) mwbJointStop('教师专用框为空或边界不明确');
-  return {pieces,notes,publicRows};
+  if (!part.type && !part.text && pieces.length>1) pieces.pop();
+  return {pieces,notes,publicRows,diagrams,slots};
 }
 function mwbJointSource(markdown,snapshot) {
-  const entries=snapshot?.entries;
-  if (!entries?.length || typeof markdown!=='string' || markdown !== (snapshot.expandedMarkdown ?? entries[0].record.markdown) ||
-      snapshot.numberingWarnings?.length || snapshot.quotedCardTitles?.length || snapshot.questionSets?.some(s=>!s.visible || s.fragment))
+  const entries=snapshot?.entries, origin=snapshot?.jointOrigin;
+  if (!entries?.length || typeof markdown!=='string' || markdown !== snapshot.expandedMarkdown ||
+      !origin || origin.occurrences!==snapshot.embeddedLinks?.length ||
+      snapshot.numberingWarnings?.length || snapshot.quotedCardTitles?.some(c=>!c.standaloneReference) ||
+      snapshot.questionSets?.some(s=>!s.visible))
     mwbJointStop('快照、题号或嵌入边界无法确认');
-  const links=snapshot.embeddedLinks || [], originals=[], allowed=new Map();
-  for (const [i,entry] of entries.entries()) {
-    const record=entry.record;
-    const {pieces,notes,publicRows} = mwbJointRead(record.markdown,true,i>0);
-    for (const row of publicRows) allowed.set(row,(allowed.get(row)||0)+1);
-    const targets=links.filter(l=>l.sourcePath===record.file.path).map(l=>l.target);
-    if (notes.length!==targets.length || notes.some((t,n)=>targets[n]!==t)) mwbJointStop('嵌入未完整展开或有重复嵌套');
-    originals.push(...pieces.filter(p=>p.type).map(p=>JSON.stringify(p)));
-  }
-  // The host may suppress a card heading or add a generated ordinal. It
-  // may not introduce even one public line that was not public on input.
-  const {pieces,publicRows}=mwbJointRead(markdown,false,false);
-  for (const row of publicRows) {
-    if (!allowed.get(row)) mwbJointStop('展开后有正文、公式或图片无法对应公开原稿');
-    allowed.set(row,allowed.get(row)-1);
-  }
+  // Metadata is parsed from the exact snapshot by the host, but never copied
+  // to either print tree. Only slotted fields and explicit question ordinals
+  // participate in the fixed joint display.
+  const readBack=mwbJointRead(origin.plain,true,false);
+  if (readBack.notes.length) mwbJointStop('仍有未展开的笔记引用');
+  const {pieces,publicRows,diagrams,slots}=mwbJointRead(mwbAssemblyMarkdown.stripFrontmatter(markdown),false,false);
+  if (JSON.stringify(readBack.publicRows)!==JSON.stringify(publicRows) ||
+      JSON.stringify(readBack.diagrams)!==JSON.stringify(diagrams) ||
+      JSON.stringify(readBack.slots)!==JSON.stringify(slots))
+    mwbJointStop('展开后正文、公式或图片与原稿的公开顺序不一致');
+  const originals=readBack.pieces.filter(p=>p.type);
   const images=new Map();
   for (const piece of pieces) for (const img of piece.images) {
     const name=img.name.normalize('NFC').toLowerCase();
-    if (images.has(name) && images.get(name)!==!!piece.type)
+    if (images.has(name) && images.get(name)!==piece.teacherOnly)
       mwbJointStop('公开图与教师专用图同名，无法区分来源');
-    images.set(name,!!piece.type);
+    images.set(name,piece.teacherOnly);
   }
-  const privateParts=pieces.filter(p=>p.type);
-  if (!privateParts.length || !pieces.some(p=>!p.type && p.text) ||
-      JSON.stringify(originals.sort())!==JSON.stringify(privateParts.map(p=>JSON.stringify(p)).sort()))
+  const privateParts=pieces.filter(p=>p.teacherOnly);
+  if ((!privateParts.length && !slots.length) || !readBack.pieces.some(p=>!p.type && p.text.replace(/[\x05\x06]/g,'')) ||
+      JSON.stringify(originals)!==JSON.stringify(pieces.filter(p=>p.type)))
     mwbJointStop('请确认有公开题干，并确保所有教师专用框展开前后完全对应');
+  if (readBack.pieces.length!==pieces.length ||
+      readBack.pieces.some((p,i)=>p.type!==pieces[i].type ||
+        (!p.type && p.publicText!==pieces[i].publicText)))
+    mwbJointStop('展开改变了题干与教师专用框的相对位置');
+  const questionPlan=mwbHandoutQuestionPlan(markdown,{joint:true});
+  const unmarked=questionPlan.errors.find(e=>e.code==='unmarked-joint-question');
+  if(unmarked) mwbJointStop('展开稿'+unmarked.message);
   const types=privateParts.map(p=>p.type);
-  return {pieces,types,calls:types.map(type=>({type,private:true}))};
+  return {pieces,types,diagrams,slots,questionPlan,calls:originals.map(({type,teacherOnly})=>({type,private:teacherOnly}))};
 }
-function mwbJointRendered(root,expected,imageSources,frozenMedia) {
+function mwbJointRendered(root,expected,imageSources,frozenMedia,frozenFigures) {
   const bad=(kind='容器结构')=>mwbJointStop('渲染后的'+kind+'与源文不对应');
   if (root.querySelector('script,style,iframe,object,embed,video,audio,canvas,form,template,pre,code,blockquote,.markdown-embed,.file-embed,.mwb-answer-revealed,.mwb-teacher-fill-slot,.mwb-answer-slot,.mwb-hover-answer,.mwb-question-meta,.mwb-embedded-card-title,.footnotes,.footnote-ref,.is-collapsed,mjx-merror,[data-mjx-error]')) bad();
-  const ledger=expected.pieces;
-  let index=0, actual=mwbJointPiece();
+  if(root.querySelector('[data-mwb-s]')) bad('未完成的行内答案槽');
+  const ledger=expected.pieces, shared=[];
+  let index=0, figureIndex=0, slotIndex=0, outer=0, inner=0, actual=mwbJointPiece();
   function check() {
     const want=ledger[index++];
     if (!want || actual.type!==want.type || (want.title && actual.title!==want.title)) bad('专用框标题或类型');
     if (actual.text!==want.text) bad('正文或公式与配图顺序');
     if (actual.math.length!==want.math.length || actual.math.some((value,i)=>value!==want.math[i])) bad('公式');
     if (JSON.stringify(actual.links)!==JSON.stringify(want.links)) bad('链接');
-    if (actual.images.length!==want.images.length || actual.images.some(({name,alt},i)=>name!==want.images[i].name ||
-        (want.images[i].alt!==null && alt!==want.images[i].alt))) bad('图片路径或替代文本');
+    if (actual.images.length!==want.images.length || actual.images.some(({name,alt,width,height},i)=>name!==want.images[i].name ||
+        width!==want.images[i].width || height!==want.images[i].height ||
+        (want.images[i].alt!==null && alt!==want.images[i].alt))) bad('图片路径、尺寸或替代文本');
   }
   function visit(node) {
     if (node.nodeType===3) { actual.text+=mwbJointCompact(node.nodeValue); return; }
@@ -20662,8 +21323,38 @@ function mwbJointRendered(root,expected,imageSources,frozenMedia) {
       const title=node.querySelector(':scope > .callout-title .callout-title-inner');
       const content=node.querySelectorAll(':scope > .callout-content');
       if (!title || content.length!==1 || node.children.length!==2) bad('专用框层级');
-      actual=mwbJointPiece(node.getAttribute('data-callout'),mwbJointCompact(title.textContent));
+      const role=ledger[index];
+      actual=mwbJointPiece(node.getAttribute('data-callout'),mwbJointCompact(title.textContent),role?.teacherOnly);
+      if(!role || role.type!==actual.type || !(role.teacherOnly?mwbJointPrivate(actual.type):mwbJointShared(actual.type))) bad('引用框的显示范围');
+      if(!role.teacherOnly) shared.push({node,title,content:content[0],type:actual.type});
       visit(content[0]); check(); actual=mwbJointPiece(); return;
+    }
+    if (node.matches('.mwb-page-break')) {
+      if (actual.type || node.childNodes.length || node.getAttribute('data-mwb-page-break')!=='true') bad('强制换页');
+      actual.text+='\x05';return;
+    }
+    if(node.matches('.mwb-joint-slot,[data-mwb-slot],.mwb-joint-inner-answer,[data-mwb-inner-slot]')) {
+      const slot=expected.slots[slotIndex++];
+      const inside=actual.teacherOnly;
+      if(!slot || inside!==slot.inside ||
+          !node.matches(inside?'span.mwb-joint-inner-answer':'span.mwb-joint-slot') ||
+          node.getAttribute(inside?'data-mwb-inner-slot':'data-mwb-slot')!==String(inside?++inner:++outer) ||
+          node.getAttribute('data-mwb-kind')!==slot.kind)
+        bad('行内答案槽的位置或数量');
+      let text='';const math=[];
+      for(const child of node.childNodes) {
+        if(child.nodeType===3) text+=mwbJointCompact(child.nodeValue);
+        else if(child.matches?.('.math') && child.querySelectorAll('mjx-container').length===1 &&
+            !child.querySelector('a,img,foreignObject')) {math.push(mwbDiagnosticTex(child).trim());text+='\x02';}
+        else bad('行内答案槽的结构');
+      }
+      if(text!==slot.text || JSON.stringify(math)!==JSON.stringify(slot.math)) bad('行内答案槽的文字或公式');
+      actual.text+='\x06';return;
+    }
+    if (node.matches('.block-language-tikz,.block-language-tikzjax')) {
+      const entry=expected.diagrams[figureIndex++], saved=frozenFigures?.get(node);
+      if(!entry || entry.type!==actual.type || entry.teacherOnly!==actual.teacherOnly || saved?.raw!==entry.raw || saved.html!==node.outerHTML) bad('TikZ 来源或归属');
+      actual.text+='\x04';return;
     }
     if (node.matches('.math')) {
       if (node.querySelectorAll('mjx-container').length!==1 || node.querySelector('a,img,foreignObject')) bad('公式结构');
@@ -20681,7 +21372,8 @@ function mwbJointRendered(root,expected,imageSources,frozenMedia) {
         if (!['app:','file:','capacitor:'].includes(url.protocol)) bad();
         name=decodeURIComponent(url.pathname).split('/').at(-1);
       } catch { bad('原图地址'); }
-      actual.text+='\x01'; actual.images.push({name,alt:node.getAttribute('alt') || ''}); return;
+      actual.text+='\x01'; actual.images.push({name,alt:node.getAttribute('alt') || '',
+        width:node.getAttribute('width'),height:node.getAttribute('height')}); return;
     }
     if (node.matches('a')) { actual.text+='\x03'; actual.links.push(node.href); }
     if (node.matches('.heading-collapse-indicator,.collapse-indicator')) {
@@ -20694,7 +21386,18 @@ function mwbJointRendered(root,expected,imageSources,frozenMedia) {
   for (const child of root.childNodes) visit(child);
   if (index<ledger.length) check();
   else if (actual.text) bad();
-  if (index!==ledger.length || root.querySelectorAll('.callout').length!==expected.calls.length) bad();
+  if (index!==ledger.length || slotIndex!==expected.slots.length || figureIndex!==expected.diagrams.length || root.querySelectorAll('.callout').length!==expected.calls.length) bad();
+  // Only a verified shared block may become a public note. Retain its title
+  // and body, but discard host UI, tooltips and generated callout attributes.
+  for (const {node,title,content,type} of shared) {
+    const note=root.ownerDocument.createElement('div'), heading=root.ownerDocument.createElement('div');
+    note.className='mwb-joint-public';heading.className='mwb-joint-public-title';
+    heading.textContent=title.textContent.trim() || type;
+    note.appendChild(heading);
+    while(content.firstChild) note.appendChild(content.firstChild);
+    node.replaceWith(note);
+  }
+  if(root.querySelectorAll('.callout').length!==expected.types.length) bad();
   return true;
 }
 
@@ -20708,7 +21411,7 @@ class MatchedHandoutModal extends PreviewModal {
     root.empty();
     root.createEl('h2',{text:'师生版一起导出'});
     root.createEl('p',{text:'使用已保存的讲义，以单栏 A4 排版。两版题号、分页和公共内容位置一致。学生版按每页的答案和解析原位留白，不使用单独导出的留白比例。'});
-    root.createEl('p',{text:'仅支持可明确分开的标准答案、解析及教师提示框。遇到无法判定的内容将停止。两份 PDF 保存在 ExamExports。'});
+    root.createEl('p',{text:'编号题、独立题目和引用题卡需有 !{}、?{} 答案槽或带减号的专用框。教师版显示全部专用框，含 answer、solution、teacher 和带减号的教学框。请核实框外文字、图和公式均可公开。两份 PDF 保存在 ExamExports。'});
     this.status = root.createDiv({cls:'mwb-joint-status',text:'准备导出同页的学生版与教师版。'});
     this.status.setAttribute('role','status');
     this.status.style.whiteSpace='pre-line';
@@ -20724,7 +21427,7 @@ class MatchedHandoutModal extends PreviewModal {
     start.onclick=()=>void this.runMatched();
     this.embeddedCardDisplay=mwbEmbeddedCardPrintDisplay({showTitle:false});
     this.numberedQuestionDisplay=mwbEmbeddedCardPrintDisplay({showTitle:false});
-    this.solutionOptions={studentBlankCallouts:[],teacherVisibleCallouts:['answer','solution','teacher']};
+    this.solutionOptions={studentBlankCallouts:[],teacherVisibleCallouts:[...mwbJointTeacherTypes]};
     this.showQuestionNumbers=true;
     this.startSourceWatch();
   }
@@ -20734,6 +21437,9 @@ class MatchedHandoutModal extends PreviewModal {
     if (this.sourceDirty) {this.status.setText('源文已变化，请重新打开同版导出。');return;}
     const start=performance.now(), elapsed=()=>Math.round(performance.now()-start);
     const stats={renders:0,preflights:0,paginations:0,plans:0,verified:0,timing:{},saved:0};
+    this.sourceScope.jointReads=stats.sourceReads=[this.sourceSnapshot.jointRead];
+    const {depth,occurrences,repeats,repeatedLinks,work,retained}=this.sourceSnapshot.jointOrigin;
+    stats.source={depth,occurrences,repeats,repeatedLinks,work,retained,chars:this.markdown.length};
     delete this.status.dataset.result;
     const job=this.exportJob={kind:'matched',controller:new AbortController(),generation:this.generation,mode:this.mode};
     const signal=job.controller.signal;
@@ -20748,7 +21454,7 @@ class MatchedHandoutModal extends PreviewModal {
       if (/^#\s+.*[（(](?:完整)?(?:教师版|学生版|答案版)[）)]\s*$/m.test(this.markdown))
         throw new Error('同版导出请使用不含版别后缀的公共标题。');
       const expected=mwbJointSource(this.markdown,this.sourceSnapshot);
-      const types=expected.calls.map(item=>item.type);
+      const types=expected.types;
       const input=job.input={file:this.file,markdown:this.markdown,documentMode:true,sourceScope:{...this.sourceScope},
         sourceSnapshot:this.sourceSnapshot,sourceRevision:this.sourceRevision,settingsKey:JSON.stringify(this.dualExportSettings()),
         mediaSession:job.mediaSession=this.ensureMediaSession(),bindings:this.mediaBindings()};
@@ -20765,18 +21471,34 @@ class MatchedHandoutModal extends PreviewModal {
       signal.addEventListener('abort',stop,{once:true});
       worker.preparingEdition=true;
       worker.jointMeasurement=stats;
+      worker.jointExpected=expected;
+      stats.innerSlots=expected.slots.filter(x=>x.inside).length;
+      stats.inlineSlots=expected.slots.length-stats.innerSlots;
       progress('正在渲染题干、公式和解析…');
       const renderStart=elapsed();
       await worker.renderMode('teacher');
       stats.timing.renderMs=elapsed()-renderStart;
       this.assertDualExport(job);
+      if(worker.jointIssue) mwbJointStop(worker.jointIssue);
       if(!worker.ready || worker.renderWarnings.length || worker.questionPlan?.errors?.length ||
-         worker.questionPlan?.warnings?.length || !worker.questionPlan?.groups?.length)
-        throw new Error('同版讲义的正文、公式、图片或题目边界未就绪，请检查后重试。');
+         worker.questionPlan?.warnings?.length || !worker.questionPlan?.groups?.length) {
+        const info=[worker.lastRenderError,...worker.renderWarnings].join('\n').split('调用栈：')[0];
+        if(worker.questionPlan?.errors?.length || worker.questionPlan?.warnings?.length ||
+            !worker.questionPlan?.groups?.length) mwbJointStop('题目边界未能确认，请核对题号及答案框所属的题目');
+        if(/超出打印版心|裁切|超宽/.test(info)) mwbJointStop('公式或图片超过 A4 版心，请拆行或调整原图');
+        if(/图片|图像|资源|image/i.test(info)) mwbJointStop('图片无法加载或冻结，请检查图片路径与文件');
+        if(/MathJax|KaTeX|公式/.test(info)) mwbJointStop('公式语法或排版检查未通过，请检查公式');
+        if(/超时/.test(info)) mwbJointStop('渲染超时，请检查资源是否就绪或分册');
+        if(/答案槽/.test(info)) mwbJointStop('行内答案槽的内容或位置无法确认');
+        if(/100 万字符/.test(info)) mwbJointStop('加入题目和答案标记后超过 100 万字符，请分册');
+        throw new Error('同版讲义渲染未通过检查，未保存文件。');
+      }
       if (stats.renders!==1 || stats.preflights!==1)
         throw new Error('同版导出未能形成唯一的完整正文。');
       worker.rendered.removeAttribute('data-mwb-document-title');
-      const html=await worker.preparePrintHtml('A4',{signal,jointExpected:expected});
+      let html=await worker.preparePrintHtml('A4',{signal,jointExpected:expected});
+      stats.sharedNotes=expected.calls.length-types.length;
+      if(stats.sharedNotes) html=html.replace('</head>','<style>.mwb-joint-public{display:flow-root;border:1px solid #a4b2c2;padding:6px 10px;margin:7px 0}.mwb-joint-public-title{font-weight:700;color:#354e68}</style></head>');
       if(worker.renderWarnings.length)throw new Error('同版打印复核发现警告，已停止。');
       await check();
       progress('正在按教师版几何统一分页…');
@@ -20812,7 +21534,8 @@ class MatchedHandoutModal extends PreviewModal {
         this.assertDualExport(job);
       }
       stats.outcome='complete';
-      report.summary='已保存两版，每版 '+stats.pages+' 页。学生版各段留白与教师版对齐。';
+      report.summary='已保存两版，每版 '+stats.pages+' 页。学生版各段留白与教师版对齐。'+
+        (repeats?'题组内有 '+repeats+' 处同题重复，已按原稿逐次保留。':'');
     } catch(error) {
       if(writing){writing.state='unverified';writing.unverifiedPath=writing.attemptedPath;}
       for(const item of report.items)if(item.state==='pending')item.state='not-run';
@@ -21763,7 +22486,7 @@ module.exports = class MathsemblePlugin extends Plugin {
         const file=this.app.workspace.getActiveViewOfType(MarkdownView)?.file;
         if(!file){new Notice('请先打开已保存的 Markdown 讲义');return;}
         try {
-          const scope=mwbHandoutScope(this.app,file), snapshot=await mwbReadSourceSnapshot(this.app.vault,scope);
+          const scope={...mwbHandoutScope(this.app,file),joint:true}, snapshot=await mwbReadSourceSnapshot(this.app.vault,scope);
           if(this.app.workspace.getActiveViewOfType(MarkdownView)?.file!==file)
             throw new Error('当前笔记已变化，请在目标讲义中重新执行。');
           new MatchedHandoutModal(this.app,this,file,snapshot.expandedMarkdown,null,

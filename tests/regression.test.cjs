@@ -468,8 +468,9 @@ test('A4 preview maintains source geometry and PDF export path independently',()
   assert.match(js,/const view = this\.rendered\.cloneNode\(true\);/);
   assert.match(js,/paginatePreviewDocument\(view, false, true, !!this\.overflowOmissionEnabled,\s*this\.documentMode && this\.mode === 'student', teacherCurrent \|\| null\)/);
   assert.match(js,/placeStudentFirst && reuse && !allowOverflowOmission && !forcedPagePending &&\s*question\.classList\.contains\('mwb-handout-question'\) && placeStudentUnit\(question, heading\)/);
-  assert.match(js,/const batchMeasure = preview && !placeStudentFirst && typeof teacherCurrent === 'function' &&\s*strictPolicy && layout === 'default' && !allowOverflowOmission && !allowPartialMath/);
-  assert.match(js,/const reuse = preview && layout === 'default' && !forced/);
+  assert.match(js,/const jointBatch = !preview && typeof teacherCurrent === 'function'/);
+  assert.match(js,/const batchMeasure = \(preview \|\| jointBatch\) && !placeStudentFirst && typeof teacherCurrent === 'function' &&\s*strictPolicy && layout === 'default' && !allowOverflowOmission && !allowPartialMath/);
+  assert.match(js,/const reuse = \(preview \|\| jointBatch\) && layout === 'default' && !forced/);
   assert.match(js,/this\.page\.classList\.add\('mwb-preview-source'\)/);
   assert.match(js,/this\.page\.classList\.remove\('mwb-preview-source'\)/);
   assert.match(js,/return await exportHtml\(this\.rendered, title, typographyCss, this\.rendered\.ownerDocument \|\| document/);
