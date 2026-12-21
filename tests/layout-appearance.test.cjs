@@ -117,6 +117,45 @@ async function browserUiCases() {
     return sourceWidth;
   };
   await document.fonts.ready;
+  await check('document controls agree with isolated output and freeze both editions for export', async () => {
+    const modal = makeModal();
+    const printed = async () => {
+      const html = await exportHtml(modal.rendered, '练习', typographyCss, document);
+      const saved = await mwbPaginateSavedHtml(html, document);
+      return new DOMParser().parseFromString(saved, 'text/html');
+    };
+    const verifyTocOnly = page => {
+      ok(!page.querySelector('h1'), 'document title was not hidden');
+      ok(page.querySelector('.mwb-toc-number')?.textContent === '2', 'contents lost its physical page number');
+    };
+    try {
+      modal.onOpen(); await modal.renderQueue;
+      const title = modal.contentEl.querySelector('[aria-label="显示文档标题"]');
+      const toc = modal.contentEl.querySelector('[aria-label="生成目录"]');
+      ok(title.checked && !toc.checked, 'wrong initial state');
+      for (const page of [modal.previewPages, await printed()]) {
+        ok(page.querySelector('h1')?.textContent === '数学练习' && !page.querySelector('.mwb-toc-page'),
+          'single card should start with a neutral title and no contents');
+      }
+      toc.click(); await modal.renderQueue;
+      ok(modal.previewPages.querySelector('.mwb-toc-page h1'), 'title did not move to contents');
+      title.click(); await modal.renderQueue;
+      verifyTocOnly(modal.previewPages);
+      verifyTocOnly(await printed());
+      const input = {file:modal.file, markdown:modal.markdown, exam:null, documentMode:false,
+        sourceScope:modal.sourceScope, sourceSnapshot:null, settingsKey:JSON.stringify(modal.dualExportSettings())};
+      toc.click(); await modal.renderQueue;
+      ok(!modal.previewPages.querySelector('h1,.mwb-toc-page'), 'both options should be off');
+      for (const edition of ['student','teacher']) {
+        const context = modal.createDualExportWorker(input);
+        try {
+          context.worker.collectRenderWarnings = async () => {};
+          await context.worker.renderMode(edition);
+          verifyTocOnly(context.worker.previewPages);
+        } finally { context.dispose(); }
+      }
+    } finally { modal.onClose(); modal.modalEl.remove(); }
+  });
   await check('changing appearance rerenders visible sheets and uses their exact width for teacher measurement', async () => {
     const modal = makeModal();
     try {
@@ -170,9 +209,7 @@ async function browserUiCases() {
       for(const line of text.replace(/^---\n[\s\S]*?\n---\n/,'').split('\n').filter(line=>line.trim())){
         const heading=line.match(/^(#{1,6})\s+(.*)$/);
         if(!heading){target.createEl('p',{text:line});continue;}
-        const token=heading[2].match(/<span data-mwb-heading-token="([^"]+)"[^>]*><\/span>\s*/);
-        const node=target.createEl('h'+heading[1].length,{text:heading[2].replace(token?.[0]||'','')});
-        if(token)node.createEl('span',{attr:{'data-mwb-heading-token':token[1],style:'display:none','aria-hidden':'true'}});
+        target.createEl('h'+heading[1].length).innerHTML=heading[2];
       }
     };
     const item = {id:'Q1',path:'题库/题.md',kind:'question',title:'示例题',role:'训练',fingerprint:'source',markdown:'说明函数图象的性质。'};
@@ -229,7 +266,7 @@ async function browserUiCases() {
         else target.createEl('p').innerHTML = line;
       }
     };
-    const lesson={path:'讲义.md',basename:'讲义',extension:'md',markdown:'![[题卡]]'};
+    const lesson={path:'讲义.md',basename:'讲义',extension:'md',markdown:'!![[题卡]]'};
     const card={path:'题卡.md',basename:'题卡',extension:'md',markdown:'---\ntype: 题卡\nid: Q-17\nsource: 校本\ndifficulty: 3\n---\n##### 独立题名\n\n写出推导。'};
     const app={vault:{read:async item=>item.markdown,getAbstractFileByPath:path=>[lesson,card].find(item=>item.path===path)},
       metadataCache:{getFirstLinkpathDest:()=>card}};
@@ -273,10 +310,64 @@ async function browserUiCases() {
             metadata(question)===(mode==='student'?'（校本）':'（★★★，校本）'),'dual worker did not honor frozen '+mode+' settings');
         } finally {hidden.dispose();}
       }
-      ok(JSON.stringify(plugin.embeddedCardDisplay)===originalPreferences && lesson.markdown==='![[题卡]]','preview mutated persistent inputs');
+      ok(JSON.stringify(plugin.embeddedCardDisplay)===originalPreferences && lesson.markdown==='!![[题卡]]','preview mutated persistent inputs');
     } finally {modal.onClose();modal.modalEl.remove();mockObsidian.MarkdownRenderer.render=previous;}
   });
-  await check('single-card and folder previews put selected fields after the number on the stem', async () => {
+  await check('authored headings and hidden ordinals survive both editions and independent title controls', async () => {
+    const previous = mockObsidian.MarkdownRenderer.render;
+    mockObsidian.MarkdownRenderer.render = async (_app, text, target) => {
+      for (const line of text.split('\n').filter(line=>line.trim())) {
+        const match = /^(#{1,6}) (.*)/.exec(line);
+        target.createEl(match ? 'h'+match[1].length : 'p').innerHTML = match ? match[2] : line;
+      }
+    };
+    const raw='##### 【综合1】\n\n##### 【例1】\n\n!![[题卡]]\n\n##### 【变式1-1】\n\n!![]\n\n逐步说明。\n\n'+
+      '!![]\n\n!![[题卡]]\n\n##### 【题 8】 （4分）\n\n旧稿题干。';
+    const lesson={path:'讲义.md',basename:'讲义',extension:'md',markdown:raw};
+    const card={path:'题卡.md',basename:'题卡',extension:'md',markdown:'---\ntype: 题卡\nid: Q-17\n---\n##### 卡内题名\n\n计算结果。'};
+    const app={vault:{read:async item=>item.markdown,getAbstractFileByPath:path=>[lesson,card].find(item=>item.path===path)},
+      metadataCache:{getFirstLinkpathDest:()=>card}};
+    const scope=mwbHandoutScope(app,lesson), snapshot=await mwbReadSourceSnapshot(app.vault,scope);
+    const plugin={embeddedCardDisplay:{showTitle:true,metaSelections:{teacher:['id']}}};
+    const modal=new PreviewModal(app,plugin,lesson,snapshot.expandedMarkdown,null,{documentMode:true,sourceScope:scope,sourceSnapshot:snapshot});
+    modal.modalEl=document.body.createDiv();modal.contentEl=modal.modalEl.createDiv({cls:'modal-content'});
+    modal.collectRenderWarnings=async()=>{};modal.silentRender=true;
+    try {
+      modal.onOpen();await modal.renderQueue;
+      const checkView=(view,visible,showTitle)=>{
+        ok(view.ready && view.previewPages,view.lastRenderError || view.previewPaginationIssue);
+        const root=view.previewPages;
+        const headings=[...root.querySelectorAll('h5')].map(el=>el.textContent.trim());
+        ok(headings.join('|')===(showTitle?'【综合1】|【例1】|卡内题名|【变式1-1】|卡内题名|【题 8】 （4分）':'【综合1】|【例1】|【变式1-1】|【题 8】 （4分）'),headings.join('|'));
+        ok([...root.querySelectorAll('.mwb-question-index')].map(el=>el.textContent).join(',')===(visible?'1.,2.,3.':''),'ordinal mismatch');
+        ok(root.querySelectorAll('.mwb-question-meta').length===(view.mode==='teacher'?2:0),'field selection depends on number');
+        ok(root.querySelectorAll('.mwb-handout-question').length===4,'empty question generated from title or marker');
+        ok(!root.querySelector('.mwb-auto-question-number,.mwb-number-only'),'placeholder survived');
+      };
+      checkView(modal,true,true);
+      ok(modal.questionBoundaryPanel.textContent.includes('编号提示'),'empty manual marker not reported');
+      await modal.renderMode('teacher');
+      plugin.showQuestionNumbers=false;await plugin.refreshQuestionPreview();
+      checkView(modal,false,true);
+      const input={file:modal.file,markdown:modal.markdown,documentMode:true,sourceScope:scope,sourceSnapshot:snapshot,
+        settingsKey:JSON.stringify(modal.dualExportSettings())};
+      modal.contentEl.querySelector('[aria-label="显示嵌入题卡标题"]').click();await modal.renderQueue;
+      checkView(modal,false,false);
+      plugin.showQuestionNumbers=true;await plugin.refreshQuestionPreview();
+      checkView(modal,true,false);
+      for (const mode of ['student','teacher']) {
+        const hidden=modal.createDualExportWorker(input);
+        try {
+          hidden.worker.collectRenderWarnings=async()=>{};
+          await hidden.worker.renderMode(mode);
+          checkView(hidden.worker,false,true);
+        } finally {hidden.dispose();}
+      }
+      ok(lesson.markdown===raw,'source changed');
+    } finally {modal.onClose();modal.modalEl.remove();mockObsidian.MarkdownRenderer.render=previous;}
+    ok(!plugin.refreshQuestionPreview,'closed modal retained global refresh handler');
+  });
+  await check('standalone cards are unnumbered, folders obey the global switch, both retain selected fields', async () => {
     const source = '高中同步讲义 M58 思考链 6：从对称性出发推导离散型随机变量的概率分布';
     const records = [2,5].map((difficulty,index) => ({
       file:{path:'题库/'+index+'.md',basename:String(index),extension:'md'},
@@ -291,12 +382,20 @@ async function browserUiCases() {
         modal.onOpen();await modal.renderQueue;
         ok(modal.ready,modal.lastRenderError);
         const numbers=[...modal.previewPages.querySelectorAll('.mwb-question-index')];
-        ok(numbers.length===(exam?2:1),'one automatic number per question');
-        numbers.forEach((number,index)=>{
-          const meta=number.nextElementSibling;
+        ok(numbers.length===(exam?2:0),'single card should have no ordinal');
+        const metadata=[...modal.previewPages.querySelectorAll('.mwb-question-meta')];
+        ok(metadata.length===(exam?2:1),'standalone metadata not preserved');
+        metadata.forEach((meta,index)=>{
           ok(meta?.matches('.mwb-question-meta') && meta.textContent==='（'+(index?'★★★★★':'★★')+'，同步M58·思考链6）','wrong inline fields');
-          ok(number.parentElement.tagName==='P' && number.parentElement.textContent.endsWith('求值。'),'prefix separated from question');
+          ok(meta.parentElement.tagName==='P' && meta.parentElement.textContent.endsWith('求值。'),'prefix separated from question');
+          if (exam) ok(meta.previousElementSibling===numbers[index],'metadata preceding ordinal');
         });
+        if (exam) {
+          modal.plugin.showQuestionNumbers=false;
+          await modal.plugin.refreshQuestionPreview();
+          ok(modal.previewPages && !modal.previewPages.querySelector('.mwb-question-index'),modal.previewPaginationIssue || 'folder kept ordinal');
+          ok(modal.previewPages.querySelectorAll('.mwb-question-meta').length===2,'folder lost fields with hidden numbers');
+        }
         await modal.renderMode('teacher');
         ok(!modal.previewPages.querySelector('.mwb-question-meta'),'unselected fields should not leave parentheses');
       } finally {modal.onClose();modal.modalEl.remove();}

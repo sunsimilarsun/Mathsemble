@@ -4,18 +4,18 @@ import desktopEdit from '../../src/handout-edit.cjs';
 // Use the desktop editor's actual patches and a separately specified expected ordering.
 export function desktopHandoutFixture() {
   const heading=['---','type: "讲义"','---','# 条件判断'];
-  const first=['### 例1　充分条件','先观察方向。','![[甲]]','> [!teacher]- 点拨','> 第一组的点评保持原位。'];
-  const second=['### 例2　必要条件','只做第一问。','![[甲]]','> [!teacher]- 点拨','> 先找必要条件，再举反例。',
-    '#### 变式2　逆命题','![[乙]]','> [!teacher]- 变式点评','> 写出反例并说明理由。'];
+  const first=['### 例1　充分条件','先观察方向。','!![[甲]]','> [!teacher]- 点拨','> 第一组的点评保持原位。'];
+  const second=['### 例2　必要条件','只做第一问。','!![[甲]]','> [!teacher]- 点拨','> 先找必要条件，再举反例。',
+    '#### 变式2　逆命题','!![[乙]]','> [!teacher]- 变式点评','> 写出反例并说明理由。'];
   const tail=['## 自测','','课后检查。',''];
   const original=[...heading,...first,...second,...tail].join('\n');
   const firstLine=heading.length, groupStart=firstLine+first.length;
   const groupEnd=groupStart+second.length-1, replaceLine=groupStart+2, insertLine=groupEnd+2;
   const patched=(text,p)=>text.slice(0,p.from)+p.insert+text.slice(p.to);
-  const inserted=patched(original,desktopEdit.insertEmbed(original,insertLine,'题库/丁'));
+  const inserted=patched(original,desktopEdit.insertEmbed(original,insertLine,'题库/丁',true,insertLine,'question'));
   const replaced=patched(inserted,desktopEdit.replaceEmbed(inserted,replaceLine,'题库/丙'));
   const moved=patched(replaced,desktopEdit.moveLines(replaced,groupStart,groupEnd,firstLine));
-  const finalSecond=second.map((s,i)=>i===2?'![[题库/丙]]':s), finalTail=['## 自测','![[题库/丁]]','课后检查。',''];
+  const finalSecond=second.map((s,i)=>i===2?'!![[题库/丙]]':s), finalTail=['## 自测','!![[题库/丁]]','课后检查。',''];
   assert.equal(inserted,[...heading,...first,...second,...finalTail].join('\n'));
   assert.equal(replaced,[...heading,...first,...finalSecond,...finalTail].join('\n'));
   assert.equal(moved,[...heading,...finalSecond,...first,...finalTail].join('\n'));

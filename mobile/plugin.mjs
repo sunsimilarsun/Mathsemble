@@ -1,4 +1,4 @@
-import { Plugin, Platform, Modal, Notice, ItemView, Component, MarkdownRenderer, parseYaml } from 'obsidian';
+import { Plugin, PluginSettingTab, Platform, Modal, Notice, ItemView, Component, MarkdownRenderer, parseYaml } from 'obsidian';
 import { MobileA4Modal } from './a4-modal.mjs';
 import { renderA4Math } from './a4-layout.mjs';
 import { attachMobileUsage } from './usage.mjs';
@@ -9,7 +9,8 @@ import {
   mwbAssemblyPresentation, mwbAssemblyBrowseStore, handoutPlan, mwbInlineQuestionNumber,
   mwbAssemblyBlueprint, mwbAssemblyBlueprintUi, mwbAssemblyFamily, mwbAssemblyFamilyUi,
   mwbAssemblySimilarity, mwbAssemblySimilarityUi, mwbAssemblyLibrary, mwbAssemblyLibraryUi,
-  mwbDecorateReadingTypedSlots, MwbReadingAnswerController, isQuestion, mwbRegisterHandoutEditorCommand
+  mwbDecorateReadingTypedSlots, MwbReadingAnswerController, isQuestion, mwbRegisterHandoutEditorCommand,
+  mwbRegisterQuestionNumberViews
 } from 'mathsemble:shared';
 
 const viewType = 'mathsemble-assembly';
@@ -33,7 +34,7 @@ function registerReading(plugin) {
       if (!views.has(view)) { controller.dispose(); controllers.delete(view); }
     }
     for (const view of views) {
-      if (!controllers.has(view)) controllers.set(view, new MwbReadingAnswerController(view));
+      if (!controllers.has(view)) controllers.set(view, new MwbReadingAnswerController(view,plugin));
       else controllers.get(view).sync();
     }
   };
@@ -55,9 +56,41 @@ function registerReading(plugin) {
   });
 }
 
+function registerNumberSettings(plugin, service, refresh) {
+  if (!plugin.addSettingTab || !PluginSettingTab) return;
+  plugin.addSettingTab(new class extends PluginSettingTab {
+    display() {
+      this.containerEl.replaceChildren();
+      this.containerEl.createEl('h2',{text:'讲义与试卷'});
+      const label = this.containerEl.createEl('label');
+      const box = label.createEl('input',{type:'checkbox',attr:{'aria-label':'显示自动题号'}});
+      label.createSpan({text:'显示自动题号'});
+      box.checked = plugin.showQuestionNumbers;
+      box.onchange = async () => {
+        const next = box.checked;
+        box.disabled = true;
+        try {
+          await service.saveShowQuestionNumbers(next);
+          plugin.showQuestionNumbers = next;
+        } catch (error) {
+          box.checked = plugin.showQuestionNumbers;
+          new Notice('自动题号设置保存失败：' + error.message);
+          return;
+        } finally { box.disabled = false; }
+        plugin.refreshQuestionNumbers?.();
+        refresh(next);
+      };
+    }
+  }(plugin.app,plugin));
+}
+
 export default class MathsembleMobile extends Plugin {
-  onload() {
+  async onload() {
     if (!Platform.isAndroidApp) return;
+    const {showQuestionNumbers, embeddedCardDisplay, numberedQuestionDisplay} = (await this.loadData()) || {};
+    this.embeddedCardDisplay=embeddedCardDisplay;
+    this.numberedQuestionDisplay=numberedQuestionDisplay;
+    this.showQuestionNumbers = showQuestionNumbers !== false;
     document.body.classList.add('mathsemble-mobile-active');
     this.register(() => document.body.classList.remove('mathsemble-mobile-active'));
     const { vault } = this.app;
@@ -67,7 +100,8 @@ export default class MathsembleMobile extends Plugin {
     const closeA4 = () => { if (a4 && !a4.closed) a4.close(); };
     const previewFile = (file, options) => {
       closeA4();
-      a4 = new MobileA4Modal(this.app, file, {...options,archiveOutput});
+      a4 = new MobileA4Modal(this.app, file, {...options,archiveOutput,embeddedCardDisplay,
+        showQuestionNumbers:this.showQuestionNumbers});
       a4.open();
     };
     this.registerMarkdownPostProcessor(renderA4Math, -100);
@@ -163,6 +197,14 @@ export default class MathsembleMobile extends Plugin {
       await browseStore.clear();
       new Notice('已清除本机选材索引，下次打开会重新扫描。');
     }});
+    mwbRegisterQuestionNumberViews(this);
+    registerNumberSettings(this, service, visible => {
+      if (a4 && !a4.closed) {
+        a4.showQuestionNumbers = visible;
+        void a4.renderEdition();
+      }
+      if (presentation && !presentation.closed) void presentation.show(presentation.position, presentation.revealed);
+    });
     registerReading(this);
   }
 }

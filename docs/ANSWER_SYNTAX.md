@@ -33,6 +33,10 @@ Current question boundaries and pagination follow the H5 writing contract.
 
 ## Callout changes from official 0.2.4
 
+The local [matched A4 command](JOINT_HANDOUT.md) checks each question and
+uses fixed visibility rules. It rejects an unsigned or `+` answer, solution
+or teacher block. The settings described below apply to independent exports.
+
 Only `-` marks a version-filtered block. `+` and unmarked Callouts are shared,
 including `answer` and `solution`; they can therefore expose their contents in
 student output. Review old `+` answers individually instead of bulk-replacing

@@ -63,6 +63,67 @@ function cases(){
      } finally { r.remove(); }
    });
  }
+ // A negative-y TikZ plot behind a local cut. An offscreen source and
+ // its page copy can share a definition ID; the outer viewport stays visible.
+ function plot() {
+   return root(`<div class="block-language-tikz tikzjax-figure">
+     <div class="tikzjax-figure-wrapper">
+       <svg width="288" height="188" viewBox="0 0 216 141" style="display:block;overflow:visible">
+         <defs><clipPath id="test-cut"><path d="M2 -64 L192 -64 L192 64 L2 64 Z"/></clipPath></defs>
+         <g transform="translate(10 70) scale(1 -1)"><g><g><g>
+           <path d="M0 0 L200 0" stroke="black"/>
+           <g clip-path="url(#test-cut)"><path d="M10 -512 Q95 0 184 515" fill="none" stroke="black"/></g>
+         </g></g></g></g>
+       </svg>
+     </div></div>`);
+ }
+ function blocked(r) {
+   let error;
+   try { paginate(r,false,false,false); } catch(e) { error=e; }
+   ok(error && /超过 A4|仍然溢出/.test(error.message),'expected a real bounds failure');
+ }
+ for(const copy of [false,true])check('local plot clip handles flipped axes, source clone '+copy,()=>{
+   const original=copy?plot():null,r=plot();
+   try {
+     const path=r.querySelector('g[clip-path] path');
+     const report=paginate(r,false,false,false);
+     ok(report.pages===1 && !report.omittedBlocks.length && r.contains(path),'lost the clipped path');
+     const body=r.querySelector('.mwb-paper-body').getBoundingClientRect();
+     ok(path.getBoundingClientRect().height>body.height && path.getBoundingClientRect().top<body.top-300,'plot must genuinely cross the page');
+   } finally {r.remove();original?.remove();}
+ });
+ for(const [name,mutate] of [
+   ['missing clip',s=>s.querySelector('g[clip-path]').removeAttribute('clip-path')],
+   ['unresolved clip',s=>s.querySelector('clipPath').id='missing'],
+   ['CSS disabled clip',s=>s.querySelector('g[clip-path]').style.clipPath='none'],
+   ['visible plot sibling',s=>s.querySelector('g[clip-path]').after(s.querySelector('g[clip-path] path').cloneNode())],
+   ['unclipped vertical stroke',s=>s.querySelector('g[clip-path]').insertAdjacentHTML('afterend','<path d="M30 -700 V700" stroke="black"/>')],
+   ['unclipped horizontal stroke',s=>s.querySelector('g[clip-path]').insertAdjacentHTML('afterend','<path d="M-600 20 H600" stroke="black"/>')],
+   ['shifted plot viewport',s=>s.style.transform='translateY(-220px)'],
+   ['clip crosses edge',s=>s.querySelector('clipPath path').setAttribute('d','M0 -512 L190 -512 L190 510 L0 510 Z')],
+   ['shifted clip path',s=>s.querySelector('clipPath path').setAttribute('transform','translate(0 180)')],
+   ['object bounding box units',s=>s.querySelector('clipPath').setAttribute('clipPathUnits','objectBoundingBox')],
+   ['parent filter',s=>s.querySelector('g').style.filter='blur(8px)'],
+   ['ambiguous definition',s=>s.querySelector('defs').appendChild(s.querySelector('clipPath').cloneNode(true))],
+   ['unrelated SVG',s=>s.closest('.block-language-tikz').className='ordinary'],
+   ['MathJax wrapper',s=>s.closest('.block-language-tikz').classList.add('MathJax')]
+ ])check('plot guard rejects '+name,()=>{
+   const r=plot();
+   try {mutate(r.querySelector('svg'));blocked(r);} finally {r.remove();}
+ });
+ check('conflicting source and page clip definitions fail closed',()=>{
+   const source=plot(),r=plot();
+   try {source.querySelector('clipPath path').setAttribute('d','M0 0 L140 -520 L140 520 Z');blocked(r);}
+   finally {r.remove();source.remove();}
+ });
+ for(const [name,html] of [
+   ['image','<img style="display:block;width:85px;height:1400px!important">'],
+   ['TikZ viewport','<div class="block-language-tikz"><svg width="40" height="1360" style="height:1360px!important"><rect width="40" height="1360"/></svg></div>'],
+   ['MathJax','<mjx-container jax="CHTML" style="display:block;height:1330px"><mjx-math>x</mjx-math></mjx-container>'],
+   ['indivisible container','<div style="display:block;height:1400px;break-inside:avoid">A</div>']
+ ])check('real oversized '+name+' remains blocked',()=>{
+   const r=root(html);try {blocked(r);} finally {r.remove();}
+ });
  document.body.innerHTML='<pre id="mwb-test-results"></pre>';document.getElementById('mwb-test-results').textContent=JSON.stringify(out);
 }
 const chrome=[process.env.CHROME_PATH,'/usr/bin/chromium','/usr/bin/google-chrome','/usr/bin/google-chrome-stable','/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',process.env.PROGRAMFILES&&path.join(process.env.PROGRAMFILES,'Google/Chrome/Application/chrome.exe'),process.env['PROGRAMFILES(X86)']&&path.join(process.env['PROGRAMFILES(X86)'],'Google/Chrome/Application/chrome.exe'),process.env.LOCALAPPDATA&&path.join(process.env.LOCALAPPDATA,'Google/Chrome/Application/chrome.exe')].find(x=>x&&fs.existsSync(x));

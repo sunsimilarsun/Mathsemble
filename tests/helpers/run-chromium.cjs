@@ -1,7 +1,7 @@
 'use strict';
 const fs=require('node:fs');
 const {spawn}=require('node:child_process');
-async function runChromeDocument(executable, input, profile, {url} = {}){
+async function runChromeDocument(executable, input, profile, {url,suiteTimeoutMs=25000} = {}){
  const proc=spawn(executable,['--headless','--no-sandbox','--disable-dev-shm-usage',
   '--disable-background-networking','--disable-extensions','--disable-component-update',
   '--disable-features=Translate,MediaRouter,OptimizationHints','--no-first-run','--no-default-browser-check',
@@ -37,7 +37,7 @@ async function runChromeDocument(executable, input, profile, {url} = {}){
   // fixtures keep their about:blank behavior; a served fixture can opt into navigation.
   if(url) await send('Page.navigate',{url},sessionId);
   else await send('Page.setDocumentContent',{frameId:frameTree.frame.id,html:fs.readFileSync(input,'utf8')},sessionId);
-  const deadline=Date.now()+25000;
+  const deadline=Date.now()+suiteTimeoutMs;
   while(Date.now()<deadline){
    const response=await send('Runtime.evaluate',{expression:"document.getElementById('mwb-test-results')?.textContent",returnByValue:true},sessionId);
    if(response.result?.value)return JSON.parse(response.result.value);

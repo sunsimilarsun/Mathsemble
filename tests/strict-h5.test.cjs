@@ -42,7 +42,7 @@ test('strict H5: fenced and indented code, quotes, comments, HTML and math do no
  const invalid=['```md\n##### 例1\n```','~~~~\n##### 例1\n~~~~','    ##### 例1','> ##### 例1','> [!note]\n> ##### 例1','<!--\n##### 例1\n-->','<pre>\n##### 例1\n</pre>','<div>\n##### 例1\n</div>','$$\n##### 例1\n$$','\\[\n##### 例1\n\\]','---\nname: t\n##### 例1\n---'];
  for(const text of invalid){const p=a.mwbHandoutQuestionPlan(text+'\n\n##### 题2\n真实题干');assert.equal(p.groups.length,1,text);assert.equal(p.groups[0].title,'题2');}
 });
-test('strict H5: H1-H5 and setext close a block, H5 starts the next, and empty bodies are errors',()=>{
+test('strict H5: only H5 with a body protects a block; empty authored headings remain visible',()=>{
  for(let depth=1;depth<=5;depth++){
   const p=a.mwbHandoutQuestionPlan('##### 例1\n题干\n\n'+'#'.repeat(depth)+' 总结\n正文');
   assert.equal(p.groups[0].end,3);
@@ -50,11 +50,20 @@ test('strict H5: H1-H5 and setext close a block, H5 starts the next, and empty b
   if(depth===5)assert.equal(p.groups[1].title,'总结');
  }
  assert.equal(a.mwbHandoutQuestionPlan('##### 例1\n题干\n\n总结\n====\n说明').groups[0].end,3);
- assert.equal(a.mwbHandoutQuestionPlan('##### 例1\n\n##### 例2\n题干').errors.length,1);
- assert.equal(a.mwbHandoutQuestionPlan('##### 例1\n<!--\n备注\n-->').errors.length,1);
+ const adjacent=a.mwbHandoutQuestionPlan('##### 例1\n\n##### 例2\n题干');
+ assert.equal(adjacent.groups.length,1);
+ assert.equal(adjacent.groups[0].ordinal,null);
+ assert.equal(adjacent.groups[0].leaderToken,adjacent.headings[0].token);
+ assert.equal(adjacent.errors.length,0);
+ const comment=a.mwbHandoutQuestionPlan('##### 例1\n<!--\n备注\n-->');
+ assert.equal(comment.groups.length,0);
+ assert.equal(comment.errors.length,0);
+ assert.match(comment.markdown,/ 例1\n<!--/);
  const untitled=a.mwbHandoutQuestionPlan('#####\n正文');
  assert.equal(untitled.groups.length,1);assert.equal(untitled.errors.length,0);
- assert.equal(untitled.warnings[0].code,'empty-block-title');
+ assert.equal(untitled.warnings.length,0);
+ const broken=a.mwbHandoutQuestionPlan('##### <span class="mwb-auto-question-number">1.</span>\n\n');
+ assert.equal(broken.errors[0].code,'empty-block','generated blank question must not escape diagnostics');
 });
 test('strict H5: multiline metadata paragraphs are not Obsidian Setext headings in any edition',()=>{
  const fixture=setextSources.find(f=>f.name==='six-multiline-metadata-blocks');
@@ -106,6 +115,31 @@ test('strict H5: legacy labels/orphan answers warn; repeated labels have distinc
  assert.equal(a.mwbQuestionHeadingEdit('```\n例1\n```',2),null);
  assert.equal(a.mwbQuestionHeadingEdit('> 例1',1),null);
 });
+test('strict H5: a quoted card inside a Callout has a parent while a bare nested answer still warns',()=>{
+ const quoted='> ##### 两数相乘\n>\n> 题干\n>\n> > [!answer]- 答案\n> > SECRET';
+ const nested='> [!note] 引用示例\n>\n'+quoted;
+ const inNote=a.mwbHandoutQuestionPlan(nested);
+ assert.equal(inNote.groups.length,0);
+ assert.equal(inNote.warnings.length,0);
+ assert.doesNotMatch(a.handoutPlan(inNote.markdown,'student').markdown,/SECRET/);
+ assert.match(a.handoutPlan(inNote.markdown,'teacher').markdown,/SECRET/);
+ const bare=a.mwbHandoutQuestionPlan(quoted);
+ assert.deepEqual(Array.from(bare.warnings,w=>w.code),['orphan-answer']);
+});
+test('embedded exam ordinals bound their answers without renumbering the handout',()=>{
+ const text=['##### <span class="mwb-auto-question-number">1.</span>','LECTURE','# 练习',
+  ' ## 解答题',' ###### <span class="mwb-question-set-number">8.</span>','P43-STEM-A',
+  ' ###### 第（1）问',' > [!answer]- 解',' > P43-SECRET-A',
+  ' ###### <span class="mwb-question-set-number">9.</span>','P43-STEM-B',
+  ' > [!answer]- 解',' > P43-SECRET-B','##### <span class="mwb-auto-question-number">2.</span>','NEXT'].join('\n');
+ const p=a.mwbHandoutQuestionPlan(text);
+ assert.deepEqual(Array.from(p.groups,g=>[g.ordinal,g.localOrdinal,g.answerCount]),[[1,null,0],[null,8,1],[null,9,1],[2,null,0]]);
+ assert.equal(p.warnings.length,0);
+ assert.match(p.markdown,/^ ###### <span data-mwb-heading-token=.*mwb-question-set-number/m);
+ assert.doesNotMatch(a.handoutPlan(p.markdown,'student').markdown,/P43-SECRET/);
+ assert.match(a.handoutPlan(p.markdown,'teacher').markdown,/P43-SECRET-A/);
+ assert.match(a.handoutPlan(p.markdown,'teacher').markdown,/P43-SECRET-B/);
+});
 test('strict H5: source markers preserve H1 edition projection and teacher-only choices',()=>{
  const src='# 标题（教师版）\n\n##### 例1\n题干\n\n> [!answer]- 解\n> SECRET\n\n> [!solution]- 思路\n> SECRET2';
  const p=a.mwbHandoutQuestionPlan(src);
@@ -138,12 +172,12 @@ async function browserCases(fixtures,math,setextSources){
  const question=(id,parts)=>`<section class="mwb-handout-question" data-mwb-question-id="${id}" data-mwb-question-label="${id}"><div class="mwb-exam-question-content">${parts.join('')}</div></section>`;
  const space=(heights)=>{const px=heights.map(h=>h*96/25.4);return `<div class="mwb-answer-space" data-mwb-space-px="${px.reduce((a,b)=>a+b,0)}">`+px.map((v,i)=>`<div class="mwb-answer-space-chunk" data-key="b${i}" style="height:${v}px"></div>`).join('')+'</div>';};
  let host;
- const layout=(html,preview=false)=>{
+ const layout=(html,preview=false,placeStudentFirst=false)=>{
   host?.remove();host=document.createElement('div');host.className=preview?'mwb-modal':'';document.body.appendChild(host);
   const root=document.createElement('main');root.className='mwb-typography mwb-print-document mwb-export-doc'+(preview?' mwb-preview-pages':'');root.setAttribute('data-mwb-question-policy','strict-h5');root.innerHTML=html;host.appendChild(root);
   const origNodes=[...root.querySelectorAll('[data-key]')];
   const orig=origNodes.map(n=>n.dataset.key);
-  const report=a.paginate(root,false,preview),pages=[...root.querySelectorAll('.mwb-paper-body')];
+  const report=a.paginate(root,false,preview,false,placeStudentFirst),pages=[...root.querySelectorAll('.mwb-paper-body')];
   ok(JSON.stringify(pages.flatMap(p=>[...p.querySelectorAll('[data-key]')].map(e=>e.dataset.key)))===JSON.stringify(orig),'original contents lost/reordered');
   ok(origNodes.every(n=>root.contains(n)),'rendered nodes recreated or lost');
   return {root,report,pages,pageOf:k=>pages.findIndex(p=>[...p.querySelectorAll('[data-key]')].some(n=>n.dataset.key===k))};
@@ -237,6 +271,68 @@ async function browserCases(fixtures,math,setextSources){
   const first=layout(html).report.strictQuestionPages,second=layout(html,true).report.strictQuestionPages;
   ok(JSON.stringify(first)===JSON.stringify(second),'preview/print difference');
  });
+ // Compare the complete audit and actual page contents. Count temporary sheets
+ // separately so accidentally ignoring argument five cannot pass by parity.
+ const pairedStudentPreview=html=>{
+  const run=enabled=>{
+   const observer=new MutationObserver(()=>{});
+   observer.observe(document.body,{childList:true,subtree:true});
+   try{
+    const r=layout(html,true,enabled);
+    const added=observer.takeRecords().flatMap(x=>[...x.addedNodes]).filter(n=>n.matches?.('.mwb-paper')).length;
+    const contents=r.pages.map(page=>[...page.querySelectorAll('[data-key]')].map(n=>n.dataset.key));
+    ok(r.pages.length===r.report.pages&&contents.every(keys=>keys.length),'empty or unreported sheet');
+    return {...r,added,contents};
+   }finally{observer.disconnect();}
+  };
+  const b=run(false),c=run(true);
+  ok(JSON.stringify(b.report)===JSON.stringify(c.report),'B/C pagination audits differ: '+JSON.stringify([b.report,c.report]));
+  ok(JSON.stringify(b.contents)===JSON.stringify(c.contents),'B/C per-page content differs');
+  return {b,c};
+ };
+ await check('student B/C: current sheet fits numbered question and writing space without a fresh probe',()=>{
+  const stem=p('s',30).replace('>s<','><span class="mwb-question-index">1.</span>s<');
+  const q=question('Q1',[stem,space([15,20])]).replace('<section ','<section data-mwb-counted="true" ');
+  const {b,c}=pairedStudentPreview(p('prev',90)+q);
+  const r=c.report;
+  ok(c.added<b.added&&c.added===1,'fresh probe still performed');
+  ok(r.pages===1&&r.blocks===2&&r.handoutGroups===1&&r.intactHandoutGroups===1&&r.splitQuestions===0,'whole unit miscounted');
+  ok(r.strictQuestionPages[0].short&&r.answerSpaceChunks===2&&r.answerSpaceDeltaPx===0,'writing-space audit changed');
+  ok(c.root.querySelectorAll('[data-mwb-question-id="Q1"] .mwb-question-index').length===1,'number lost or duplicated');
+ });
+ await check('student B/C: heading and brief instruction move with the first question',()=>{
+  const {b,c}=pairedStudentPreview(p('prev',195)+title+intro+question('Q1',[p('s',40),space([32])]));
+  ok(c.added<b.added&&['title','intro','s','b0'].every(k=>c.pageOf(k)===1),'leaders separated or probed twice');
+  ok(c.report.pages===2&&c.report.blocks===3&&c.report.intactHandoutGroups===1,'leader unit counted incorrectly');
+ });
+ await check('student B/C: rollback before splitting a long question keeps all writing chunks',()=>{
+  const {c}=pairedStudentPreview(p('prev',15)+question('Q1',[p('s',20),space(Array(18).fill(20))]));
+  const r=c.report,q=r.strictQuestionPages[0];
+  ok(r.pages===3&&!q.short&&q.startPage===2&&q.endPage===3&&c.pageOf('b17')===2,'long question page drift');
+  ok(r.splitQuestions===1&&r.intactHandoutGroups===0&&r.answerSpaceChunks===18&&r.answerSpaceDeltaPx===0,'failed probe counted');
+ });
+ await check('student B/C: rollback restores the previous page for a tall heading alone',()=>{
+  const tall='<h2 data-key="tall" style="height:205mm!important;margin:0">检测</h2>';
+  const {c}=pairedStudentPreview(p('prev',15)+tall+question('Q1',[p('s',45),space([35])]));
+  ok(c.pageOf('tall')===0&&c.pageOf('s')===1&&c.pageOf('b0')===1,'heading or question misplaced');
+  ok(c.report.pages===2&&c.report.blocks===3&&c.report.strictQuestionPages[0].short&&c.report.splitQuestions===0,'short question misclassified');
+ });
+ await check('student B/C: pending and in-question explicit breaks each advance once',()=>{
+  const br='<div class="mwb-page-break" data-mwb-page-break="true"></div>';
+  const {c}=pairedStudentPreview(p('prev',15)+br+question('Q1',[p('s',20)])+question('Q2',[p('a',20),br,p('b',20)]));
+  const [one,two]=c.report.strictQuestionPages;
+  ok(c.pageOf('s')===1&&c.pageOf('a')===1&&c.pageOf('b')===2&&c.report.forcedPageBreaks===2,'manual break lost or repeated');
+  ok(one.short&&!one.forced&&two.forced&&!two.short&&c.report.splitQuestions===1,'forced audit incorrect');
+ });
+ await check('student B/C: wide atomic block rejected on both paths with its diagnostic target',()=>{
+  const wide='<div data-key="wide" data-mwb-diagnostic-id="wide-1" style="min-width:300mm!important;height:10mm">wide</div>';
+  for(const enabled of [false,true]){
+   let error;
+   try{layout(p('prev',15)+question('Q1',[wide]),true,enabled);}catch(e){error=e;}
+   ok(error?.message.startsWith('存在超过 A4 可打印区域的不可拆分内容')&&error.mwbDiagnosticTarget==='wide-1',
+    'expected overflow refusal, placeStudentFirst='+enabled+' got '+error?.message);
+  }
+ });
  // Controlled heading renderer checks mapping logic; full CommonMark fixtures below
  // additionally exercise code/list/root boundaries and reference scope.
  const source='##### 例1\n题干\n\n###### （1）小问\n\n> [!answer]- 解\n> a\n\n（2）题干\n\n> [!answer]- 解\n> b\n\n##### 方法总结\n普通正文\n\n##### 变式1\n题干';
@@ -296,6 +392,29 @@ async function browserCases(fixtures,math,setextSources){
   ok(groups[0].firstElementChild.matches('p')&&groups[0].firstElementChild.textContent==='1. First stem'&&groups[0].querySelector('em'),'number should be inline with existing stem');
   ok(groups[1].firstElementChild.textContent==='2.'&&groups[1].children[1].matches('table'),'display-only stem lost its number or structure');
   ok(!root.querySelector('h5,.mwb-auto-question-number'),'internal number heading left behind');
+ });
+ await check('hidden automatic number emits no paragraph, whitespace, tooltip or exported number for a display-only prompt',async()=>{
+  const plan=a.mwbHandoutQuestionPlan('##### <span class="mwb-auto-question-number">1.</span>\n\n| x |\n| --- |\n| 1 |');
+  const root=document.createElement('div');
+  root.innerHTML='<h5><span data-mwb-heading-token="'+plan.headings[0].token+'"></span> '+plan.headings[0].title+
+    '</h5><table><tbody><tr><td>只有表格</td></tr></tbody></table>';
+  a.mwbApplyHandoutQuestions(root,plan,'不应导出.md',false,{showQuestionNumbers:false});
+  ok(root.querySelector('.mwb-exam-question-content').firstElementChild.matches('table'),'unexpected leading block');
+  ok(!root.querySelector('p,h5,.mwb-question-index,.mwb-number-only,.mwb-auto-question-number'),'unexpected visible ordinal');
+  const html=await a.exportHtml(root,'表格','',document);
+  ok(html.includes('data-mwb-show-question-numbers="false"'),'lost hidden-number mode');
+  ok(!html.includes('不应导出.md')&&!html.includes('mwb-auto-question-number')&&!html.includes('mwb-question-index'),'preview metadata leaked');
+ });
+ await check('hiding automatic numbers removes complete local ordinal headings but preserves grouped questions',()=>{
+  const plan=a.mwbHandoutQuestionPlan('## 过关练\n\n###### <span class="mwb-question-set-number">1.</span>\n\n题干不移除');
+  for (const enabled of [true,false]) {
+   const root=document.createElement('div');
+   root.innerHTML='<h2><span data-mwb-heading-token="'+plan.headings[0].token+'"></span> 过关练</h2>' +
+     '<h6><span data-mwb-heading-token="'+plan.headings[1].token+'"></span> <span class="mwb-question-set-number">1.</span></h6><p>题干不移除</p>';
+   a.mwbApplyHandoutQuestions(root,plan,'',false,{showQuestionNumbers:enabled});
+   ok(Boolean(root.querySelector('h6,.mwb-question-set-number'))===enabled,'local heading did not follow display setting');
+   ok(root.querySelector('p')?.textContent==='题干不移除','grouped prompt was removed');
+  }
  });
  await check('unexpected or reordered headings abort rather than guessing',()=>{
   for(const reverse of [false,true]){

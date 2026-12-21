@@ -1,7 +1,7 @@
 'use strict';
 
 const quotePattern = /^(?: {0,3}>[ \t]?)*[ \t]*/;
-const embedPattern = /^((?: {0,3}>[ \t]?)* {0,3})!\[\[([^\[\]#|\r\n]+)\]\][ \t]*$/;
+const embedPattern = /^((?: {0,3}>[ \t]?)* {0,3})(!!?)\[\[([^\[\]#|\r\n]+)\]\][ \t]*$/;
 const indentPattern = /^(?: {0,3}>[ \t]?)*(?: {4}|\t)/;
 
 function validTarget(target) {
@@ -104,14 +104,15 @@ function documentLines(text) {
 
 function embedAt(doc,line) {
   const match=embedPattern.exec(doc.lines[line]);
-  if (!match || !validTarget(match[2]) || doc.containing(doc.starts[line]+match[1].length)) return null;
-  const target=match[2].trim();
-  const from=doc.starts[line]+match[1].length+3+match[2].indexOf(target);
+  if (!match || !validTarget(match[3]) || doc.containing(doc.starts[line]+match[1].length)) return null;
+  const target=match[3].trim();
+  const from=doc.starts[line]+match[1].length+match[2].length+2+match[3].indexOf(target);
   return {line,target,from,to:from+target.length};
 }
-function listEmbeds(text) {
+function listEmbeds(text,{numberedOnly=false}={}) {
   const doc=documentLines(text), result=[];
   for (let line=0;line<doc.lines.length;line++) {
+    if (numberedOnly && !/^ {0,3}!!\[\[/.test(doc.lines[line])) continue;
     const embed=embedAt(doc,line);
     if (embed) result.push(embed);
   }
@@ -145,12 +146,23 @@ function quoteBreak(left='',right='') {
 function blankRow(row) {
   return typeof row==='string' && quotePattern.exec(row)[0]===row;
 }
-function insertEmbed(text,line,newTarget,after=true,prefixLine=line) {
+function inlineEmbedTarget(target,mode) {
+  if (mode == null) return linkTarget(target);
+  if (!['card','question','question-set'].includes(mode)) throw Error('不支持的嵌入用途。');
+  const parts=typeof target==='string' && target.split('#');
+  if (!parts || parts.length>2 || !validTarget(parts[0]) ||
+      (parts.length===2 && (!parts[1].trim() || /[\u0000-\u001f\u007f\[\]#|\\]/.test(parts[1]))))
+    throw Error('请选择可准确定位的 Markdown 笔记或标题。');
+  return parts.join('#').trim();
+}
+function insertEmbed(text,line,newTarget,after=true,prefixLine=line,mode=null) {
   const doc=documentLines(text);
   doc.checkLine(line);
   doc.checkLine(prefixLine);
   const prefix=quotePattern.exec(doc.lines[prefixLine])[0];
-  const embed=prefix+'![['+linkTarget(newTarget)+']]';
+  if (mode==='question' && prefix.includes('>'))
+    throw Error('请在正文顶层插入要编号的题目；仅用于引用时请选择「插入卡片」。');
+  const embed=prefix+(mode==='question'?'!![[':'![[')+inlineEmbedTarget(newTarget,mode)+']]';
   let row=doc.lines[line], fillBlank=row===prefix;
   if (indentPattern.test(row) || indentPattern.test(prefix))
     throw Error('请在缩进代码以外的正文或引用行插入题卡。');
@@ -175,6 +187,22 @@ function insertEmbed(text,line,newTarget,after=true,prefixLine=line) {
   const at=after ? start+row.length : start;
   const inserted=leading+embed+trailing;
   return {from:at,to:at,insert:after ? '\n'+inserted : inserted+'\n'};
+}
+function insertManualQuestion(text,line) {
+  const doc=documentLines(text);
+  doc.checkLine(line);
+  const row=doc.lines[line], pos=doc.starts[line];
+  if (quotePattern.exec(row)[0]?.includes('>') || indentPattern.test(row) ||
+      /^ {0,3}(?:#{1,6}(?:[ \t]|$)|!+\[|[-+*]\s|\d+[.)]\s)/.test(row) || doc.containing(pos))
+    throw Error('请选择正文题干或正文空行；不要在标题、已嵌入题、引用或受保护内容中重复标记。');
+  doc.checkBoundary(line);
+  if (!row.trim()) {
+    if (doc.containing(pos+row.length)) throw Error('请选择正文空行。');
+    return {from:pos,to:pos+row.length,insert:'!![]\n\n'};
+  }
+  // Put the marker above a full source line to avoid splitting mathematical
+  // syntax or introducing a new prompt paragraph into pasted prose.
+  return {from:pos,to:pos,insert:'!![]\n\n'};
 }
 function moveLines(text,startLine,endLine,targetLine,after=false) {
   const doc=documentLines(text), {lines,starts}=doc;
@@ -206,4 +234,4 @@ function moveLines(text,startLine,endLine,targetLine,after=false) {
   return {from:starts[first],to:starts[last]+lines[last].length,insert:ordered.join('\n')};
 }
 
-module.exports={listEmbeds,listHeadings,replaceEmbed,insertEmbed,moveLines};
+module.exports={listEmbeds,listHeadings,replaceEmbed,insertEmbed,insertManualQuestion,moveLines};

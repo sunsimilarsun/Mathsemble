@@ -564,6 +564,17 @@ function withEmbeddedCardTitles(markdown, cards, show = true) {
     if (card.titleError) throw new Error('题卡题名无法显示：' + card.path + '：' + card.titleError);
     if (!card.title) continue;
     const index = card.line - 1;
+    if (card.standaloneReference) {
+      if (lines[index] !== '') throw new Error('参考卡片题名位置不一致：' + card.path);
+      lines[index] = '###### ' + card.title;
+      continue;
+    }
+    if (card.quoted) {
+      if (!/^(?: {0,3}>[ \t]?)+$/.test(lines[index] || ''))
+        throw new Error('引用内题名位置不一致：' + card.path);
+      lines[index] += ' ##### ' + card.title;
+      continue;
+    }
     if (!/^#####[ \t]+.*<span class="mwb-auto-question-number">[1-9]\d*\.<\/span>[ \t]*$/.test(lines[index] || ''))
       throw new Error('题卡题名与讲义题号位置不一致：' + card.path);
     lines[index] += ' ' + card.title;
@@ -578,7 +589,7 @@ async function questionEmbed(path, config) {
   const target = wiki ? path : relativePath(path, config.outputPath);
   const resolved = await config.resolveLink(target, config.outputPath);
   if (resolved?.path !== path) throw new Error('无法从讲义准确引用题卡：' + path + '；请核对路径，或保存展开副本');
-  return wiki ? '![[' + path + ']]' : '![](' + encodePath(target) + ')';
+  return wiki ? '!![[' + path + ']]' : '!![](' + encodePath(target) + ')';
 }
 
 async function compileMarkdown(plan, resolved, options = {}) {
@@ -630,7 +641,12 @@ async function compileMarkdown(plan, resolved, options = {}) {
       } else {
         const score=Object.hasOwn(entry,'score')?fragments.validateScore(entry.score):projected?.score;
         if(projected?.score!=null&&score!==projected.score)throw new Error('整题分值与小问分值合计不一致');
-        blocks.push(numberedQuestionHeading(questionNumber) + '\n\n' + body);
+        // Only the transient A4/presentation projection needs a numbered
+        // heading. Saved questions (including selected parts in a reference
+        // handout) must be renumberable after the author moves them.
+        const heading = config.questionFormat === 'expanded' || config.questionFormat === 'reference'
+          ? '!![]' : numberedQuestionHeading(questionNumber);
+        blocks.push(heading + '\n\n' + body);
       }
     }
     const fragmentReference=projected?Object.freeze({...projected.reference,

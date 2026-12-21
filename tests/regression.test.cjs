@@ -462,11 +462,15 @@ test('opening a saved PDF checks vault file identity and uses system default vie
   assert.equal(opened.length,1,'invalid files must never invoke the OS opener');
 });
 test('A4 preview maintains source geometry and PDF export path independently',()=>{
-  assert.match(js,/const \{ pdfBufferFromHtml, paginatePreviewDocument \} =/);
-  assert.match(js,/function paginatePrintDocument\(root, allowPartialMath = false, preview = false, allowOverflowOmission = false\)/);
+  assert.match(js,/const \{ pdfBufferFromHtml, paginatePreviewDocument, mwbJointPdfPair \} =/);
+  assert.match(js,/function paginatePrintDocument\(root, allowPartialMath = false, preview = false, allowOverflowOmission = false, placeStudentFirst = false, teacherCurrent = null\)/);
   assert.match(js,/if \(!preview\) doc\.head\.appendChild\(paper\);/);
   assert.match(js,/const view = this\.rendered\.cloneNode\(true\);/);
-  assert.match(js,/paginatePreviewDocument\(view, false, true, !!this\.overflowOmissionEnabled\)/);
+  assert.match(js,/paginatePreviewDocument\(view, false, true, !!this\.overflowOmissionEnabled,\s*this\.documentMode && this\.mode === 'student', teacherCurrent \|\| null\)/);
+  assert.match(js,/placeStudentFirst && reuse && !allowOverflowOmission && !forcedPagePending &&\s*question\.classList\.contains\('mwb-handout-question'\) && placeStudentUnit\(question, heading\)/);
+  assert.match(js,/const jointBatch = !preview && typeof teacherCurrent === 'function'/);
+  assert.match(js,/const batchMeasure = \(preview \|\| jointBatch\) && !placeStudentFirst && typeof teacherCurrent === 'function' &&\s*strictPolicy && layout === 'default' && !allowOverflowOmission && !allowPartialMath/);
+  assert.match(js,/const reuse = \(preview \|\| jointBatch\) && layout === 'default' && !forced/);
   assert.match(js,/this\.page\.classList\.add\('mwb-preview-source'\)/);
   assert.match(js,/this\.page\.classList\.remove\('mwb-preview-source'\)/);
   assert.match(js,/return await exportHtml\(this\.rendered, title, typographyCss, this\.rendered\.ownerDocument \|\| document/);
@@ -476,4 +480,41 @@ test('A4 preview maintains source geometry and PDF export path independently',()
   assert.match(css,/\.mwb-modal \.mwb-preview-pages \.mwb-paper \{/);
   assert.match(css,/\.mwb-modal \.mwb-preview-pages \.mwb-paper-footer \{/);
   assert.match(css,/\.mwb-modal \.mwb-page\.mwb-preview-source \{/);
+});
+
+test('A4 teacher preview supplies a generation-bound predicate only to an inert preparing worker',()=>{
+  const start=js.indexOf('  showPaginatedPreview() {');
+  const end=js.indexOf('\n  }',start)+4;
+  assert.ok(start>0 && end>start,'missing compiled A4 entry');
+  function invoke(overrides){
+    const view={classList:{add(){}},remove(){}};
+    const page={classList:{add(){}},after(){},setAttribute(){}};
+    const worker={preparingEdition:true,documentMode:true,mode:'teacher',layout:'default',
+      modalEl:{inert:true},renderController:new AbortController(),renderWarnings:[],generation:3,sourceRevision:7,
+      clearPaginatedPreview(){},updateQuestionBounds(){},rendered:{cloneNode(){return view;}},page,...overrides};
+    let current;
+    const method=vm.runInNewContext('({'+js.slice(start,end)+'}).showPaginatedPreview',{
+      expandPrintCallouts(){},
+      paginatePreviewDocument(node,partial,preview,omit,student,check){
+        assert.equal(node,view);
+        assert.deepEqual([partial,preview,omit,student],[false,true,false,worker.documentMode && worker.mode==='student']);
+        current=check;
+        return {pages:1};
+      }
+    });
+    assert.equal(method.call(worker).pages,1);
+    return {worker,current};
+  }
+  for(const options of [{preparingEdition:false},{documentMode:false},{mode:'student'},{mode:'document'},
+    {modalEl:{inert:false}},{renderController:null}])assert.equal(invoke(options).current,null);
+  for(const invalidate of [
+    w=>{w.generation++;},w=>{w.sourceRevision++;},w=>{w.renderController=new AbortController();},
+    w=>w.renderController.abort(),w=>{w.closed=true;},w=>{w.sourceDirty=true;},
+    w=>{w.mode='student';},w=>{w.renderWarnings=['late resource'];}
+  ]){
+    const {worker,current}=invoke({});
+    assert.equal(current(),true);
+    invalidate(worker);
+    assert.equal(current(),false,'a stale or unready teacher worker reused geometry');
+  }
 });

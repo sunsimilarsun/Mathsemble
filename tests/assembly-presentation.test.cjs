@@ -80,7 +80,9 @@ async function browserCases(moduleSource,css) {
     const f=make({withNumber:true});try{
       await f.modal.open();ok(!f.modal.contentEl.textContent.includes('PRIVATE'),'initial teacher content leaked');
       ok(!f.modal.contentEl.textContent.includes('甲')&&!f.modal.body.querySelector('h5')&&f.modal.body.querySelector('p')?.textContent.startsWith('1. A'),'question title or separate heading displayed');
+      f.modal.plugin.showQuestionNumbers=false;
       await f.modal.toggle();ok(f.modal.body.textContent.includes('PRIVATE_A')&&!f.modal.body.textContent.includes('PRIVATE_B'),'reveal affected other slide');
+      ok(!f.modal.body.querySelector('h5')&&f.modal.body.querySelector('p')?.textContent.startsWith('A'),'disabled number retained in presentation');
       f.modal.body.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true}));await tick();
       ok(f.modal.position===1&&!f.modal.revealed&&!f.modal.body.textContent.includes('PRIVATE'),'navigation retained answers');
       await f.modal.move(-1);ok(!f.modal.revealed&&!f.modal.body.textContent.includes('PRIVATE'),'return retained answers');

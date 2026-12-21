@@ -1,3 +1,4 @@
+import {synchronizeReading} from './reading-modules.mjs';
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -19,6 +20,7 @@ if (manifest.isDesktopOnly !== true) throw new Error('Node/Electron requires des
 if (!manifest.description.endsWith('.') || manifest.description.length>250) throw new Error('Invalid manifest description');
 if (!read('main.js').equals(read('src/plugin.js'))) throw new Error('Build differs from source');
 const pluginSource = read('src/plugin.js').toString('utf8');
+if (synchronizeReading(pluginSource,root)!==pluginSource) throw new Error('Continuous reading modules are stale; run npm run build');
 const embeds = read('src/handout-embeds.cjs').toString('utf8').replace(/\r\n?/g,'\n');
 if (!pluginSource.includes('/* MWB_HANDOUT_EMBEDS_START */\nconst MWB_HANDOUT_EMBEDS = (() => { const module = {exports:{}};\n' +
     embeds + '\nreturn module.exports; })();\n/* MWB_HANDOUT_EMBEDS_END */'))

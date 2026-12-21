@@ -106,7 +106,7 @@ function assignQuestionSources(root, rows = []) {
   return byId;
 }
 
-async function paginateOfflineHtml(markup, doc, sources, signal) {
+async function paginateOfflineHtml(markup, doc, sources, signal, title, { includeTitle, includeToc, showQuestionNumbers }) {
   const frame = doc.createElement('iframe');
   frame.setAttribute('sandbox', 'allow-same-origin');
   frame.setAttribute('aria-hidden', 'true');
@@ -133,6 +133,10 @@ async function paginateOfflineHtml(markup, doc, sources, signal) {
     signal?.throwIfAborted();
     let report;
     try {
+      paper.dataset.mwbIncludeTitle = String(includeTitle !== false);
+      paper.dataset.mwbIncludeToc = String(!!includeToc);
+      paper.dataset.mwbShowQuestionNumbers = String(showQuestionNumbers !== false);
+      if (includeTitle !== false) paper.dataset.mwbDocumentTitle = title;
       report = paginatePrintDocument(paper);
     } catch (error) {
       const path = sources.get(error?.mwbDiagnosticTarget);
@@ -148,7 +152,7 @@ async function paginateOfflineHtml(markup, doc, sources, signal) {
   }
 }
 
-export async function prepareA4({ app, file, assemblyPreview, planSettings, edition, layout,
+export async function prepareA4({ app, file, assemblyPreview, planSettings, edition, layout, embeddedCardDisplay, pageOptions = {},
   owner, document: doc = document, signal, onProgress }) {
   if (edition !== 'student' && edition !== 'teacher') throw new Error('未知的 A4 内容版本');
   const output = core.validateOutputSettings(planSettings.output);
@@ -157,7 +161,7 @@ export async function prepareA4({ app, file, assemblyPreview, planSettings, edit
   const { markdown, sourceMap, embeddedCards = [] } = assemblyPreview;
   const structure = mwbHandoutQuestionPlan(markdown);
   if (structure.errors.length) throw new Error(structure.errors.map(structureMessage).join('；'));
-  const { showTitle, metaSelections } = mwbEmbeddedCardPrintDisplay();
+  const { showTitle, metaSelections } = mwbEmbeddedCardPrintDisplay(embeddedCardDisplay);
   const damagedTitle = showTitle && embeddedCards.find(card => card.titleError);
   if (edition === 'student' && damagedTitle) throw new Error(`题卡题名无法排版（来源：${damagedTitle.path}）`);
   const withTitles = source => mwbAssemblyMarkdown.withEmbeddedCardTitles(source, embeddedCards, showTitle);
@@ -182,7 +186,8 @@ export async function prepareA4({ app, file, assemblyPreview, planSettings, edit
     await renderForPaper({ app, root, markdown: projected.markdown, path: file.path, owner: renderOwner, signal, onAsset: media.capture,
       onResources: () => {
         mwbApplyHandoutQuestions(root, structure, file.path, false, {
-          byLine: new Map(embeddedCards.map(card => [card.line, card])), showTitle, fields: metaSelections[edition]
+          byLine: new Map(embeddedCards.map(card => [card.line, card])), showTitle, fields: metaSelections[edition],
+          showQuestionNumbers:pageOptions.showQuestionNumbers !== false
         });
         sources = assignQuestionSources(root, sourceMap);
         onProgress?.('正在内联图片');
@@ -200,11 +205,11 @@ export async function prepareA4({ app, file, assemblyPreview, planSettings, edit
       css: typographyCss, sourceDocument: doc, signal, includeDiagnostics: true, onAsset: media.capture });
     signal?.throwIfAborted();
     onProgress?.('正在按 A4 纸张分页');
-    const result = await paginateOfflineHtml(isolatedMarkup, doc, sources, signal);
+    const result = await paginateOfflineHtml(isolatedMarkup, doc, sources, signal, file.basename, pageOptions);
     const warnings = structure.warnings.map(structureMessage);
     const relaxed = result.report.relaxedGroupBindings?.length;
     if (relaxed) warnings.push(`${relaxed} 处超长内容已按印刷版式续页`);
-    return { ...result, warnings, media, canSave: true };
+    return { ...result, pageOptions, warnings, media, canSave: true };
   } finally {
     workspace.remove();
     mwbReleaseRenderOwner(owner, renderOwner);

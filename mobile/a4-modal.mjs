@@ -56,11 +56,14 @@ async function saveNewOutput(vault, file, edition, format, content, check, onWri
 }
 
 export class MobileA4Modal extends Modal {
-  constructor(app, file, { assemblyPreview, planSettings, onReturnToAssembly, archiveOutput }) {
+  constructor(app, file, { assemblyPreview, planSettings, onReturnToAssembly, archiveOutput,
+    embeddedCardDisplay, showQuestionNumbers = true }) {
     super(app);
     this.file = file;
     this.preview = assemblyPreview;
     this.settings = planSettings;
+    this.embeddedCardDisplay = embeddedCardDisplay;
+    this.showQuestionNumbers = showQuestionNumbers;
     this.onReturnToAssembly = onReturnToAssembly;
     this.archiveOutput = archiveOutput;
     this.edition = 'student';
@@ -92,6 +95,16 @@ export class MobileA4Modal extends Modal {
       this.layout = this.layoutSelect.value;
       void this.renderEdition();
     });
+    const pageOption = (text, checked) => {
+      const label = controls.createEl('label');
+      const input = label.createEl('input', { type: 'checkbox', attr: { 'aria-label': text } });
+      input.checked = checked;
+      label.createSpan({ text });
+      input.addEventListener('change', () => void this.renderEdition());
+      return input;
+    };
+    this.titleInput = pageOption('显示文档标题', true);
+    this.tocInput = pageOption('生成目录', false);
     this.saveButton = controls.createEl('button', { text: '保存独立 HTML', cls: 'mod-cta' });
     this.saveButton.addEventListener('click', () => void this.save('html'));
     this.pdfButton = controls.createEl('button', {
@@ -106,7 +119,7 @@ export class MobileA4Modal extends Modal {
       const archiveLabel = controls.createEl('label', {
         attr: { title: '归档保留已捕获的媒体与原文，请按教师资料管理。' }
       });
-      this.archiveInput = archiveLabel.createEl('input', {type:'checkbox'});
+      this.archiveInput = archiveLabel.createEl('input', {type:'checkbox',attr:{'aria-label':'同时归档媒体与原文'}});
       archiveLabel.createSpan({text:'同时归档媒体与原文'});
     }
     const zoom = this.contentEl.createDiv({ cls: 'mwb-mobile-a4-controls' });
@@ -178,6 +191,7 @@ export class MobileA4Modal extends Modal {
     const disabled = this.closed || this.stale || !!this.saveJob || !!this.openingPdf;
     this.editionSelect.disabled = disabled;
     this.layoutSelect.disabled = disabled;
+    this.titleInput.disabled = this.tocInput.disabled = disabled;
     this.retryButton.disabled = disabled || !!this.renderJob;
     this.saveButton.disabled = disabled || !this.result?.html || this.result.canSave === false;
     this.pdfButton.disabled = this.saveButton.disabled;
@@ -204,6 +218,9 @@ export class MobileA4Modal extends Modal {
       this.preview.assertOrigin();
       const result = await prepareA4({
         app: this.app, file: this.file, assemblyPreview: this.preview, planSettings: this.settings,
+        embeddedCardDisplay:this.embeddedCardDisplay,
+        pageOptions: { includeTitle: this.titleInput.checked, includeToc: this.tocInput.checked,
+          showQuestionNumbers:this.showQuestionNumbers },
         edition: this.edition, layout: this.layout, owner, document: this.contentEl.ownerDocument, signal,
         onProgress: message => { if (!signal.aborted && !this.closed) this.status.textContent = message; }
       });
@@ -277,6 +294,14 @@ export class MobileA4Modal extends Modal {
     this.frame.style.transform = `scale(${scale})`;
   }
 
+  resumePreview() {
+    if (this.closed) return;
+    // A settings change during a save must not replace the page being written.
+    if (this.result?.pageOptions && this.result.pageOptions.showQuestionNumbers !== this.showQuestionNumbers)
+      void this.renderEdition();
+    else this.updateControls();
+  }
+
   async openPdf() {
     if (this.closed || this.stale || this.saveJob || this.openingPdf || !this.savedPdfPath) return;
     this.openingPdf = true;
@@ -288,7 +313,7 @@ export class MobileA4Modal extends Modal {
       if (!this.closed) this.status.textContent = `打开 PDF 未完成：${error.message || error}`;
     } finally {
       this.openingPdf = false;
-      if (!this.closed) this.updateControls();
+      this.resumePreview();
     }
   }
 
@@ -339,7 +364,8 @@ export class MobileA4Modal extends Modal {
       if (format === 'pdf') this.savedPdfPath = path;
       if (this.archiveOutput) {
         this.status.textContent = archive ? `已保存到 ${path}，正在归档媒体…` : `已保存到 ${path}，正在登记导出记录…`;
-        const saved = await this.archiveOutput({preview:this.preview,result,edition,layout,settings:this.settings,path,archive,signal,
+        const saved = await this.archiveOutput({preview:this.preview,result,edition,layout,
+          settings:{...this.settings,...result.pageOptions},path,archive,signal,
           format,content,...(format === 'pdf' ? {rasterDpi:pdfDpi} : {})});
         check();
         const lines = [`已保存到 ${path}`];
@@ -364,7 +390,7 @@ export class MobileA4Modal extends Modal {
     } finally {
       this.writing = false;
       this.saveJob = null;
-      if (!this.closed) this.updateControls();
+      this.resumePreview();
     }
   }
 }

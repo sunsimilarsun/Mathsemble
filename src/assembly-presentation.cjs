@@ -136,7 +136,8 @@ function createPresentationModal({Modal,Component,core,service,projectMarkdown,r
           if(number && /^\d+\.$/.test(number)){
             const parent=heading.parentElement;
             const headingRoot=parent!==staging && parent.childElementCount===1 ? parent : heading;
-            inlineQuestionNumber(headingRoot,number);
+            if(this.plugin.showQuestionNumbers===false)headingRoot.remove();
+            else inlineQuestionNumber(headingRoot,number);
           }
         }
         staging.style.removeProperty('visibility'); this.body.scrollTop=0;

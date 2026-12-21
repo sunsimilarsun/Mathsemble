@@ -1,5 +1,5 @@
 /** Runs in Chromium. The Obsidian adapter is simulated; all DOM, timers and IndexedDB are real. */
-export async function runCases(extraCases,manifest) {
+export async function runCases(extraCases,manifest,{onlyExtra=false}={}) {
   const code = await (await fetch('/main.js')).text();
   const results = [];
   HTMLElement.prototype.createEl = function(tag,{text,cls,attr,type}={}) {
@@ -77,11 +77,13 @@ export async function runCases(extraCases,manifest) {
   class ItemView extends Component {
     constructor(leaf) { super(); this.app=leaf.app; this.contentEl=document.createElement('div'); document.body.append(this.contentEl); }
   }
-  function createHost({android=true,path,reading=false,renderMarkdown,assemblySettings}={}) {
+  async function createHost({android=true,path,reading=false,renderMarkdown,assemblySettings,embeddedCardDisplay,showQuestionNumbers}={}) {
     const nodes = new Map(), watchers = new Set(), commands=new Map(), views=new Map(), reads=[];
     const encoder=new TextEncoder(), decoder=new TextDecoder('utf-8',{ignoreBOM:true});
     const byteCount=body=>typeof body==='string'?encoder.encode(body).byteLength:body.byteLength;
     let data={assemblySettings:assemblySettings ?? {questionRoots:['题库'],knowledgeRoots:[],recursive:true}}, activeLeaf;
+    if(showQuestionNumbers!==undefined)data.showQuestionNumbers=showQuestionNumbers;
+    if(embeddedCardDisplay!==undefined)data.embeddedCardDisplay=embeddedCardDisplay;
     const emit=(event,node) => { for(const ref of watchers) if(ref.event===event) ref.callback(node); };
     function folder(path) {
       if(nodes.has(path)) return nodes.get(path);
@@ -129,14 +131,20 @@ export async function runCases(extraCases,manifest) {
       registerView(type,create) {views.set(type,create);}
       addCommand(command) {commands.set(command.id,command);}
       addRibbonIcon() {}
+      addSettingTab(tab) {
+        this.settingTab=tab;
+        document.body.append(tab.containerEl);
+        this.register(()=>tab.containerEl.remove());
+      }
       registerEvent(ref) {this.register(()=>watchers.delete(ref));}
-      registerMarkdownPostProcessor(fn) {this.readingProcessor=fn;}
+      registerMarkdownPostProcessor(fn) { (this.processors??=[]).push(fn); }
       registerDomEvent(target,event,callback) {
         target.addEventListener(event,callback);this.register(()=>target.removeEventListener(event,callback));
       }
     }
     const required=[],notices=[];
     const api={Plugin,Platform:{isAndroidApp:android,isIosApp:!android,isMobileApp:true,isDesktopApp:false},Component,ItemView,Modal,SuggestModal,MarkdownView:class {},
+      PluginSettingTab:class {constructor(){this.containerEl=document.createElement('div');}},
       Notice:class {constructor(message){notices.push(message);}},parseYaml,
       MarkdownRenderer:{render:renderMarkdown || (async (app,md,node)=>{node.textContent=md;})}};
     const module={exports:{}};
@@ -144,7 +152,7 @@ export async function runCases(extraCases,manifest) {
       required.push(name); if(name!=='obsidian') throw Error('Unavailable module: '+name); return api;
     });
     const instance=new module.exports();
-    instance.onload();
+    await instance.onload();
     const addCard=(id,metadata={},body=id)=>file('题库/'+id+'.md','---\n'+JSON.stringify({id,question_type:'fill_blank',role:'训练',...metadata})+'\n---\n'+body);
     return {instance,commands,nodes,watchers,required,app,file,remove,addCard,reads,reader,notices,MarkdownView:api.MarkdownView,
       async open() { await commands.get('open-knowledge-assembly').callback(); return activeLeaf.view; },
@@ -153,12 +161,14 @@ export async function runCases(extraCases,manifest) {
   async function run(name,options,operation) {
     let host;
     try {
-      host=createHost(options);
+      host=await createHost(options);
       await operation(host); results.push({name});
     } catch(error) { results.push({name,error:String(error.stack||error)}); }
     finally { if(host) await host.close(); }
   }
   const button=(row,label)=>[...row.querySelectorAll('button')].find(x=>x.textContent===label);
+  const suite={run,ok,equal,rejects,until,button};
+  if (onlyExtra) { await extraCases(suite); return results; }
   const ids=(view)=>[...view.results.querySelectorAll('[data-source-path]')].map(x=>x.dataset.sourcePath);
   const juniorQuestions='数学教学/初中题库', seniorQuestions='数学教学/高中题库';
   const juniorKnowledge='数学教学/初中知识', seniorKnowledge='数学教学/高中知识';
@@ -290,13 +300,44 @@ export async function runCases(extraCases,manifest) {
     const {reader}=h, root=reader.containerEl.querySelector('.markdown-preview-view');
     const para=root.querySelector('.markdown-preview-sizer').appendChild(document.createElement('p'));
     para.textContent='示例内容';
-    h.instance.readingProcessor(para,{sourcePath:reader.file.path,getSectionInfo:()=>({text:para.textContent})});
+    for(const process of h.instance.processors)await process(para,{sourcePath:reader.file.path,getSectionInfo:()=>({text:para.textContent})});
     const toggle=reader.containerEl.querySelector('.mwb-reading-answer-toggle');
     ok(root.classList.contains('mwb-reading-view') && toggle.textContent==='显示答案','initial reading mode');
     toggle.click();ok(root.classList.contains('mwb-reading-show-answers'),'show action');
     reader.file={path:'题库/B.md'};reader.containerEl.dataset.mode='preview';
     await until(()=>!root.classList.contains('mwb-reading-show-answers'),'reset on note change');
     h.instance.unload();ok(!reader.containerEl.contains(toggle),'leaked reading button');
+  });
+  await run('Android numbers reading and live preview occurrences without editing source',{reading:true},async h=>{
+    const {reader,instance}=h;
+    const source='##### 【例3】\n!![[题库/A]]\n\n!![]\n\n手写题干';
+    const card=h.addCard('A');
+    reader.file=h.file('讲义/课堂.md',source);
+    h.app.metadataCache.getFileCache=file=>({frontmatter:file===card?{type:'题卡'}:{type:'讲义'}});
+    reader.getViewData=()=>reader.file.content;
+    const root=reader.containerEl.querySelector('.markdown-preview-sizer');
+    const embed='<span class="internal-embed" src="题库/A"><div class="markdown-embed-content"><div class="markdown-preview-sizer"><p>题卡题干</p></div></div></span>';
+    root.innerHTML='<h5>【例3】</h5><div class="el-p">'+embed+'</div><p>手写题干</p>';
+    for(const [node,row] of [[root.children[1],1],[root.children[2],5]]) {
+      const ctx={sourcePath:reader.file.path,getSectionInfo:()=>({text:source,lineStart:row,lineEnd:row})};
+      for(const process of instance.processors)await process(node,ctx);
+    }
+    const numbers=el=>[...el.querySelectorAll('.mwb-note-ordinal')].map(node=>node.textContent.trim());
+    await until(()=>numbers(root).length===2,'render reading numbers');
+    equal(numbers(root),['1.','2.'],'reading order');
+    equal(root.querySelector('h5').textContent,'【例3】','original H5');
+    const live=reader.containerEl.createDiv({cls:'markdown-source-view mod-cm6 is-live-preview'});
+    live.innerHTML=embed+'<div class="cm-line">手写题干</div>';
+    reader.getMode=()=>'source';
+    reader.editor={cm:{dom:live,posAtDOM:node=>node.matches('.cm-line')?5:1,
+      state:{doc:{toString:()=>source,lineAt:row=>({number:row+1})}}}};
+    const line=live.querySelector('.cm-line');
+    await until(()=>line.dataset.mwbManualNumber==='2.'&&numbers(live).length===1,'live preview numbers');
+    equal(numbers(live),['1.'],'live card');
+    instance.settingTab.display();
+    instance.settingTab.containerEl.querySelector('input').click();
+    await until(()=>!line.hasAttribute('data-mwb-manual-number')&&!numbers(live).length,'clear live numbers');
+    equal(reader.file.content,source,'no source changes');
   });
   await run('mobile view honors custom selection metadata and saves a desktop-compatible Markdown handout',{},async h=>{
     h.addCard('A',{family_id:'FAM-0101-01',related_family_ids:['FAM-0202-02'],roles:['例题','训练'],
@@ -337,7 +378,7 @@ export async function runCases(extraCases,manifest) {
     const service=h.instance.assemblyService, saved=await service.savePlan(view.plan);
     equal((await service.loadPlan(saved)).entries[0].sourceId,'A','saved identity');
     const markdown=await service.exportMarkdown(view.plan,view.index);
-    ok(h.nodes.get(markdown).content.includes('![[题库/A.md]]'),'reference handout');
+    ok(h.nodes.get(markdown).content.split('\n').includes('!![[题库/A.md]]'),'reference handout');
   });
   await run('v1–v4 plans preserve entries, v4 scores and explicit fragment selections across save/reopen',{},async h=>{
     h.addCard('A');const view=await h.open();view.add(view.index.items[0]);
@@ -483,6 +524,8 @@ export async function runCases(extraCases,manifest) {
     equal(view.plan.entries[0].score,4.5,'part score');
     const {markdown}=await service.compile(view.plan,view.index);
     ok(markdown.includes('共同条件')&&markdown.includes('ONE')&&!markdown.includes('TWO'),'selected source content');
+    const saved=h.nodes.get(await service.exportMarkdown(view.plan,view.index)).content;
+    ok(saved.includes('!![]')&&!saved.includes('mwb-auto-question-number'),'selected fragment should renumber on reopen');
     equal(item.content,original,'source bytes preserved');
   });
   await run('Android installed blueprints allow more than 10,000 source records with a matching Web Crypto digest',{},async h=>{
@@ -563,7 +606,7 @@ export async function runCases(extraCases,manifest) {
     const prepared=await service.compile(view.plan,view.index);
     ok(prepared.markdown.includes('KNOWN_STEM') && !prepared.markdown.includes('OTHER_STEM'),'recovered compilation');
     const saved=await service.exportMarkdown(view.plan,view.index);
-    ok(h.nodes.get(saved).content.includes('![[题库/A.md]]'),'recovered Markdown');
+    ok(h.nodes.get(saved).content.split('\n').includes('!![[题库/A.md]]'),'recovered Markdown');
   });
   await run('presentation clears private answers when advancing and closes on backgrounding',{},async h=>{
     h.addCard('A',{},'FIRST ?{PRIVATE_SENTINEL_A}。'); h.addCard('B',{},'SECOND ?{PRIVATE_SENTINEL_B}。');
@@ -598,7 +641,7 @@ export async function runCases(extraCases,manifest) {
     first.addCard('A'); const service=first.instance.assemblyService;
     ok(first.commands.has('clear-local-browse-index'),'clear command missing');
     const warm=await service.browseIndex();await service.flushBrowseStore();equal(warm.items.map(i=>i.id),['A'],'first vault');
-    const reopen=createHost({path:'/first/School'}),other=createHost({path:'/second/School'});
+    const reopen=await createHost({path:'/first/School'}),other=await createHost({path:'/second/School'});
     try {
       reopen.addCard('A');other.addCard('B');
       const restored=await reopen.instance.assemblyService.browseIndex();
@@ -609,6 +652,6 @@ export async function runCases(extraCases,manifest) {
       await reopen.instance.assemblyService.browseIndex();ok(reopen.reads.includes('题库/A.md'),'rebuild after clear');
     } finally {await reopen.close();await other.close();}
   });
-  await extraCases?.({run,ok,equal,rejects,until,button});
+  await extraCases?.(suite);
   return results;
 }

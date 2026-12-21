@@ -134,7 +134,8 @@ test('page break projection is shared by raw, student, teacher and measurement r
     assert.equal(args[4].unloaded, undefined, 'successful render ownership remains attached');
   }
   assert.equal((source.match(/MarkdownRenderer\.render\(/g) || []).length, 1, 'native renderer must only be called by the shared projection wrapper');
-  assert.equal((source.match(/await mwbRenderMarkdown\(/g) || []).length, 7, 'all preview/measurement routes share the wrapper');
+  assert.equal((source.match(/await mwbRenderMarkdown\(/g) || []).length, 8, 'all preview/measurement routes, including each joint TikZ block, share the wrapper');
+  assert.match(source,/await mwbRenderMarkdown\(worker\.app,raw,holder,worker\.file\.path,owner,\s*Math\.min\(mwbRenderBudget\(raw\),remaining\),signal,true\)/);
   assert.equal(a.mwbProjectPageBreaks(a.mwbProjectPageBreaks(text)), a.mwbProjectPageBreaks(text));
   assert.match(text, /\n------\n/, 'source remains unchanged');
 });

@@ -41,6 +41,7 @@ export async function runA4Cases({run,ok,equal,until,button}) {
       }
       const paper=modal().querySelector('iframe').contentDocument;
       equal(paper.querySelectorAll('.mwb-paper').length,2,'forced A4 page break');
+      equal(paper.querySelector('.mwb-question-index')?.textContent,'1.','global numbers on by default');
       equal(paper.body.textContent.includes('TEACHER_PRIVATE_M5'),edition==='teacher','preview answer isolation');
       control('保存独立 HTML').click();
       await until(()=>files(h,'html').length===index+1&&!control('保存独立 HTML').disabled,'HTML saved '+status());
@@ -60,6 +61,90 @@ export async function runA4Cases({run,ok,equal,until,button}) {
     }
     document.dispatchEvent(new Event('pause'));
     ok(!modal(),'Android pause removed the teacher preview');
+  });
+
+  await run('Android switches question numbers in the open A4 preview and saved HTML',
+    {renderMarkdown,showQuestionNumbers:false,embeddedCardDisplay:{showTitle:false}},async h=>{
+    h.addCard('A',{},'# 不显示的卡内标题\n\n题干 ?{PRIVATE_ANSWER}。');
+    await openPreview(h);
+    const paper=()=>modal()?.querySelector('iframe')?.contentDocument;
+    const tab=h.instance.settingTab;
+    tab.display();
+    const box=tab.containerEl.querySelector('input[aria-label="显示自动题号"]');
+    ok(!box.checked&&!paper().querySelector('.mwb-question-index,.mwb-auto-question-number'),'disabled preference not respected');
+    control('保存独立 HTML').click();
+    await until(()=>files(h,'html').length===1&&!control('保存独立 HTML').disabled,'HTML saved');
+    const saved=new DOMParser().parseFromString(files(h,'html')[0].content,'text/html');
+    ok(saved.body.textContent.includes('题干')&&!saved.querySelector('.mwb-question-index,.mwb-auto-question-number'),'hidden number in saved HTML');
+    box.click();
+    await until(()=>!box.disabled&&paper()?.querySelector('.mwb-question-index')?.textContent==='1.','reenable numbers');
+    const stored=await h.instance.loadData();
+    equal(stored.showQuestionNumbers,true,'global numbers setting saved');
+    equal(stored.assemblySettings.questionRoots,['题库'],'preserve source roots');
+    equal(stored.embeddedCardDisplay,{showTitle:false},'preserve embedded title preference');
+    ok(!paper().body.textContent.includes('不显示的卡内标题'),'number toggle should not reveal the card title');
+    document.dispatchEvent(new Event('pause'));
+  });
+
+  await run('Android A4 title and contents are independent for the current preview and its PDF',{renderMarkdown},async h=>{
+    h.addCard('A',{},'求集合的交集 ?{PRIVATE_ANSWER}。');
+    const view=await h.open();
+    view.arrangementSectionInput.value='集合运算';
+    button(view.contentEl,'加入分区').click();
+    await until(()=>view.plan.entries[0]?.kind==='section','section added before the question');
+    view.add(view.index.items[0]);
+    const plan=JSON.stringify(view.plan);
+    const preview=()=>button(view.contentEl,'预览 A4').click();
+    const page=()=>modal().querySelector('iframe').contentDocument;
+    const option=name=>modal().querySelector('input[aria-label="'+name+'"]');
+    preview();
+    await ready('initial options');
+    const title=option('显示文档标题'),toc=option('生成目录');
+    ok(title.checked&&!toc.checked,'title only by default');
+    const check=(hasTitle,hasToc)=>{
+      const doc=page(),papers=doc.querySelectorAll('.mwb-paper');
+      equal(papers.length,hasToc?2:1,'one content page and optional contents page');
+      const titles=[...doc.querySelectorAll('.mwb-paper h1')].filter(node=>node.textContent.trim()===view.plan.title);
+      equal(titles.length,hasTitle?1:0,'no duplicate or hidden document title');
+      if (hasTitle) ok(papers[0].contains(titles[0]),'title on first page');
+      equal(doc.querySelectorAll('.mwb-toc-page').length,hasToc?1:0,'contents pages');
+      if (hasToc) {
+        equal(papers[0].querySelector('.mwb-toc-label').textContent.trim(),'集合运算','section listed once');
+        equal(papers[0].querySelector('.mwb-toc-number').textContent.trim(),'2','contents count toward page numbers');
+      }
+      ok(papers[papers.length-1].textContent.includes('集合运算'),'section remains in the handout');
+    };
+    check(true,false);
+    title.click();
+    ok(control('保存 PDF（试验）').disabled&&!modal().querySelector('iframe'),'changing title drops prior preview immediately');
+    await ready('neither title nor contents');
+    check(false,false);
+    toc.click();
+    await ready('contents only');
+    check(false,true);
+    ok(!page().body.textContent.includes('PRIVATE_ANSWER'),'no teacher answer in student contents or body');
+    control('保存 PDF（试验）').click();
+    ok(title.disabled&&toc.disabled,'page options locked while saving');
+    await until(()=>files(h,'pdf').length&&!control('保存 PDF（试验）').disabled,'PDF with contents saved',7000);
+    ok(new TextDecoder().decode(files(h,'pdf')[0].content).includes('/Count 2'),'PDF includes contents page');
+    const record=[...h.nodes.values()].find(node=>node.path.startsWith('Mathsemble/导出记录/')&&node.extension==='json');
+    const settings=JSON.parse(record.content).settings;
+    equal([settings.includeTitle,settings.includeToc],[false,true],'record matches rendered options');
+    title.click();
+    ok(control('打开已保存的 PDF').hidden,'old PDF link cleared when options change');
+    await ready('title and contents');
+    check(true,true);
+    const edition=modal().querySelector('select');
+    edition.value='teacher';
+    edition.dispatchEvent(new Event('change'));
+    await ready('teacher title and contents');
+    check(true,true);
+    ok(page().body.textContent.includes('PRIVATE_ANSWER'),'teacher body restored after switching edition');
+    equal(JSON.stringify(view.plan),plan,'page options leave the assembly untouched');
+    control('返回编排').click();
+    preview();
+    await ready('reopened preview');
+    check(true,false);
   });
 
   await run('installed Android A4 cancels before writing and rejects a stale preview',{renderMarkdown},async h=>{

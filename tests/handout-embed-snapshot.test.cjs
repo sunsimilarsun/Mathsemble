@@ -16,8 +16,8 @@ const context = {module:{exports:{}}, require:name => name === 'obsidian' ? obsi
 const api = vm.runInNewContext(plugin + '\n({mwbHandoutScope,mwbReadSourceSnapshot,mwbSameSourceSnapshot,mwbWatchSource,mwbHandoutQuestionPlan,handoutPlan,withTitles:mwbAssemblyMarkdown.withEmbeddedCardTitles})',context);
 
 function fixture() {
-  const file = {path:'lecture/M02.md',extension:'md',body:'##### Example\n\n![[Card]]\n\n##### More\n\nText'};
-  const card = {path:'bank/Card.md',extension:'md',body:'Prompt\n\n> [!answer]- Answer\n> Answer from card'};
+  const file = {path:'lecture/M02.md',extension:'md',body:'##### Example\n\n!![[Card]]\n\n##### More\n\nText'};
+  const card = {path:'bank/Card.md',extension:'md',body:'---\ntype: 题卡\n---\nPrompt\n\n> [!answer]- Answer\n> Answer from card'};
   const files = new Map([file,card].map(item => [item.path,item]));
   const events = new Map();
   const vault = {
@@ -83,7 +83,7 @@ test('a block link selecting a line inside a hidden answer retains its enclosing
 test('direct handout identifies legacy type: 题卡 from the saved file and bounds each occurrence before later prose', async () => {
   const {vault,file,card,scope} = fixture();
   card.body = '---\ntype: 题卡\n---\n题干。\n\n> [!answer]-\n> 参考答案';
-  file.body = '##### 方法总结\n\n方法说明。\n\n![[Card]]\n\n![](../bank/Card.md)\n\n题外讲解。';
+  file.body = '##### 方法总结\n\n方法说明。\n\n!![[Card]]\n\n!![](../bank/Card.md)\n\n题外讲解。';
   const snapshot = await api.mwbReadSourceSnapshot(vault,scope);
   const lines = snapshot.expandedMarkdown.split('\n');
   const plan = api.mwbHandoutQuestionPlan(snapshot.expandedMarkdown);
@@ -96,6 +96,7 @@ test('direct handout identifies legacy type: 题卡 from the saved file and boun
   assert.doesNotMatch(api.handoutPlan(plan.markdown,'student').markdown,/参考答案/);
   assert.equal((api.handoutPlan(plan.markdown,'teacher').markdown.match(/参考答案/g)||[]).length,2);
   card.body = '---\ntype: 知识点\n---\n知识说明';
+  file.body=file.body.replace(/!!/g,'!');
   const knowledge = await api.mwbReadSourceSnapshot(vault,scope);
   assert.doesNotMatch(knowledge.expandedMarkdown,/mwb-auto-question-number|mwb-embed-end/);
 });
@@ -103,18 +104,18 @@ test('direct handout identifies legacy type: 题卡 from the saved file and boun
 test('a method section directly before a card retains its title without an empty strict question group',async () => {
   const {vault,file,card,scope}=fixture();
   card.body='---\ntype: 题卡\n---\n题干。';
-  file.body='##### 方法总结\n\n![[Card]]';
+  file.body='##### 方法总结\n\n!![[Card]]';
   const snapshot=await api.mwbReadSourceSnapshot(vault,scope);
   const plan=api.mwbHandoutQuestionPlan(snapshot.expandedMarkdown);
   assert.deepEqual(Array.from(plan.errors),[]);
-  assert.deepEqual(Array.from(plan.headings,h=>h.level),[4,5]);
+  assert.deepEqual(Array.from(plan.headings,h=>h.level),[5,5]);
   assert.equal(plan.groups.length,1);
-  assert.match(snapshot.expandedMarkdown,/^#### 方法总结$/m);
+  assert.match(snapshot.expandedMarkdown,/^##### 方法总结$/m);
 });
 
 test('saved handout maps each embedded H5 to frozen source metadata and projects the prompt once per edition',async()=>{
   const {vault,file,card,scope}=fixture();
-  file.body='---\ntitle: 引用卷\n---\n![[Card]]\n\n##### 例题2 外层标记\n![[Card]]';
+  file.body='---\ntitle: 引用卷\n---\n!![[Card]]\n\n##### 例题2 外层标记\n!![[Card]]';
   card.body='---\ntype: 题卡\nsource: 来源甲\nmethods: [方法甲, 方法乙]\n---\n# 非题标\n\n##### 例3 填入 ?{独有答案}。\n\n> [!answer]-\n> 独有解析。';
   const snap=await api.mwbReadSourceSnapshot(vault,scope),cards=snap.embeddedCards,strict=api.mwbHandoutQuestionPlan(snap.expandedMarkdown);
   assert.equal(cards.length,2);assert.equal(strict.groups.length,2);
@@ -135,4 +136,54 @@ test('saved handout maps each embedded H5 to frozen source metadata and projects
   card.body=card.body.replace('来源甲','来源乙');
   assert.equal(api.mwbSameSourceSnapshot(snap,await api.mwbReadSourceSnapshot(vault,scope)),false);
   assert.equal(cards[1].metadata.source,'来源甲');
+});
+
+test('saved lecture collects group-local ordinals separately and projects answers out of the student view',async()=>{
+  const lesson={path:'lecture/L.md',extension:'md',
+    body:'##### 例题\n\n!![[Direct]]\n\n## 随讲练习\n\n> [!note]- 展开过关练\n> ![[P44]]'};
+  const group={path:'practice/P44.md',extension:'md',body:
+    '---\ntype: 试卷\n---\n\n## 随讲题\n\n!![[Grouped]]\n\n![[Reference]]\n\n[[Direct|原卷题]]'};
+  const direct={path:'bank/Direct.md',extension:'md',body:'---\ntype: 题卡\n---\n题干甲。'};
+  const grouped={path:'bank/Grouped.md',extension:'md',
+    body:'---\ntype: 题卡\n---\n题干乙，求 ?{保密填空值}。\n\n> [!answer]- 答案\n> 保密教师解答。'};
+  const reference={path:'bank/Reference.md',extension:'md',body:'---\ntype: 题卡\n---\n只作背景资料的题干。\n\n> [!answer]- 答案\n> 背景资料答案不应出现在学生版。'};
+  const all=[lesson,group,direct,grouped,reference];
+  const files=new Map(all.map(item=>[item.path,item]));
+  const vault={read:async item=>item.body,getAbstractFileByPath:p=>files.get(p)};
+  const cache={getFirstLinkpathDest:key=>all.find(item=>item.path.split('/').at(-1)===key+'.md')};
+  const snap=await api.mwbReadSourceSnapshot(vault,api.mwbHandoutScope({vault,metadataCache:cache},lesson));
+  assert.deepEqual(Array.from(snap.embeddedCards,row=>row.path),[direct.path]);
+  assert.equal(snap.questionSets.length,1);
+  const set=snap.questionSets[0];
+  assert.equal(set.path,group.path);
+  assert.deepEqual(Array.from(set.questions,row=>[row.path,row.ordinal]),[[grouped.path,1]]);
+  assert.ok(Object.isFrozen(snap.questionSets) && Object.isFrozen(set) &&
+    Object.isFrozen(set.questions) && Object.isFrozen(set.questions[0]));
+  assert.match(snap.expandedMarkdown,/mwb-question-set-number/);
+  const student=api.handoutPlan(snap.expandedMarkdown,'student').markdown;
+  assert.match(student,/题干乙/); assert.match(student,/只作背景资料的题干/);
+  assert.doesNotMatch(student,/保密教师解答|保密填空值|背景资料答案|ms:question-set/);
+  const teacher=api.handoutPlan(snap.expandedMarkdown,'teacher').markdown;
+  assert.match(teacher,/保密教师解答/); assert.match(teacher,/背景资料答案/);
+});
+
+
+
+test('saved single card reference has independent optional H6 title and no ordinal',async()=>{
+  const {vault,file,card,scope}=fixture();
+  file.body='![[Card]]\n\n!![[Card]]';
+  card.body='---\ntype: 题卡\n---\n##### 题卡来源标题\n\n题干。';
+  const snap=await api.mwbReadSourceSnapshot(vault,scope);
+  const refs=snap.quotedCardTitles,qs=snap.embeddedCards;
+  assert.equal(refs.length,1); assert.equal(qs.length,1);
+  assert.ok(refs[0].reference && refs[0].standaloneReference);
+  assert.doesNotMatch(snap.expandedMarkdown,/题卡来源标题/);
+  const onlyRefs=api.withTitles(snap.expandedMarkdown,refs,true);
+  assert.match(onlyRefs,/^###### 题卡来源标题$/m);
+  assert.doesNotMatch(onlyRefs,/mwb-auto-question-number[^\n]+题卡来源标题/);
+  const onlyQuestions=api.withTitles(snap.expandedMarkdown,qs,true);
+  assert.doesNotMatch(onlyQuestions,/^###### 题卡来源标题$/m);
+  assert.match(onlyQuestions,/mwb-auto-question-number[^\n]+题卡来源标题/);
+  for(const md of [onlyRefs,onlyQuestions])
+    assert.equal((md.match(/mwb-auto-question-number/g)||[]).length,1);
 });

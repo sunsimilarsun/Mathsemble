@@ -89,15 +89,28 @@ test('same family and a variant role never invent or require a parent relationsh
   assert(index.items.every(item=>item.parentRef.status==='none'));assert.deepEqual(index.issues,[]);
 });
 
-test('explicit parent diagnostics distinguish missing scope, duplicate ID, self, non-question and cross-family',()=>{
+test('an explicit parent in another family resolves without a warning or regrouping',()=>{
+  const index=core.buildIndex([q('parent',{role:'例题'}),q('child',{role:'变式',family_id:'G',parent_id:'parent'})]);
+  assert.deepEqual(index.issues,[]);
+  assert.deepEqual(index.items[1].parentRef,{id:'parent',status:'resolved',parentKey:'id:parent'});
+  assert.deepEqual(core.filterItems(index,{familyId:'F'}).map(item=>item.id),['parent']);
+  assert.deepEqual(core.filterItems(index,{familyId:'G'}).map(item=>item.id),['child']);
+});
+
+test('a cycle across families still produces a single cycle diagnostic',()=>{
+  const index=core.buildIndex([q('a',{parent_id:'b'}),q('b',{parent_id:'a',family_id:'G'})]);
+  assert.deepEqual(index.issues.map(issue=>issue.code),['parent-cycle']);
+  assert(index.items.every(item=>item.parentRef.status==='cycle'));
+});
+
+test('explicit parent diagnostics distinguish missing scope, duplicate ID, self, non-question and invalid IDs',()=>{
   const index=core.buildIndex([q('parent'),q('good',{parent_id:' parent '}),q('missing',{parent_id:'outside'}),
-    q('self',{parent_id:'self'}),k(),q('wrong-kind',{parent_id:'K'}),q('other-family',{family_id:'G',parent_id:'parent'}),
+    q('self',{parent_id:'self'}),k(),q('wrong-kind',{parent_id:'K'}),
     q('dup'),q('dup',{},'题库/duplicate.md'),q('ambiguous',{parent_id:'dup'}),q('bad',{parent_id:[]})]);
   const codes=new Set(index.issues.map(issue=>issue.code));
-  for(const code of ['parent-missing','parent-ambiguous','parent-self','parent-non-question','parent-cross-family','parent-invalid'])assert(codes.has(code),code);
+  for(const code of ['parent-missing','parent-ambiguous','parent-self','parent-non-question','parent-invalid'])assert(codes.has(code),code);
   const good=index.items.find(item=>item.id==='good');assert.equal(good.parentRef.status,'resolved');assert.equal(good.parentRef.parentKey,'id:parent');
   assert.match(index.issues.find(issue=>issue.code==='parent-missing').message,/当前素材范围/);
-  assert.equal(index.items.find(item=>item.id==='other-family').parentRef.status,'resolved','a warning must not silently rewrite the explicit relation');
 });
 
 test('parent lookup uses only explicit case-sensitive IDs, never names, file paths or Unicode folding',()=>{

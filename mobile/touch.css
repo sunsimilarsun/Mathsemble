@@ -119,3 +119,9 @@ body.mathsemble-mobile-active .mwb-mobile-a4-page {
   }
 }
 
+body.mathsemble-mobile-active .markdown-source-view.is-live-preview .cm-line[data-mwb-manual-number]::before {
+  content: attr(data-mwb-manual-number);
+  font-weight: 700;
+  margin-inline-end: .4em;
+}
+

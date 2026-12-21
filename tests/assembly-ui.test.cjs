@@ -22,6 +22,7 @@ test('assembly native view preserves drafts, handles async scans, and recovers i
  const records=[{path:'知识/集合.md',kind:'knowledge',metadata:{id:'K1',title:'集合',subject:'高中数学',teaching_tier:['基础','培优'],knowledge_nodes:['集合表示法']},markdown:'# 集合\\n完整知识正文'},
  {path:'题库/第一题.md',kind:'question',metadata:{id:'Q1',subject:'高中数学',question_type:'choice',role:'训练',knowledge_nodes:['集合表示法','[[~]]'],methods:['[[分类讨论]]',[]]},markdown:'题干（!{B}）'},
  {path:'知识/集合辨析.md',kind:'knowledge',metadata:{id:'K2',title:'集合辨析',subject:'高中数学',knowledge_nodes:['集合表示法']},markdown:'# 集合辨析\\n补充知识正文'}];
+ records[1].metadata.exam_sources=[{exam_type:'期末考试',year:2025,title:'市统考',question_number:3,original_score:6}];
  let index=core.buildIndex(records),saved=null,lastSavePath=null;const markdownFormats=[];
  const service={loadSettings:async()=>({questionRoots:['题库'],knowledgeRoots:['知识'],recursive:true}),saveSettings:async()=>{},scan:async()=>index,
  listPlans:async()=>saved?[{path:'方案/test.json',title:saved.title}]:[],savePlan:async (plan,path)=>{lastSavePath=path;saved=JSON.parse(JSON.stringify(plan));return '方案/test.json';},loadPlan:async()=>saved,
@@ -42,7 +43,29 @@ test('assembly native view preserves drafts, handles async scans, and recovers i
  const deadline=Date.now()+2000;
  while((view.indexState!=='ready'||view.scanBusy)&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,5));
  check(view.index.items.length===3&&sessions===1,'scan configured sources with a per-view plan session');
+ // A single paper's card folder can itself be the configured root. Its
+ // registered chapters remain available even with no enclosing chapter.
+ const root='数学教学/高中题库/高考核心10卷/题卡/NCEE-2025-NAT-I';
+ view.index=core.buildIndex([{kind:'question',path:root+'/第一题.md',markdown:'题干',
+   metadata:{id:'NCEE-2025-NAT-I-Q01',subject:'高中数学',exam_sources:[{exam_type:'高考真题'}]}}],{questionRoots:[root]});
+ check(!core.itemChapterKey(view.index.items[0]) && view.filterCatalog().chapters.question.has('07'),'direct paper folder exposes registered chapters');
+ view.index=index;
+ const exam=view.filterSelects.examType;
+ check([...exam.options].map(o=>o.textContent).join() === '不限,期末考试,高考真题','only two exam categories');
+ const chooseExam=value=>{exam.value=value;exam.dispatchEvent(new Event('change'));};
+ chooseExam('高考真题');
+ check(!view.results.querySelector('.mwb-assembly-result'),'unmatched exam excludes card');
+ chooseExam('期末考试');
+ const citation=view.results.querySelector('.mwb-exam-origin');
+ check(citation?.textContent==='期末考试 · 2025年市统考 第3题 · 原卷 6 分','exam metadata is visible outside the printable body');
+ check(view.getState().filters.examType==='期末考试','workspace retains the filter');
+ await view.activeFilters.querySelector('[data-filter-key="examType"]').click();
+ check(!exam.value&&!view.filters.examType,'remove exam chip');
+ chooseExam('期末考试');
  await view.tabs.querySelector('[data-kind="knowledge"]').click();
+ check(exam.parentElement.hidden&&!view.browseFilters().examType,'exam selection does not filter knowledge notes');
+ view.clearBrowseFilters();
+ check(!view.filters.examType,'clear resets exam type');
  const tiers=[...view.filterSelects.tier.options].map(option=>option.value);
  check(tiers.includes('基础')&&tiers.includes('培优')&&!tiers.includes('基础 / 培优'),'each knowledge tier has its own filter option');
  check(![...view.filterSelects.knowledge.options].some(option=>option.value==='[[~]]'),'placeholder labels are absent from filter options');
